@@ -6,5 +6,9 @@ secondaryBackgroundColor = "#FFFFFF"
 textColor = "#1F2933"
 font = "sans-serif"
 
-[server]
-headless = true
+# 不设 server.headless：保持默认(false)，让 Streamlit 在服务就绪后自动打开浏览器。
+# (config.toml 优先级高于命令行；若在此设 headless=true 会覆盖 start.bat 的命令行，导致不自动开浏览器)
+
+[browser]
+# 关闭使用数据收集，避免首次运行弹出 "Welcome to Streamlit! ... Email:" 交互提示卡住启动。
+gatherUsageStats = false
