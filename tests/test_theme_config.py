@@ -51,13 +51,19 @@ def test_diverging_colors_length_10():
 
 
 def test_theme_types():
-    """防止再次写错类型：半径必须 str，字号必须 int。"""
+    """防止再次写错类型：半径必须 str，字号若设置则必须 int。
+
+    注意 baseFontSize 允许未设置（None）——Streamlit 默认 16px，
+    本项目刻意不显式设置（曾设 14px 偏小，已回退）。
+    但一旦设置就必须是 int，写成 "14" 字符串同样会在 NewSession 构建时抛错。
+    """
     assert isinstance(config.get_option("theme.baseRadius"), str), (
         "theme.baseRadius 必须是带单位字符串，如 '8px'"
     )
     assert isinstance(config.get_option("theme.buttonRadius"), str), (
         "theme.buttonRadius 必须是带单位字符串，如 '8px'"
     )
-    assert isinstance(config.get_option("theme.baseFontSize"), int), (
-        "theme.baseFontSize 必须是 int"
+    font_size = config.get_option("theme.baseFontSize")
+    assert font_size is None or isinstance(font_size, int), (
+        f"theme.baseFontSize 必须未设置或为 int，实际 {font_size!r}"
     )
