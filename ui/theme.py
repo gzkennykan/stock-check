@@ -131,11 +131,33 @@ def kline_fig(height: int = 460) -> go.Figure:
 # ─────────────────────────── Streamlit 全局 CSS ───────────────────────────
 
 def apply_global_css() -> None:
-    """注入全局 CSS：中文字体栈 + 数字等宽对齐。app.py 顶部调用一次。"""
+    """注入全局 CSS：外框清理 + 内容限宽 + 侧边栏/卡片骨架 + 排版层次。
+
+    在 app.py 顶部调用一次（保持无参签名）。所有颜色 / 圆角 / 字号均引用本
+    模块 token，唯一例外是 focus ring（需 ACCENT 的透明变体，写一次 rgba）。
+
+    选择器按 **Streamlit 1.57.0 实测校准**（Python inspect + bundle 交叉验证 +
+    真机 Chromium DOM 实测）：
+      .block-container → [data-testid="stMainBlockContainer"]
+      [data-testid="stMetric"] / stExpander / stDataFrame / stDataFrameResizable
+      导航：[data-testid="stPageLink-NavLink"]（当前页高亮由 ui/sidebar.py 动态注入）
+      次级按钮：[data-testid="stBaseButton-secondary"]
+      外壳：stAppDeployButton / stMainMenu / stStatusWidget / stToolbar …
+      ⚠️ 不依赖任何 st-emotion-cache-* 哈希类名（构建一变即失效）。
+
+    🔴 安全红线（真机已验证的 DOM 事实，勿删）：
+      [data-testid="stExpandSidebarButton"]（侧边栏收起后的展开箭头）
+      **嵌在 [data-testid="stToolbar"] 内部**，而本函数把 stToolbar 设为
+      pointer-events:none 以放开顶部点击。故必须：
+        1) 绝不整体隐藏 [data-testid="stToolbar"]；
+        2) 用保底规则把展开/收起控件恢复为 pointer-events:auto。
+      否则用户一旦收起侧边栏将永远无法再展开（严重可用性事故）。
+    """
     import streamlit as st
     st.markdown(
         f"""
         <style>
+        /* ================= 字体栈 + 数字等宽（保留既有行为） ================= */
         html, body, [class*="css"], [data-testid="stMetricValue"],
         [data-testid="stMetricDelta"], [data-testid="stDataFrame"] * {{
             font-family: {FONT_STACK};
@@ -145,11 +167,217 @@ def apply_global_css() -> None:
         [data-testid="stMetricDelta"] {{
             font-variant-numeric: tabular-nums;
         }}
+
+        /* ================= B1 外框清理：隐藏 Streamlit 自带外壳 ================= */
+        [data-testid="stAppDeployButton"],
+        #MainMenu,
+        [data-testid="stMainMenu"],
+        [data-testid="stStatusWidget"],
+        [data-testid="stDecoration"],
+        .stDecoration,
+        footer,
+        [data-testid="stFooter"] {{
+            display: none !important;
+        }}
+
+        /* 顶栏本身保留（内含侧边栏展开箭头），仅去底色/描边/阴影 */
+        header[data-testid="stHeader"] {{
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+        }}
+
+        /* 工具条是 width:100% + pointer-events:auto，会整条拦截顶部点击（这正是
+           Streamlit 必须给内容留 96px 净空的根因）。Deploy/⋮/状态标已隐藏，让这
+           条 60px 横带继续吃点击纯属浪费 → 整条设为穿透；仅靠下方保底规则给
+           侧边栏展开/收起控件单独恢复可点击。 */
+        [data-testid="stToolbar"] {{
+            pointer-events: none !important;
+        }}
+
+        /* 保底：任何情况下都不许把侧边栏展开/收起控件隐藏或弄哑。
+           注意 pointer-events:auto 是必须的 —— 上面把 stToolbar 设成穿透后，
+           展开箭头只有靠这条才能继续点得动。 */
+        [data-testid="stSidebarCollapseButton"],
+        [data-testid="stSidebarCollapsedControl"],
+        [data-testid="stExpandSidebarButton"] {{
+            visibility: visible !important;
+            display: flex !important;
+            opacity: 1 !important;
+            pointer-events: auto !important;
+        }}
+
+        /* ================= B2 内容限宽 + 顶部留白收紧 ================== */
+        /* 顶栏是 position:absolute 浮层，Streamlit 默认给内容 6rem(96px) 顶 padding
+           来避让。但我们已把顶栏工具条设成 pointer-events:none（见 B1），不再有
+           点击拦截问题，故把上 padding 收到 2.5rem(40px)，页面标题不再悬空。 */
+        [data-testid="stMainBlockContainer"],
+        .block-container {{
+            max-width: 1180px !important;
+            margin-left: auto !important;
+            margin-right: auto !important;
+            padding-left: 2rem !important;
+            padding-right: 2rem !important;
+            padding-top: 2.5rem !important;
+        }}
+
+        /* ================= B3 侧边栏 ================= */
+        [data-testid="stSidebar"] {{
+            background: {BG};
+            border-right: 1px solid {BORDER};
+        }}
+
+        /* 分组标题（ui/sidebar.py 渲染成 <strong>）：小号 / MUTED / 500 / 上方留白 */
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p strong {{
+            font-size: {FONT_CAPTION}px;
+            font-weight: 500;
+            color: {MUTED};
+            letter-spacing: .04em;
+        }}
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p:has(strong) {{
+            margin-top: 1.1rem;
+            margin-bottom: .25rem;
+        }}
+
+        /* 导航链接：统一圆角 / 内边距 / hover 底色 */
+        [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] {{
+            border-radius: {RADIUS_SM}px;
+            padding: 6px 10px;
+            margin: 2px 0;
+            color: {TEXT_2};
+            transition: background-color .15s ease, color .15s ease;
+        }}
+        [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] span,
+        [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"] p {{
+            color: inherit;
+        }}
+        [data-testid="stSidebar"] [data-testid="stPageLink-NavLink"]:hover {{
+            background: {BG_APP};
+            color: {TEXT};
+        }}
+        /* 当前页高亮：⚠️ 不能用 [aria-current="page"]。
+           真机实测（Chromium+CDP）确认：本应用 app.py 用 st.navigation(position="hidden")
+           + 手排 st.sidebar.page_link()，走的渲染分支**不会**输出 aria-current；
+           该属性只有 st.navigation 自带导航才有。因此当前页高亮改由
+           ui/sidebar.py::render_page_nav 用 st.container(key=...) 输出的
+           .st-key-* 挂载点动态注入（见该函数内 _inject_current_nav_highlight）。 */
+
+        /* ================= B4 卡片骨架（精致感主要来源） ================= */
         [data-testid="stMetric"] {{
             background: {BG};
             border: 1px solid {BORDER};
             border-radius: {RADIUS}px;
-            padding: 12px 16px;
+            padding: 14px 16px;
+            box-shadow: {SHADOW_SM};
+        }}
+
+        [data-testid="stExpander"] {{
+            border: 1px solid {BORDER} !important;
+            border-radius: {RADIUS}px !important;
+            background: {BG};
+            box-shadow: {SHADOW_SM};
+            overflow: hidden;
+        }}
+        /* 去掉展开器默认的双层边框 */
+        [data-testid="stExpander"] details {{
+            border: none !important;
+            background: transparent;
+        }}
+        [data-testid="stExpander"] summary {{
+            border: none !important;
+        }}
+
+        [data-testid="stDataFrame"],
+        [data-testid="stDataFrameResizable"] {{
+            border: 1px solid {BORDER};
+            border-radius: {RADIUS}px;
+            overflow: hidden;
+        }}
+
+        /* st.container(border=True)：1.57 无独立 testid，其圆角/描边由
+           theme.baseRadius(=12px) 与 borderColor(=BORDER) 驱动；此规则仅为
+           向前兼容保留（当前版本为空操作）。 */
+        [data-testid="stVerticalBlockBorderWrapper"] {{
+            border: 1px solid {BORDER};
+            border-radius: {RADIUS}px;
+            background: {BG};
+        }}
+
+        /* ================= B5 标题层级归一（仅主内容区） ================= */
+        /* 用 [data-testid="stMain"] 作用域天然排除侧边栏；字重只用 400/500 */
+        [data-testid="stMain"] h1,
+        [data-testid="stMain"] h2 {{
+            font-size: {FONT_H1}px;
+            font-weight: 500;
+            line-height: 1.35;
+        }}
+        [data-testid="stMain"] h3,
+        [data-testid="stMain"] h4,
+        [data-testid="stMain"] h5,
+        [data-testid="stMain"] h6 {{
+            font-size: {FONT_H2}px;
+            font-weight: 500;
+            line-height: 1.4;
+        }}
+
+        /* 侧边栏标题（st.sidebar.title → h1）：单独收敛，避免被上面规则误伤；
+           并把侧边栏内的 h2-h6 一并压到次级字号，维持「标题>分组>链接」层次，
+           防止侧边栏小标题比应用名还大而显得错位。 */
+        [data-testid="stSidebar"] h1 {{
+            font-size: 16px;
+            font-weight: 500;
+            color: {TEXT};
+            padding: .25rem 0;
+        }}
+        [data-testid="stSidebar"] h2,
+        [data-testid="stSidebar"] h3,
+        [data-testid="stSidebar"] h4,
+        [data-testid="stSidebar"] h5,
+        [data-testid="stSidebar"] h6 {{
+            font-size: {FONT_TABLE}px;
+            font-weight: 500;
+            color: {TEXT_2};
+            margin: .55rem 0 .2rem;
+        }}
+
+        /* ================= B6 细节打磨 ================= */
+        hr {{
+            border: none;
+            border-top: 1px solid {BORDER};
+            margin: 0.9rem 0;
+        }}
+
+        /* 次级按钮：1px 描边 + 圆角，hover / 键盘聚焦时描边转主色 */
+        [data-testid="stBaseButton-secondary"] {{
+            border: 1px solid {BORDER};
+            border-radius: {RADIUS}px;
+        }}
+        [data-testid="stBaseButton-secondary"]:hover,
+        [data-testid="stBaseButton-secondary"]:focus-visible {{
+            border-color: {ACCENT};
+            color: {ACCENT};
+        }}
+
+        /* 细滚动条：轨道透明，滑块浅灰圆角，hover 加深 */
+        ::-webkit-scrollbar {{
+            width: 8px;
+            height: 8px;
+        }}
+        ::-webkit-scrollbar-track {{
+            background: transparent;
+        }}
+        ::-webkit-scrollbar-thumb {{
+            background: {BORDER};
+            border-radius: 8px;
+        }}
+        ::-webkit-scrollbar-thumb:hover {{
+            background: {MUTED};
+        }}
+
+        /* 统一 focus ring（此处 ACCENT 需透明度变体，故写一次 rgba 字面量） */
+        :focus-visible {{
+            outline: 2px solid rgba(26,111,232,.35);
+            outline-offset: 1px;
         }}
         </style>
         """,

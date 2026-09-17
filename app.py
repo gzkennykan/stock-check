@@ -234,7 +234,7 @@ from ui.sidebar import (
 )
 
 render_title()
-render_page_nav(PAGES)
+render_page_nav(PAGES, current_url_path=pg.url_path)
 st.sidebar.divider()
 render_global_controls(HOT_STOCKS)
 st.sidebar.divider()

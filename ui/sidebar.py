@@ -7,11 +7,58 @@ ui/sidebar.py — 全局侧边栏控制区。
   ③ 页内上下文：回测参数/风控/日期 收进一个折叠的「回测参数」expander，
      不挤占导航空间，但仍在每次重跑时求值以保持共享状态新鲜。
 """
+import re
+
 import streamlit as st
 import pandas as pd
 from datetime import datetime
 
-from .theme import UP, DOWN, MUTED
+from .theme import UP, DOWN, MUTED, BG_APP, ACCENT
+
+# 导航项容器 key 前缀。Streamlit 会把 st.container(key=K) 渲染成 class="st-key-K"，
+# 这是官方支持的 CSS 挂载点（真机 DOM 已确认），比 st-emotion-cache-* 哈希类名可靠。
+_NAV_KEY_PREFIX = "navitem"
+
+
+def _nav_key(url_path: str | None) -> str:
+    """由页面 url_path 生成稳定的导航容器 key（首页 url_path 可能为空 → 用 root）。"""
+    return f"{_NAV_KEY_PREFIX}-{url_path or 'root'}"
+
+
+def _st_key_class(key: str) -> str:
+    """复刻 Streamlit 前端 DO() 的净化规则，得到 st.container(key=K) 输出的类名。
+
+    前端实现：``"st-key-" + key.trim().replace(/[^a-zA-Z0-9_-]/g, "-")``
+    （见 streamlit/static .../src.D9MArGZj.js 中的 DO 函数）。
+    """
+    return "st-key-" + re.sub(r"[^a-zA-Z0-9_-]", "-", key.strip())
+
+
+def _inject_current_nav_highlight(key_class: str) -> None:
+    """只对当前页导航项的容器注入高亮 CSS：ACCENT 文字 + 左侧 3px 竖条 + BG_APP 底。
+
+    注意 specificity：本 <style> 由 st.sidebar.markdown 注入，位于 DOM 中侧边栏
+    （在 main 之前），会**早于** ui/theme.py 里后注入的同权重基础规则出现，同权重
+    时后者反而胜出。故这里用 `a[...]` 提高权重并叠加 !important，确保当前页的
+    ACCENT 文字/底色在任何情况下都压得住基础规则（真机实测确认必需）。
+    """
+    st.sidebar.markdown(
+        f"""
+        <style>
+        .{key_class} a[data-testid="stPageLink-NavLink"] {{
+            background: {BG_APP} !important;
+            color: {ACCENT} !important;
+            font-weight: 500;
+            box-shadow: inset 3px 0 0 {ACCENT};
+        }}
+        .{key_class} a[data-testid="stPageLink-NavLink"] span,
+        .{key_class} a[data-testid="stPageLink-NavLink"] p {{
+            color: {ACCENT} !important;
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _retry_startup_sync() -> None:
@@ -65,15 +112,28 @@ def render_title() -> None:
     st.sidebar.markdown("---")
 
 
-def render_page_nav(pages: dict) -> None:
+def render_page_nav(pages: dict, current_url_path: str | None = None) -> None:
     """自定义分组的侧边栏导航（配合 st.navigation(position='hidden')）。
 
     pages: 与 st.navigation 相同的 {分组: [st.Page, ...]} 结构。
+    current_url_path: 当前页的 url_path（由 app.py 传入 ``pg.url_path``）。用它与
+        每个页面的 url_path 精确比对 —— 二者取自同一批 ``StreamlitPage`` 对象，
+        值必然一致；据此给当前页导航项的容器打上 ``.st-key-*`` 高亮锚点。
+
+    为什么不用 ``[aria-current="page"]``：真机实测确认本应用
+    （st.navigation position="hidden" + 手排 page_link）**不会**输出该属性，
+    那条规则永不命中（已从 ui/theme.py 移除）。
     """
     for group, page_list in pages.items():
         st.sidebar.markdown(f"**{group}**")
         for page in page_list:
-            st.sidebar.page_link(page, use_container_width=True)
+            # 每个导航项包一层带 key 的容器 → 得到官方 .st-key-* 挂载点
+            with st.sidebar.container(key=_nav_key(page.url_path)):
+                st.page_link(page, use_container_width=True)
+
+    # 当前页高亮：仅对当前页对应的容器注入规则（同时只有一条命中）
+    if current_url_path is not None:
+        _inject_current_nav_highlight(_st_key_class(_nav_key(current_url_path)))
 
 
 def render_global_controls(hot_stocks: dict) -> None:

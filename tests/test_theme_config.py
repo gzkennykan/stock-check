@@ -30,8 +30,8 @@ def test_populate_theme_msg_ok():
     msg = CustomThemeConfig()
     _populate_theme_msg(msg, "theme")  # 曾因 int 半径在此抛 TypeError
 
-    assert msg.base_radius == "8px", f"base_radius={msg.base_radius!r}"
-    assert msg.button_radius == "8px", f"button_radius={msg.button_radius!r}"
+    assert msg.base_radius == "12px", f"base_radius={msg.base_radius!r}"
+    assert msg.button_radius == "12px", f"button_radius={msg.button_radius!r}"
     # 分流色板须被灌满 10 色（required_length=10）
     assert len(list(msg.chart_diverging_colors)) == 10, (
         f"chart_diverging_colors={list(msg.chart_diverging_colors)}"
@@ -58,10 +58,10 @@ def test_theme_types():
     但一旦设置就必须是 int，写成 "14" 字符串同样会在 NewSession 构建时抛错。
     """
     assert isinstance(config.get_option("theme.baseRadius"), str), (
-        "theme.baseRadius 必须是带单位字符串，如 '8px'"
+        "theme.baseRadius 必须是带单位字符串，如 '12px'"
     )
     assert isinstance(config.get_option("theme.buttonRadius"), str), (
-        "theme.buttonRadius 必须是带单位字符串，如 '8px'"
+        "theme.buttonRadius 必须是带单位字符串，如 '12px'"
     )
     font_size = config.get_option("theme.baseFontSize")
     assert font_size is None or isinstance(font_size, int), (
