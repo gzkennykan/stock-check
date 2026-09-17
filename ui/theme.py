@@ -34,13 +34,29 @@ COLORWAY = [UP, INFO, DOWN, WARN, "#7C5CFC", "#14B8A6", "#F97316", "#0EA5E9"]
 
 # 连续色标（红=强/高，绿=弱/低；CN语境）
 SCORE_RYG = [[0, DOWN], [0.5, "#FFFFFF"], [1, UP]]          # 评分/动量热图
+# deprecated: 保留仅为兼容，请使用 CORR_RYG
 CORR_RdBu = [[0, "#3B82F6"], [0.5, "#FFFFFF"], [1, "#E4393F"]]  # 相关性 -1..1
+CORR_RYG = [[0, DOWN], [0.5, "#FFFFFF"], [1, UP]]           # 相关性（绿↔红，红=强）
 
 # 字体（中文优先 + 数字等宽对齐）
 FONT_STACK = "system-ui,-apple-system,'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif"
 
 RADIUS = 12
 SPACE = [4, 8, 12, 16, 24, 32]
+
+# 字号阶梯（页面标题 / 章节 / 正文 / 表格 / 注脚）
+FONT_DISPLAY = 28
+FONT_H1 = 20
+FONT_H2 = 16
+FONT_BODY = 14
+FONT_TABLE = 13
+FONT_CAPTION = 12
+
+# 圆角 / 阴影 token（卡片、弹层统一）
+RADIUS_SM = 8
+RADIUS_XL = 16
+SHADOW_SM = "0 1px 2px rgba(16,24,40,.06), 0 1px 3px rgba(16,24,40,.10)"
+SHADOW_MD = "0 4px 12px rgba(16,24,40,.10)"
 
 
 # ─────────────────────────── Plotly 全局模板 ───────────────────────────

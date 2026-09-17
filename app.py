@@ -164,9 +164,10 @@ HOT_STOCKS = {
 }
 
 # =========================== 页面导航（侧边栏分组） ===========================
-# 17 个页面按「市场分析 / 策略研究 / 数据」分组，放侧边栏；
-# 每次只渲染当前选中的页面（st.navigation），比原先 17 个 tab 全渲染更快。
+# 20 个页面按「首页 / 市场分析 / 策略研究 / 数据」四组放侧边栏；
+# 每次只渲染当前选中的页面（st.navigation），比原先多 tab 全渲染更快。
 
+from tabs.tab_home import render as render_home
 from tabs.tab_workflow import render as render_wf
 from tabs.tab_ai import render as render_ai
 from tabs.tab1_backtest import render as render_tab1
@@ -188,6 +189,9 @@ from tabs.tab16_advanced import render as render_tab13
 from tabs.tab_strategy_templates import render as render_stpl
 
 PAGES = {
+    "🏠 首页": [
+        st.Page(render_home, title="今日概览", icon="🏠", url_path="home"),
+    ],
     "📈 市场分析": [
         st.Page(render_wf, title="选股工作流", icon="📋", url_path="workflow"),
         st.Page(render_sc, title="智能选股", icon="🧠", url_path="screener"),

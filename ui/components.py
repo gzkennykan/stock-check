@@ -4,10 +4,15 @@ ui/components.py — 语义化 Streamlit 组件。
 统一 HTML 风格（badge / conclusion_card / diagnosis_section），
 以及修正标准 st.metric 红涨绿跌语义的 metric_cn。
 """
+import sys
+
 import pandas as pd
 import streamlit as st
 
-from .theme import UP, DOWN, FLAT, WARN, INFO, TEXT, TEXT_2, MUTED, BG, BORDER, RADIUS
+from .theme import (
+    UP, DOWN, FLAT, WARN, INFO, TEXT, TEXT_2, MUTED, BG, BORDER, RADIUS,
+    FONT_H1, FONT_TABLE, FONT_CAPTION,
+)
 
 
 # ─────────────────────────── 状态徽章 ───────────────────────────
@@ -204,3 +209,82 @@ def stepper(steps: list[dict]) -> None:
         )
     st.markdown('<div style="margin:6px 0 14px">' + " ".join(chips) + '</div>',
                 unsafe_allow_html=True)
+
+
+# ─────────────────────────── 统一页面头 ───────────────────────────
+
+def page_header(title: str, desc: str = None, asof: str = None) -> None:
+    """统一页面头：标题 + 可选副标题 + 右侧数据截止 pill。
+
+    参数:
+        title: 页面主标题（字号 FONT_H1、字重 500、色 TEXT）。
+        desc:  副标题，None 或空字符串时不渲染（字号 FONT_TABLE、色 TEXT_2）。
+        asof:  数据截止说明，None 或空字符串时不渲染（字号 FONT_CAPTION、色 MUTED），
+               如「数据截止 2026-09-16」。
+
+    底部留约 20px 间距；所有颜色/字号均引用 theme token，无字面量色值。
+    """
+    title_html = (
+        f'<div style="font-size:{FONT_H1}px;font-weight:500;color:{TEXT};'
+        f'line-height:1.35">{title}</div>'
+    )
+    desc_html = ""
+    if desc:
+        desc_html = (
+            f'<div style="font-size:{FONT_TABLE}px;color:{TEXT_2};'
+            f'margin-top:4px">{desc}</div>'
+        )
+    asof_html = ""
+    if asof:
+        asof_html = (
+            f'<span style="font-size:{FONT_CAPTION}px;color:{MUTED};'
+            f'background:{BG};border:1px solid {BORDER};border-radius:999px;'
+            f'padding:3px 10px;white-space:nowrap">{asof}</span>'
+        )
+    st.markdown(
+        f'<div style="display:flex;justify-content:space-between;'
+        f'align-items:flex-start;gap:16px;margin-bottom:20px">'
+        f'<div style="min-width:0">{title_html}{desc_html}</div>{asof_html}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+# ─────────────────────────── 跨页导航（函数式页面必须传对象） ───────────────────────────
+
+def resolve_page(url_path: str):
+    """按 url_path 从已注册的 st.navigation PAGES 中取回 StreamlitPage 对象。
+
+    为什么不能用字符串：st.page_link / st.switch_page 对 str 一律按「文件路径」
+    解析（匹配 pages_manager 的 script_path），而本仓库页面均为函数式
+    st.Page(render_fn)（无文件路径），传字符串必抛 StreamlitAPIException。
+    因此跨页导航必须先拿到 StreamlitPage 对象。
+
+    app.py 以主脚本身份运行，其 PAGES 位于 __main__/app 模块命名空间。
+
+    返回:
+        匹配到的 StreamlitPage 对象；未注册/未找到时返回 None。
+    """
+    for mod_name in ("__main__", "app"):
+        mod = sys.modules.get(mod_name)
+        pages = getattr(mod, "PAGES", None) if mod is not None else None
+        if isinstance(pages, dict):
+            for group in pages.values():
+                for page in group:
+                    if getattr(page, "url_path", None) == url_path:
+                        return page
+    return None
+
+
+def nav_link(url_path: str, label: str) -> None:
+    """跨页导航链接（优先渲染为 st.page_link）。
+
+    取不到注册页对象时**绝不调用** st.switch_page(url_path)（那会抛异常），
+    而是渲染一个禁用的按钮 + 提示，保证不存在会抛异常的分支。
+    """
+    page = resolve_page(url_path)
+    if page is not None:
+        st.page_link(page, label=label, use_container_width=True)
+        return
+    st.button(label, key=f"nav_{url_path}", disabled=True,
+              use_container_width=True, help="页面注册表未就绪，请使用左侧导航")
+    st.caption("⚠️ 页面注册表未就绪，请使用左侧导航")

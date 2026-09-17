@@ -5,6 +5,18 @@ backgroundColor = "#F5F7FA"
 secondaryBackgroundColor = "#FFFFFF"
 textColor = "#1F2933"
 font = "sans-serif"
+baseRadius = "8px"
+buttonRadius = "8px"
+borderColor = "#E3E8EE"
+dataframeBorderColor = "#E3E8EE"
+dataframeHeaderBackgroundColor = "#F5F7FA"
+showWidgetBorder = true
+baseFontSize = 14
+chartCategoricalColors = ["#E4393F", "#3B82F6", "#2E9E44", "#F59E0B", "#7C5CFC", "#14B8A6", "#F97316", "#0EA5E9"]
+chartDivergingColors = [
+  "#1E7A34", "#2E9E44", "#4CAF50", "#8BC79A", "#C9E3CE",
+  "#F2CFCF", "#E8A3A3", "#E07070", "#E24B52", "#C42B31",
+]
 
 # 不设 server.headless：保持默认(false)，让 Streamlit 在服务就绪后自动打开浏览器。
 # (config.toml 优先级高于命令行；若在此设 headless=true 会覆盖 start.bat 的命令行，导致不自动开浏览器)
