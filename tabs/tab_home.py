@@ -253,11 +253,14 @@ def _render_fund_flow() -> None:
 
 def _render_quick_links() -> None:
     st.subheader("🚀 快捷入口")
+    # label 只写纯文字：图标由 app.py 中 st.Page(..., icon=...) 统一提供。
+    # 若在 label 里再写一遍 emoji，st.page_link 会「页面 icon + label 内嵌 icon」
+    # 叠加渲染，出现双图标。
     links = [
-        ("workflow", "📋 选股工作流"),
-        ("screener", "🧠 智能选股"),
-        ("backtest", "📊 单策略回测"),
-        ("database", "🗄️ 数据中心"),
+        ("workflow", "选股工作流"),
+        ("screener", "智能选股"),
+        ("backtest", "单策略回测"),
+        ("database", "数据中心"),
     ]
     cols = st.columns(len(links))
     for col, (url_path, label) in zip(cols, links):
