@@ -14,7 +14,7 @@ from data.factors import compute_composite_ranking
 from data.industry_db import compute_industry_momentum, get_industry_list_from_db
 from data.database import get_stock_name_map
 from utils import fmt_yuan, parse_cn_money, round_df
-from ui.components import badge, diagnosis_section, conclusion_card, stepper
+from ui.components import badge, diagnosis_section, conclusion_card, stepper, resolve_page
 
 
 _VALID_STOCK_CODES: set = None  # lazy cache
@@ -268,10 +268,14 @@ def _goto_diagnosis(code: str) -> None:
     """单股跳转到量化工具箱·个股诊断并自动触发诊断。"""
     st.session_state["symbol"] = code
     st.session_state["run_diag"] = True
-    try:
-        st.switch_page("advanced")
-    except Exception:
-        st.rerun()
+    # "advanced" 是函数式 st.Page，无 script_path：st.switch_page(str) 必抛异常，
+    # 故必须先取回 StreamlitPage 对象再切换。
+    page = resolve_page("advanced")
+    if page is not None:
+        st.switch_page(page)
+        return
+    # 取不到页对象时明确告知，而不是静默重跑（避免掩盖真实错误）
+    st.warning("页面注册表未就绪，请从左侧导航进入「量化工具箱」")
 
 
 def render():
