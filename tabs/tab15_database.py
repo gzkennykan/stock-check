@@ -16,6 +16,7 @@ from data.tdx_reader import (
 )
 from data.sync import sync_daily, sync_from_tdx
 from config import DATA_DIR, DB_PATH
+from ui.theme import INFO, MUTED
 
 
 def _render_stats():
@@ -47,10 +48,10 @@ def _render_stats():
         cols = st.columns(len(board))
         for i, (_, r) in enumerate(board.iterrows()):
             with cols[i]:
-                color = "#1E88E5" if r["board"] in ("上海主板", "深主板", "创业板", "科创板") else "#BDBDBD"
+                color = INFO if r["board"] in ("上海主板", "深主板", "创业板", "科创板") else MUTED
                 st.metric(r["board"], f"{r['stock_count']} 只",
                           delta=f"{r['rows']:,} 行")
-                st.caption(f"关注{'✅' if color == '#1E88E5' else '❌'}")
+                st.caption(f"关注{'✅' if color == INFO else '❌'}")
 
 
 def _render_stock_list():

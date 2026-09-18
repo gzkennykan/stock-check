@@ -8,7 +8,7 @@ from data.database import (
     add_to_watchlist, remove_from_watchlist, get_watchlist, get_stock_name_map,
 )
 from data.screener import get_stock_list
-from utils import round_df
+from utils import round_df, render_table
 
 
 @st.cache_data(ttl=60)
@@ -139,38 +139,8 @@ def render():
 
     display = round_df(display)
 
-    # 彩色高亮
-    def _color_pct(val):
-        try:
-            v = float(val)
-            if v > 2:
-                return "background-color: #C8E6C9; font-weight: bold"
-            elif v > 0:
-                return "background-color: #E8F5E9"
-            elif v < -2:
-                return "background-color: #FFCDD2; font-weight: bold"
-            elif v < 0:
-                return "background-color: #FFEBEE"
-        except:
-            pass
-        return ""
-
-    styled = display.style.map(
-        _color_pct,
-        subset=["涨跌幅(%)"] if "涨跌幅(%)" in display.columns else [],
-    )
-
-    st.dataframe(
-        styled,
-        width='stretch',
-        hide_index=True,
-        column_config={
-            "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "最新价": st.column_config.NumberColumn(format="%.2f"),
-            "代码": st.column_config.TextColumn(width="small"),
-            "名称": st.column_config.TextColumn(width="small"),
-        },
-    )
+    # 统一表格渲染（红涨绿跌；着色逻辑来自 utils.render_table → style_pct_col → ui.theme token）
+    render_table(display, pct_cols=["涨跌幅(%)"], num_cols=["最新价"], color_sign=True)
 
     # ── 操作按钮 ──
     st.divider()

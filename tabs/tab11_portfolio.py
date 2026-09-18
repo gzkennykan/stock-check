@@ -7,6 +7,7 @@ from visualization.plotly_charts import plot_equity_drawdown
 from backtest_utils import display_metric_cards
 from analysis.metrics import compute_metrics
 from config import INITIAL_CASH
+from ui.theme import INFO, FLAT, rgba
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -49,11 +50,11 @@ def _plot_portfolio_curves(
     fig.add_trace(go.Scatter(
         x=combined_equity.index, y=combined_equity.values,
         mode="lines", name="组合资金",
-        fill="tozeroy", fillcolor="rgba(30,136,229,0.1)",
+        fill="tozeroy", fillcolor=rgba(INFO, 0.1),
         line=dict(color="#1E88E5", width=2.5),
         hovertemplate="%{x|%Y-%m-%d}<br>组合: ¥%{y:,.0f}<extra></extra>"
     ), row=1, col=1)
-    fig.add_hline(y=combined_equity.values[0], line_dash="dash", line_color="gray",
+    fig.add_hline(y=combined_equity.values[0], line_dash="dash", line_color=FLAT,
                   opacity=0.5, row=1, col=1)
 
     # 个股收益率
@@ -69,7 +70,7 @@ def _plot_portfolio_curves(
                 line=dict(color=colors[i % len(colors)], width=1.2),
                 hovertemplate=f"{sym}<br>%{{x|%Y-%m-%d}}<br>收益率: %{{y:.2f}}%<extra></extra>"
             ), row=2, col=1)
-        fig.add_hline(y=0, line_dash="dash", line_color="gray",
+        fig.add_hline(y=0, line_dash="dash", line_color=FLAT,
                       opacity=0.5, row=2, col=1)
 
     fig.update_layout(

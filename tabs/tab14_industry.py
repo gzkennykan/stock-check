@@ -10,6 +10,7 @@ from data.industry import (
 import plotly.graph_objects as go
 from visualization.plotly_charts import plot_horizontal_bars
 from utils import round_df
+from ui.theme import UP, DOWN, WARN, FLAT, DIVERGING_5, DIVERGING_11
 
 
 @st.cache_data(ttl=300)
@@ -236,7 +237,7 @@ def render():
                               help="所有主力净流出股票的资金总和(绝对值)")
 
                 # 资金宽度进度条
-                width_color = "#4CAF50" if fund_breadth >= 50 else ("#FF9800" if fund_breadth >= 30 else "#E53935")
+                width_color = UP if fund_breadth >= 50 else (WARN if fund_breadth >= 30 else DOWN)
                 st.progress(min(fund_breadth / 100, 1.0),
                             text=f"资金宽度: {fund_breadth:.0f}% (净流入为正的股票占比)")
 
@@ -273,8 +274,7 @@ def render():
                 pct_binned = pd.cut(pct_vals, bins=bins, labels=labels, right=True)
                 dist = pct_binned.value_counts().reindex(labels, fill_value=0)
 
-                colors_bar = ["#B71C1C"] + ["#E57373"] * 4 + ["#BDBDBD"] + \
-                             ["#81C784"] * 4 + ["#2E7D32"]
+                colors_bar = DIVERGING_11
 
                 fig_dist = go.Figure(data=[go.Bar(
                     x=labels, y=dist.values,
@@ -331,7 +331,7 @@ def render():
                     temp_reasons.append(f"💸 资金宽度{fund_breadth:.0f}%，资金面紧张")
 
             temp_label = "🔥 高温" if temp_score >= 60 else ("🌤️ 温和" if temp_score >= 35 else "❄️ 低温")
-            temp_color = "#E53935" if temp_score >= 60 else ("#FF9800" if temp_score >= 35 else "#4CAF50")
+            temp_color = UP if temp_score >= 60 else (WARN if temp_score >= 35 else DOWN)
 
             col_temp1, col_temp2 = st.columns([1, 3])
             with col_temp1:
@@ -430,15 +430,7 @@ def render():
                         text=[[f"{v:+.2f}%" for v in heat_full["涨跌幅"].values]],
                         texttemplate="%{text}",
                         textfont={"size": 10},
-                        colorscale=[
-                            [0.0, "#FF1744"],
-                            [0.3, "#FF9100"],
-                            [0.45, "#FFF176"],
-                            [0.5, "#F5F5F5"],
-                            [0.55, "#C8E6C9"],
-                            [0.7, "#66BB6A"],
-                            [1.0, "#00C853"],
-                        ],
+                        colorscale=DIVERGING_5,
                         zmid=0,
                         zmin=-5, zmax=5,
                         hovertemplate="%{x}: %{z:+.2f}%<extra></extra>",
@@ -459,8 +451,8 @@ def render():
                         cols = st.columns(len(sec_data))
                         for i, (_, row) in enumerate(sec_data.iterrows()):
                             pct_val = row[pct_col]
-                            color = "#00C853" if pct_val > 2 else ("#FF9100" if pct_val > 0
-                                    else ("#FF1744" if pct_val < -2 else "#888"))
+                            color = UP if pct_val > 2 else (WARN if pct_val > 0
+                                    else (DOWN if pct_val < -2 else FLAT))
                             with cols[i]:
                                 st.markdown(
                                     f"<div style='text-align:center;padding:8px;border-radius:8px;"
@@ -517,7 +509,7 @@ def render():
                 st.markdown("#### 🟢 净流入 TOP10")
                 fig_in = go.Figure(go.Bar(
                     x=top_in["净额(亿)"], y=top_in["行业"], orientation="h",
-                    marker_color="#00C853",
+                    marker_color=UP,
                 ))
                 fig_in.update_layout(height=360, margin=dict(l=20, r=20, t=10, b=20),
                                      yaxis=dict(autorange="reversed"))
@@ -526,7 +518,7 @@ def render():
                 st.markdown("#### 🔴 净流出 TOP10")
                 fig_out = go.Figure(go.Bar(
                     x=top_out["净额(亿)"], y=top_out["行业"], orientation="h",
-                    marker_color="#FF1744",
+                    marker_color=DOWN,
                 ))
                 fig_out.update_layout(height=360, margin=dict(l=20, r=20, t=10, b=20),
                                       yaxis=dict(autorange="reversed"))

@@ -8,6 +8,7 @@ from data.northbound import (
 )
 from data.database import today_or_latest_trading_day
 from utils import fmt_yuan
+from ui.theme import WARN, INFO, CATEGORICAL, UP, DOWN, rgba
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -43,15 +44,15 @@ def _plot_northbound_flow(df: pd.DataFrame) -> go.Figure:
 
     fig.add_trace(go.Bar(
         x=deal.index, y=deal.values,
-        marker_color="#FF9800", name="日成交额",
+        marker_color=WARN, name="日成交额",
         hovertemplate="%{x|%Y-%m-%d}<br>成交额: %{y:.0f}亿<extra></extra>"
     ), row=1, col=1)
 
     fig.add_trace(go.Scatter(
         x=ma20.index, y=ma20.values, mode="lines",
         name="20日均值", fill="tozeroy",
-        fillcolor="rgba(30,136,229,0.1)",
-        line=dict(color="#1E88E5", width=2),
+        fillcolor=rgba(INFO, 0.1),
+        line=dict(color=INFO, width=2),
         hovertemplate="%{x|%Y-%m-%d}<br>20日均值: %{y:.0f}亿<extra></extra>"
     ), row=2, col=1)
 
@@ -189,15 +190,15 @@ def render():
 
                 fig.add_trace(go.Bar(
                     x=ind_df.index, y=ind_df["hold_value"].values / 1e8,
-                    name="持股市值(亿)", marker_color="#1E88E5",
+                    name="持股市值(亿)", marker_color=INFO,
                     hovertemplate="%{x|%Y-%m-%d}<br>持股市值: %{y:.2f}亿<extra></extra>"
                 ), row=1, col=1)
 
                 fig.add_trace(go.Scatter(
                     x=ind_df.index, y=ind_df["hold_pct"].values,
                     mode="lines+markers", name="占总股本比(%)",
-                    line=dict(color="#4CAF50", width=2),
-                    marker=dict(size=8, color="#4CAF50"),
+                    line=dict(color=CATEGORICAL[3], width=2),
+                    marker=dict(size=8, color=CATEGORICAL[3]),
                     hovertemplate="%{x|%Y-%m-%d}<br>持股占比: %{y:.2f}%<extra></extra>"
                 ), row=2, col=1)
 
@@ -205,8 +206,8 @@ def render():
                     fig.add_trace(go.Scatter(
                         x=ind_df.index, y=ind_df["free_shares_ratio"].values,
                         mode="lines+markers", name="占流通股比(%)",
-                        line=dict(color="#FF9800", width=2, dash="dash"),
-                        marker=dict(size=8, color="#FF9800"),
+                        line=dict(color=WARN, width=2, dash="dash"),
+                        marker=dict(size=8, color=WARN),
                         hovertemplate="%{x|%Y-%m-%d}<br>流通股占比: %{y:.2f}%<extra></extra>"
                     ), row=2, col=1)
 
@@ -305,9 +306,6 @@ def render():
 
         # ── 趋势图 ──
         if not margin_trend.empty:
-            import plotly.graph_objects as go
-            from plotly.subplots import make_subplots
-
             fig = make_subplots(
                 rows=2, cols=1, shared_xaxes=True,
                 vertical_spacing=0.06, row_heights=[0.5, 0.5],
@@ -321,22 +319,22 @@ def render():
                 fig.add_trace(go.Scatter(
                     x=margin_trend.index, y=bal.values,
                     mode="lines", name="融资余额",
-                    line=dict(color="#1E88E5", width=1.5),
+                    line=dict(color=INFO, width=1.5),
                 ), row=1, col=1)
                 fig.add_trace(go.Scatter(
                     x=margin_trend.index, y=ma20.values,
                     mode="lines", name="20日均值",
-                    line=dict(color="#FF9800", width=1.5, dash="dash"),
+                    line=dict(color=WARN, width=1.5, dash="dash"),
                 ), row=1, col=1)
 
             # 融资买入 & 净买入
             if "margin_buy_yi" in margin_trend.columns:
                 fig.add_trace(go.Bar(
                     x=margin_trend.index, y=margin_trend["margin_buy_yi"].values,
-                    name="融资买入", marker_color="#4CAF50", opacity=0.6,
+                    name="融资买入", marker_color=CATEGORICAL[3], opacity=0.6,
                 ), row=2, col=1)
             if "net_margin_buy_yi" in margin_trend.columns:
-                colors = ["#E53935" if v < 0 else "#4CAF50" for v in margin_trend["net_margin_buy_yi"].values]
+                colors = [DOWN if v < 0 else UP for v in margin_trend["net_margin_buy_yi"].values]
                 fig.add_trace(go.Bar(
                     x=margin_trend.index, y=margin_trend["net_margin_buy_yi"].values,
                     name="融资净买入", marker_color=colors,
@@ -360,8 +358,8 @@ def render():
                 fig2.add_trace(go.Scatter(
                     x=margin_trend.index, y=short_bal.values,
                     mode="lines", name="融券余额(亿)",
-                    fill="tozeroy", fillcolor="rgba(229,57,53,0.08)",
-                    line=dict(color="#E53935", width=2),
+                    fill="tozeroy", fillcolor=rgba(DOWN, 0.08),
+                    line=dict(color=DOWN, width=2),
                 ))
                 fig2.update_layout(
                     height=250, showlegend=False,

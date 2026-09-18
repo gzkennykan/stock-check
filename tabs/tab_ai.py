@@ -15,6 +15,7 @@ from data.fund_flow import get_fund_flow_summary
 from utils import round_df
 from data.fundamental import fetch_financial_indicators
 from ui.components import badge
+from ui.theme import CATEGORICAL, WARN, FLAT
 
 
 def _resolve_input(raw: str, name_map: dict) -> str | None:
@@ -477,15 +478,15 @@ def _render_sentiment_result(code: str, name: str, result: dict):
 
         fig = make_subplots(specs=[[{"secondary_y": True}]])
         fig.add_trace(
-            go.Bar(x=dates, y=counts, name="新闻量", marker_color="#90CAF9", opacity=0.7),
+            go.Bar(x=dates, y=counts, name="新闻量", marker_color=CATEGORICAL[0], opacity=0.7),
             secondary_y=True,
         )
         fig.add_trace(
             go.Scatter(x=dates, y=scores, name="情绪分", mode="lines+markers",
-                       line=dict(color="#FF6D00", width=2), marker=dict(size=8)),
+                       line=dict(color=WARN, width=2), marker=dict(size=8)),
             secondary_y=False,
         )
-        fig.add_hline(y=0, line_dash="dash", line_color="#888")
+        fig.add_hline(y=0, line_dash="dash", line_color=FLAT)
         fig.update_layout(
             title="近7日情绪趋势", height=350,
             hovermode="x unified", margin=dict(l=20, r=20, t=40, b=20),

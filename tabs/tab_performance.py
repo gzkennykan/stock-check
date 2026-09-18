@@ -9,6 +9,7 @@ from data.performance import (
     _compute_monthly_returns,
 )
 from utils import round_df
+from ui.theme import INFO, UP, DOWN, CATEGORICAL, DIVERGING_5, FLAT, rgba
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -160,7 +161,7 @@ def render():
         go.Scatter(
             x=equity.index, y=equity.values,
             mode="lines", name="策略权益",
-            line=dict(color="#2196F3", width=2),
+            line=dict(color=INFO, width=2),
         ),
         row=1, col=1,
     )
@@ -173,12 +174,12 @@ def render():
             x=drawdown.index, y=drawdown.values,
             mode="lines", name="回撤",
             fill="tozeroy",
-            line=dict(color="#FF5252", width=1),
-            fillcolor="rgba(255,82,82,0.2)",
+            line=dict(color=DOWN, width=1),
+            fillcolor=rgba(DOWN, 0.2),
         ),
         row=2, col=1,
     )
-    fig.add_hline(y=0, line_dash="dash", line_color="#888", row=2, col=1)
+    fig.add_hline(y=0, line_dash="dash", line_color=FLAT, row=2, col=1)
 
     fig.update_layout(
         height=500,
@@ -211,13 +212,7 @@ def render():
                       for row in data_matrix.values],
                 texttemplate="%{text}",
                 textfont={"size": 10},
-                colorscale=[
-                    [0.0, "#FF1744"],    # 深红 (-10%以下)
-                    [0.25, "#FF9100"],   # 橙
-                    [0.5, "#FFF176"],    # 黄
-                    [0.75, "#81C784"],   # 浅绿
-                    [1.0, "#00C853"],    # 深绿 (>10%)
-                ],
+                colorscale=DIVERGING_5,
                 zmid=0,
                 hovertemplate="%{y}年 %{x}: %{z:.2f}%<extra></extra>",
             ))
@@ -241,11 +236,11 @@ def render():
         fig_year = go.Figure(go.Bar(
             x=[str(y) for y in yearly_ret.index],
             y=yearly_ret.values,
-            marker_color=["#00C853" if v >= 0 else "#FF1744" for v in yearly_ret.values],
+            marker_color=[UP if v >= 0 else DOWN for v in yearly_ret.values],
             text=[f"{v:+.1f}%" for v in yearly_ret.values],
             textposition="outside",
         ))
-        fig_year.add_hline(y=0, line_dash="dash", line_color="#888")
+        fig_year.add_hline(y=0, line_dash="dash", line_color=FLAT)
         fig_year.update_layout(height=300, margin=dict(l=20, r=20, t=20, b=30))
         st.plotly_chart(fig_year, width='stretch')
 
@@ -305,7 +300,7 @@ def render():
                     fig_pnl = go.Figure(data=go.Bar(
                         x=dist["pnl_distribution"].index.tolist(),
                         y=dist["pnl_distribution"].values.tolist(),
-                        marker_color=["#FF1744" if "-" in str(x) else "#00C853" for x in dist["pnl_distribution"].index],
+                        marker_color=[DOWN if "-" in str(x) else UP for x in dist["pnl_distribution"].index],
                     ))
                     fig_pnl.update_layout(height=300, margin=dict(l=20, r=20, t=20, b=40))
                     st.plotly_chart(fig_pnl, width='stretch')
@@ -316,7 +311,7 @@ def render():
                     fig_dur = go.Figure(data=go.Bar(
                         x=dist["duration_distribution"].index.tolist(),
                         y=dist["duration_distribution"].values.tolist(),
-                        marker_color="#42A5F5",
+                        marker_color=CATEGORICAL[0],
                     ))
                     fig_dur.update_layout(height=300, margin=dict(l=20, r=20, t=20, b=40))
                     st.plotly_chart(fig_dur, width='stretch')

@@ -9,6 +9,7 @@ from data.ml_factors import (
 )
 from data.database import today_or_latest_trading_day
 from utils import round_df
+from ui.theme import UP, DOWN, CATEGORICAL, DIVERGING_5, FLAT
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -92,7 +93,8 @@ def render():
                     )
                 if ic_col in ic_df.columns:
                     fig = go.Figure()
-                    colors = ["#00C853" if v > 0 else "#FF1744"
+                    # CN 语义：IC>0（因子正向预测）= 红(UP)；IC<0 = 绿(DOWN)
+                    colors = [UP if v > 0 else DOWN
                               for v in ic_df[ic_col].fillna(0)]
                     fig.add_trace(go.Bar(
                         x=ic_df["Factor"], y=ic_df[ic_col],
@@ -100,9 +102,9 @@ def render():
                         text=[f"{v:.4f}" for v in ic_df[ic_col]],
                         textposition="outside",
                     ))
-                    fig.add_hline(y=0.03, line_dash="dash", line_color="#888",
+                    fig.add_hline(y=0.03, line_dash="dash", line_color=FLAT,
                                   annotation_text="IC=0.03 阈值")
-                    fig.add_hline(y=-0.03, line_dash="dash", line_color="#888")
+                    fig.add_hline(y=-0.03, line_dash="dash", line_color=FLAT)
                     fig.update_layout(
                         title=f"因子 IC 柱状图 ({ic_col})",
                         height=400, margin=dict(l=20, r=20, t=40, b=80),
@@ -198,7 +200,7 @@ def render():
                 imp = result["feature_importance"]
                 fig = go.Figure(data=go.Bar(
                     x=imp["factor"], y=imp["importance"],
-                    marker_color="#42A5F5",
+                    marker_color=CATEGORICAL[0],
                     text=[f"{v:.0f}" for v in imp["importance"]],
                     textposition="outside",
                 ))
@@ -262,7 +264,9 @@ def _render_stratified(strat_df: pd.DataFrame, source_name: str):
     # 条形图：每组平均收益
     fig = make_subplots(rows=1, cols=2, subplot_titles=("各组平均收益(%)", "各组胜率(%)"))
 
-    colors = ["#FF1744", "#FF9100", "#FFF176", "#81C784", "#00C853"]
+    # 组 1..5 = 评分从低到高（stratified_backtest 用 qcut labels=1..5）；
+    # CN 语义：低分=绿(DOWN)、高分=红(UP) → DIVERGING_5 原序即 [绿…红]
+    colors = [c for _, c in DIVERGING_5]
     fig.add_trace(
         go.Bar(x=strat_df["group"].astype(str), y=strat_df["avg_fwd_return"],
                marker_color=colors[:len(strat_df)],

@@ -7,6 +7,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from ui.theme import MUTED
+
 # 中文字体设置
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
@@ -26,7 +28,7 @@ def plot_backtest(results: dict, save_path: str | None = "backtest_result.png") 
         ax1.plot(equity.index, equity.values, color="#1f77b4", linewidth=1.5)
         ax1.fill_between(equity.index, equity.values, equity.values[0],
                           alpha=0.1, color="#1f77b4")
-        ax1.axhline(y=equity.values[0], color="gray", linestyle="--", linewidth=0.8, label="初始资金")
+        ax1.axhline(y=equity.values[0], color=MUTED, linestyle="--", linewidth=0.8, label="初始资金")
         ax1.set_ylabel("资金 (¥)")
         ax1.legend(loc="upper left")
     ax1.set_title("资金曲线")

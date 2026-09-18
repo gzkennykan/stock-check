@@ -25,6 +25,8 @@ from data.industry_db import (
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from ui.theme import INFO, UP, DOWN, CATEGORICAL, FLAT, rgba
+
 
 def _add_names(df: pd.DataFrame, sym_col: str = "symbol") -> pd.DataFrame:
     """给 DataFrame 添加股票名称列"""
@@ -116,7 +118,7 @@ def _render_factor_ranking():
     # 分数分布直方图
     fig = go.Figure(data=[go.Histogram(
         x=df["composite"], nbinsx=50,
-        marker_color="#1E88E5", opacity=0.8,
+        marker_color=INFO, opacity=0.8,
     )])
     fig.update_layout(
         height=200, template="winnerk",
@@ -260,7 +262,7 @@ def _render_industry_rotation():
             # 柱状图
             plot_df = mom.head(30).copy()
             plot_df = plot_df.sort_values("composite_momentum", ascending=True)
-            colors = ["#E53935" if v >= 50 else "#1E8E4A"
+            colors = [UP if v >= 50 else DOWN
                       for v in plot_df["composite_momentum"]]
             fig = go.Figure(data=[go.Bar(
                 x=plot_df["composite_momentum"].values,
@@ -275,7 +277,7 @@ def _render_industry_rotation():
                 margin=dict(l=20, r=50, t=10, b=10),
                 xaxis_title="综合动量得分",
             )
-            fig.add_vline(x=50, line_dash="dash", line_color="gray", opacity=0.5)
+            fig.add_vline(x=50, line_dash="dash", line_color=FLAT, opacity=0.5)
             st.plotly_chart(fig, width='stretch', key="ind_mom_chart")
 
             # 完整表格
@@ -363,9 +365,9 @@ def _render_industry_rotation():
         fig = go.Figure(data=[go.Scatter(
             x=close_norm.index, y=close_norm.values,
             mode="lines", name=name,
-            line=dict(color="#1E88E5", width=2),
+            line=dict(color=INFO, width=2),
         )])
-        fig.add_hline(y=100, line_dash="dash", line_color="gray", opacity=0.5)
+        fig.add_hline(y=100, line_dash="dash", line_color=FLAT, opacity=0.5)
         fig.update_layout(
             height=350, template="winnerk",
             margin=dict(l=10, r=10, t=10, b=10),
@@ -542,14 +544,14 @@ def _render_batch_backtest():
     top20 = r.head(20).copy()
     names = get_stock_name_map()
     top20["label"] = top20["symbol"].apply(lambda s: f"{s} {names.get(s, '')}")
-    colors_r = ["#E53935" if v >= 0 else "#1E8E4A" for v in top20["total_return"]]
+    colors_r = [UP if v >= 0 else DOWN for v in top20["total_return"]]
     fig = go.Figure(data=[go.Bar(
         x=top20["total_return"].values, y=top20["label"].values, orientation="h",
         marker_color=colors_r,
         text=[f"{v:+.1f}%" for v in top20["total_return"].values],
         textposition="outside",
     )])
-    fig.add_vline(x=0, line_dash="dash", line_color="gray", opacity=0.5)
+    fig.add_vline(x=0, line_dash="dash", line_color=FLAT, opacity=0.5)
     fig.update_layout(height=400, template="winnerk", margin=dict(l=20, r=50, t=10, b=10))
     st.plotly_chart(fig, width='stretch', key="bb_chart")
 
@@ -603,10 +605,10 @@ def _render_quant_signals():
             fig = go.Figure()
             fig.add_trace(go.Scatter(
                 x=bd.index, y=bd["signal"], mode="lines",
-                name="信号", line=dict(color="#1E88E5", width=2),
+                name="信号", line=dict(color=INFO, width=2),
             ))
-            fig.add_hline(y=75, line_dash="dash", line_color="#E53935", opacity=0.5, annotation_text="顶部")
-            fig.add_hline(y=25, line_dash="dash", line_color="#4CAF50", opacity=0.5, annotation_text="底部")
+            fig.add_hline(y=75, line_dash="dash", line_color=UP, opacity=0.5, annotation_text="顶部")
+            fig.add_hline(y=25, line_dash="dash", line_color=DOWN, opacity=0.5, annotation_text="底部")
             fig.update_layout(height=300, template="winnerk",
                               margin=dict(l=10, r=10, t=10, b=10),
                               yaxis_range=[0, 100], yaxis_title="择时信号")
@@ -790,7 +792,7 @@ def _render_fund_flow():
         fig = make_subplots(specs=[[{"secondary_y": True}]])
 
         net_vals = chart_data[net_col] / 1e8
-        colors = ["#ef5350" if v < 0 else "#26a69a" for v in net_vals]
+        colors = [DOWN if v < 0 else UP for v in net_vals]
         fig.add_trace(
             go.Bar(
                 x=chart_data["date"], y=net_vals,
@@ -804,7 +806,7 @@ def _render_fund_flow():
             go.Scatter(
                 x=chart_data["date"], y=chart_data[close_col],
                 name="收盘价(元)", mode="lines+markers",
-                line=dict(color="#2196F3", width=2),
+                line=dict(color=INFO, width=2),
                 marker=dict(size=4),
             ),
             secondary_y=True,
@@ -946,7 +948,7 @@ def _render_stock_diagnosis():
         ma_val = trend.get(f"ma{n}_val")
         vs = trend.get(f"vs_ma{n}", "无数据")
         with col:
-            color = "#26a69a" if vs == "上方" else "#ef5350"
+            color = UP if vs == "上方" else DOWN
             ma_str = f"¥{ma_val:.2f}" if ma_val else "N/A"
             st.metric(f"MA{n} ({ma_str})", f"价格在{vs}", delta_color="normal")
 
@@ -1010,12 +1012,12 @@ def _render_stock_diagnosis():
         fig_chip.add_trace(go.Scatter(
             x=cd_df["price_bin"], y=cd_df["chip_pct"],
             mode="lines", fill="tozeroy", name="筹码占比",
-            line=dict(color="#42A5F5", width=2),
-            fillcolor="rgba(66,165,245,0.3)",
+            line=dict(color=CATEGORICAL[0], width=2),
+            fillcolor=rgba(CATEGORICAL[0], 0.3),
         ))
-        fig_chip.add_vline(x=chip["current_price"], line_dash="dash", line_color="#ef5350",
+        fig_chip.add_vline(x=chip["current_price"], line_dash="dash", line_color=UP,
                            annotation_text=f"现价 {chip['current_price']:.2f}")
-        fig_chip.add_vline(x=chip["avg_cost"], line_dash="dot", line_color="#26a69a",
+        fig_chip.add_vline(x=chip["avg_cost"], line_dash="dot", line_color=DOWN,
                            annotation_text=f"成本 {chip['avg_cost']:.2f}")
         fig_chip.update_layout(
             height=320,
@@ -1048,7 +1050,7 @@ def _render_stock_diagnosis():
                 x=recent.index, open=recent["open"], high=recent["high"],
                 low=recent["low"], close=recent["close"], name="K线"
             ))
-            for n, color in [(20, "#1f77b4"), (60, "#ff7f0e"), (120, "#2ca02c")]:
+            for n, color in [(20, CATEGORICAL[0]), (60, CATEGORICAL[1]), (120, CATEGORICAL[2])]:
                 col_name = f"ma{n}"
                 if col_name in recent.columns:
                     fig_kl.add_trace(go.Scatter(
@@ -1083,7 +1085,7 @@ def _render_stock_diagnosis():
                     if len(common) > 0:
                         ff_aligned = ff_df_idx.loc[common]
                         net_vals = ff_aligned[net_col] / 1e8
-                        colors = ["#ef5350" if v < 0 else "#26a69a" for v in net_vals]
+                        colors = [DOWN if v < 0 else UP for v in net_vals]
                         fig_combo.add_trace(
                             go.Bar(x=ff_aligned.index, y=net_vals, name="净额(亿)",
                                    marker_color=colors, opacity=0.85),
@@ -1096,12 +1098,12 @@ def _render_stock_diagnosis():
             if "macd" in recent.columns and "macd_signal" in recent.columns:
                 fig_combo.add_trace(
                     go.Scatter(x=recent.index, y=recent["macd"], name="MACD",
-                               line=dict(color="#1f77b4", width=1.5)), row=2, col=1)
+                               line=dict(color=CATEGORICAL[0], width=1.5)), row=2, col=1)
                 fig_combo.add_trace(
                     go.Scatter(x=recent.index, y=recent["macd_signal"], name="Signal",
-                               line=dict(color="#ff7f0e", width=1)), row=2, col=1)
+                               line=dict(color=CATEGORICAL[1], width=1)), row=2, col=1)
                 # hist as bar
-                hist_colors = ["#ef5350" if v < 0 else "#26a69a" for v in recent["macd_hist"].fillna(0)]
+                hist_colors = [DOWN if v < 0 else UP for v in recent["macd_hist"].fillna(0)]
                 fig_combo.add_trace(
                     go.Bar(x=recent.index, y=recent["macd_hist"], name="Hist",
                            marker_color=hist_colors, opacity=0.6), row=2, col=1)

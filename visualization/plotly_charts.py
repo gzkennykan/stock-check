@@ -6,6 +6,8 @@ from plotly.subplots import make_subplots
 import pandas as pd
 import numpy as np
 
+from ui.theme import INFO, WARN, UP, DOWN, CATEGORICAL, FLAT, rgba
+
 
 def plot_equity_drawdown(equity: pd.Series, bm_equity: pd.Series = None,
                          bm_name: str = "基准") -> go.Figure:
@@ -25,8 +27,8 @@ def plot_equity_drawdown(equity: pd.Series, bm_equity: pd.Series = None,
     fig.add_trace(go.Scatter(
         x=equity.index, y=equity.values,
         mode="lines", name="策略资金",
-        fill="tozeroy", fillcolor="rgba(30,136,229,0.1)",
-        line=dict(color="#1E88E5", width=2),
+        fill="tozeroy", fillcolor=rgba(INFO, 0.1),
+        line=dict(color=INFO, width=2),
         hovertemplate="%{x|%Y-%m-%d}<br>策略: ¥%{y:,.0f}<extra></extra>"
     ), row=1, col=1)
 
@@ -35,7 +37,7 @@ def plot_equity_drawdown(equity: pd.Series, bm_equity: pd.Series = None,
         fig.add_trace(go.Scatter(
             x=bm_equity.index, y=bm_equity.values,
             mode="lines", name=bm_name,
-            line=dict(color="#FF9800", width=1.5, dash="dot"),
+            line=dict(color=WARN, width=1.5, dash="dot"),
             hovertemplate=f"%{{x|%Y-%m-%d}}<br>{bm_name}: ¥%{{y:,.0f}}<extra></extra>"
         ), row=1, col=1)
         # 收益率对比
@@ -44,12 +46,12 @@ def plot_equity_drawdown(equity: pd.Series, bm_equity: pd.Series = None,
         fig.add_trace(go.Scatter(
             x=bm_return.index, y=(strat_return - bm_return).values,
             mode="lines", name="超额收益",
-            fill="tozeroy", fillcolor="rgba(76,175,80,0.15)",
-            line=dict(color="#4CAF50", width=1),
+            fill="tozeroy", fillcolor=rgba(CATEGORICAL[3], 0.15),
+            line=dict(color=CATEGORICAL[3], width=1),
             hovertemplate="%{x|%Y-%m-%d}<br>超额收益: %{y:.2f}%<extra></extra>"
         ), row=2, col=1)
     else:
-        fig.add_hline(y=equity.values[0], line_dash="dash", line_color="gray",
+        fig.add_hline(y=equity.values[0], line_dash="dash", line_color=FLAT,
                       opacity=0.5, row=1, col=1,
                       annotation_text="初始资金")
 
@@ -57,8 +59,8 @@ def plot_equity_drawdown(equity: pd.Series, bm_equity: pd.Series = None,
     fig.add_trace(go.Scatter(
         x=drawdown.index, y=drawdown.values,
         mode="lines", name="回撤",
-        fill="tozeroy", fillcolor="rgba(229,57,53,0.3)",
-        line=dict(color="#E53935", width=1),
+        fill="tozeroy", fillcolor=rgba(DOWN, 0.3),
+        line=dict(color=DOWN, width=1),
         hovertemplate="%{x|%Y-%m-%d}<br>回撤: %{y:.2f}%<extra></extra>"
     ), row=2, col=1)
 
@@ -87,14 +89,14 @@ def plot_kline(df: pd.DataFrame) -> go.Figure:
         x=df.index, open=df["open"], high=df["high"],
         low=df["low"], close=df["close"],
         name="K线",
-        increasing=dict(line=dict(color="#E53935"), fillcolor="#E53935"),
-        decreasing=dict(line=dict(color="#1E8E4A"), fillcolor="#1E8E4A"),
+        increasing=dict(line=dict(color=UP), fillcolor=UP),
+        decreasing=dict(line=dict(color=DOWN), fillcolor=DOWN),
         hovertemplate="%{x|%Y-%m-%d}<br>O: ¥%{open:.2f}<br>H: ¥%{high:.2f}<br>"
                        "L: ¥%{low:.2f}<br>C: ¥%{close:.2f}<extra></extra>"
     ), row=1, col=1)
 
     # 成交量
-    colors = ["#E53935" if df["close"].iloc[i] >= df["open"].iloc[i] else "#1E8E4A"
+    colors = [UP if df["close"].iloc[i] >= df["open"].iloc[i] else DOWN
               for i in range(len(df))]
     fig.add_trace(go.Bar(
         x=df.index, y=df["volume"],
@@ -124,14 +126,14 @@ def plot_comparison_chart(results: dict[str, dict]) -> go.Figure:
 
     fig = make_subplots(rows=1, cols=3, subplot_titles=("年化收益 (%)", "夏普比率", "最大回撤 (%)"))
 
-    colors_ret = ["#4CAF50" if v > 0 else "#E53935" for v in annual]
+    colors_ret = [UP if v > 0 else DOWN for v in annual]
     fig.add_trace(go.Bar(x=names, y=annual, marker_color=colors_ret,
                          text=[f"{v:.1f}%" for v in annual], textposition="outside"),
                   row=1, col=1)
-    fig.add_trace(go.Bar(x=names, y=sharpe, marker_color="#1E88E5",
+    fig.add_trace(go.Bar(x=names, y=sharpe, marker_color=INFO,
                          text=[f"{v:.2f}" for v in sharpe], textposition="outside"),
                   row=1, col=2)
-    fig.add_trace(go.Bar(x=names, y=dd, marker_color="#E53935",
+    fig.add_trace(go.Bar(x=names, y=dd, marker_color=DOWN,
                          text=[f"{v:.1f}%" for v in dd], textposition="outside"),
                   row=1, col=3)
 
@@ -145,7 +147,7 @@ def plot_comparison_curves(curves: dict[str, pd.Series]) -> go.Figure:
     if not curves:
         return go.Figure()
     fig = go.Figure()
-    colors = ["#1E88E5", "#E53935", "#43A047"]
+    colors = CATEGORICAL[:3]
     for i, (name, series) in enumerate(curves.items()):
         pct = (series / series.iloc[0] - 1) * 100
         fig.add_trace(go.Scatter(
@@ -153,7 +155,7 @@ def plot_comparison_curves(curves: dict[str, pd.Series]) -> go.Figure:
             name=name, line=dict(color=colors[i % 3], width=2),
             hovertemplate=f"{name}<br>%{{x|%Y-%m-%d}}<br>收益率: %{{y:.2f}}%<extra></extra>"
         ))
-    fig.add_hline(y=0, line_dash="dash", line_color="gray", opacity=0.5)
+    fig.add_hline(y=0, line_dash="dash", line_color=FLAT, opacity=0.5)
     fig.update_layout(
         height=400, template="winnerk",
         hovermode="x unified",
@@ -182,7 +184,7 @@ def plot_optimization_history(trials_df: pd.DataFrame, param_names: list[str]) -
         y_vals = trials_df["value"]
         fig.add_trace(go.Scatter(
             x=x_vals, y=y_vals, mode="markers",
-            marker=dict(size=8, opacity=0.6, color="#1E88E5"),
+            marker=dict(size=8, opacity=0.6, color=INFO),
             hovertemplate=f"{p}: %{{x}}<br>目标: %{{y:.4f}}<extra></extra>",
             name=p
         ), row=1, col=i + 1)
@@ -210,7 +212,7 @@ def plot_horizontal_bars(
         text_format: 标签文本格式
     """
     if colors is None:
-        colors = ["#E53935" if v >= 0 else "#1E8E4A" for v in values]
+        colors = [UP if v >= 0 else DOWN for v in values]
     fig = go.Figure(data=[go.Bar(
         x=list(values), y=list(labels), orientation="h",
         marker_color=colors,
@@ -219,7 +221,7 @@ def plot_horizontal_bars(
         hovertemplate="%{y}<br>%{x}<extra></extra>",
     )])
     if zero_line:
-        fig.add_vline(x=0, line_dash="dash", line_color="gray", opacity=0.5)
+        fig.add_vline(x=0, line_dash="dash", line_color=FLAT, opacity=0.5)
     if height is None:
         height = max(300, len(labels) * 24)
     fig.update_layout(

@@ -3,6 +3,7 @@ import streamlit as st
 import pandas as pd
 from data.fundamental import fetch_financial_indicators, fetch_performance_forecast
 from utils import fmt_yuan, round_df
+from ui.theme import INFO, BORDER, rgba
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -34,14 +35,14 @@ def _plot_financial_radar(data: dict) -> go.Figure:
     fig = go.Figure()
     fig.add_trace(go.Scatterpolar(
         r=values, theta=categories, fill="toself",
-        name="当前值", line=dict(color="#1E88E5", width=2),
-        fillcolor="rgba(30,136,229,0.3)",
+        name="当前值", line=dict(color=INFO, width=2),
+        fillcolor=rgba(INFO, 0.3),
         hovertemplate="%{theta}: %{r:.2f}%<extra></extra>"
     ))
     # 参考线
     fig.add_trace(go.Scatterpolar(
         r=thresholds, theta=categories, fill="none",
-        name="参考线", line=dict(color="#BDBDBD", width=1, dash="dot"),
+        name="参考线", line=dict(color=BORDER, width=1, dash="dot"),
         hovertemplate="%{theta}参考: %{r:.2f}%<extra></extra>"
     ))
 
