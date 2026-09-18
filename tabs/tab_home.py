@@ -253,19 +253,25 @@ def _render_fund_flow() -> None:
 
 def _render_quick_links() -> None:
     st.subheader("🚀 快捷入口")
+    # 每个入口渲染成一张卡片（方案 B：白底描边卡 + 一行说明）。
     # label 只写纯文字：图标由 app.py 中 st.Page(..., icon=...) 统一提供。
     # 若在 label 里再写一遍 emoji，st.page_link 会「页面 icon + label 内嵌 icon」
     # 叠加渲染，出现双图标。
+    # 说明文案依据各页面模块顶部 docstring 与 render() 文案撰写，≤14 字、不含营销话术。
     links = [
-        ("workflow", "选股工作流"),
-        ("screener", "智能选股"),
-        ("backtest", "单策略回测"),
-        ("database", "数据中心"),
+        ("workflow", "选股工作流", "按步骤走完整流程"),
+        ("screener", "智能选股", "按条件批量筛股"),
+        ("backtest", "单策略回测", "单只股票历史回测"),
+        ("database", "数据中心", "本地数据库管理与下载"),
     ]
     cols = st.columns(len(links))
-    for col, (url_path, label) in zip(cols, links):
+    for col, (url_path, label, desc) in zip(cols, links):
         with col:
-            nav_link(url_path, label)
+            # st.container(key=...) → 官方 .st-key-quicklink-<url_path> 挂载点，
+            # 卡片外观由 ui/theme.py 的 B4b 段 CSS 驱动。
+            with st.container(key=f"quicklink-{url_path}"):
+                nav_link(url_path, label)
+                st.caption(desc)
 
 
 # ═══════════════════════ 页面入口 ═══════════════════════

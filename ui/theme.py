@@ -329,6 +329,75 @@ def apply_global_css() -> None:
             background: {BG};
         }}
 
+        /* ================= B4b 首页快捷入口卡片（方案 B） =================
+           挂载点：tabs/tab_home.py 用 st.container(key=f"quicklink-{{url_path}}")
+           输出的官方 .st-key-quicklink-* 类（真机 DOM 已确认）。
+           作用域限定 [data-testid="stMain"]，避免影响侧边栏导航项。
+           放在 B4 之后：内容区 page_link 无既有基础规则（theme.py 里的
+           stPageLink-NavLink 规则全部作用域在 Sidebar），同权重下后出现者胜。 */
+        /* position: relative 使标题链接的 ::after 以整张卡为定位基准，实现整卡可点。 */
+        [data-testid="stMain"] [class*="st-key-quicklink-"] {{
+            position: relative;
+            background: {BG};
+            border: 1px solid {BORDER};
+            border-radius: {RADIUS}px;
+            box-shadow: {SHADOW_SM};
+            padding: 14px 16px;
+            min-height: 88px;
+            height: 100%;
+            transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+        }}
+        [data-testid="stMain"] [class*="st-key-quicklink-"]:hover {{
+            border-color: {ACCENT};
+            box-shadow: {SHADOW_MD};
+        }}
+        /* 标题：抹掉 Streamlit 默认链接外观，改成卡片标题观感 */
+        [data-testid="stMain"] [class*="st-key-quicklink-"] [data-testid="stPageLink-NavLink"] {{
+            padding: 0;
+            margin: 0;
+            background: transparent !important;
+            color: {TEXT} !important;
+            font-weight: 500;
+        }}
+        [data-testid="stMain"] [class*="st-key-quicklink-"] [data-testid="stPageLink-NavLink"] p,
+        [data-testid="stMain"] [class*="st-key-quicklink-"] [data-testid="stPageLink-NavLink"] span {{
+            color: inherit !important;
+        }}
+        [data-testid="stMain"] [class*="st-key-quicklink-"] [data-testid="stPageLink-NavLink"]:hover {{
+            color: {ACCENT} !important;
+        }}
+        /* Streamlit 的 .stElementContainer 自带 position:relative，会成为 <a>::after 的
+           定位基准（= <a> 自身大小），导致热区撑不满卡片。故在卡片内把它还原为 static，
+           使最近的已定位祖先回到卡片容器（上面刚设 relative）→ ::after 才能铺满整卡。 */
+        [data-testid="stMain"] [class*="st-key-quicklink-"] [data-testid="stElementContainer"] {{
+            position: static;
+        }}
+        /* 整卡点击热区（stretched link）：<a> 保持 static，其 ::after 相对已定位的卡片
+           容器 inset:0 铺满整卡；点 ::after 等价于点该 <a> → 整卡可导航。
+           z-index:1 必需：说明行所在的 .stMarkdown/<p> 是 static 但在实测里会盖在
+           z-index:auto 的覆盖层之上，导致点说明行不跳转；提权后整卡（含说明行）统一可点。
+           代价：说明行文字被透明覆盖层压住后不可再选中/复制（已知且可接受）。 */
+        [data-testid="stMain"] [class*="st-key-quicklink-"] [data-testid="stPageLink-NavLink"]::after {{
+            content: "";
+            position: absolute;
+            inset: 0;
+            border-radius: inherit;
+            z-index: 1;
+        }}
+        /* 说明行：MUTED + 小一号字 */
+        [data-testid="stMain"] [class*="st-key-quicklink-"] [data-testid="stCaptionContainer"] p {{
+            color: {MUTED} !important;
+            font-size: {FONT_CAPTION}px;
+        }}
+        /* 窄视口（≤1024px）下若某张卡的说明换行成 2 行，会把它撑到 ~104px 而其余仍是
+           88px → 一行卡片下沿不齐。这里用 :has() 精确限定「含快捷入口卡的列」，把列内容层
+           与 Streamlit 的 stLayoutWrapper 撑满行高；配合卡片 height:100%，使 4 卡恒等高
+           （不裁文案、不缩短描述）。用 > 直接子代链，避免误伤卡片内部嵌套的 stLayoutWrapper。 */
+        [data-testid="stMain"] [data-testid="stColumn"]:has([class*="st-key-quicklink-"]) > [data-testid="stVerticalBlock"],
+        [data-testid="stMain"] [data-testid="stColumn"]:has([class*="st-key-quicklink-"]) > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"] {{
+            height: 100%;
+        }}
+
         /* ================= B5 标题层级归一（仅主内容区） ================= */
         /* 用 [data-testid="stMain"] 作用域天然排除侧边栏；字重只用 400/500 */
         [data-testid="stMain"] h1,
