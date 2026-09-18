@@ -1,12 +1,45 @@
 """
 回测公共函数：数据加载、指标展示、交易明细
 """
+import inspect
+
 import streamlit as st
 import pandas as pd
 from data.fetcher import fetch_data, fetch_benchmark
 from backtest.engine import run_backtest
 from analysis.metrics import compute_metrics, compute_benchmark_metrics
-from config import INITIAL_CASH, DEFAULT_BENCHMARK
+from config import (INITIAL_CASH, DEFAULT_BENCHMARK, COST_PROFILES, DEFAULT_COST_PROFILE)
+from ui.theme import WARN
+
+
+def get_cost_params() -> tuple[float, float]:
+    """返回当前交易成本档对应的 ``(slippage, transfer_fee)``。
+
+    读取 ``st.session_state["cost_profile"]``（由 ``ui/sidebar.py`` 写入）。
+    档位名缺失或不在 ``config.COST_PROFILES`` 中时安全降级到默认档，**绝不抛 KeyError**。
+    """
+    name = st.session_state.get("cost_profile", DEFAULT_COST_PROFILE)
+    profile = COST_PROFILES.get(name) or COST_PROFILES[DEFAULT_COST_PROFILE]
+    return float(profile["slippage"]), float(profile["transfer_fee"])
+
+
+def _call_run_backtest(strategy_cls, df, params, symbol: str, name: str) -> dict:
+    """按冻结契约调用 ``run_backtest`` 并透传交易成本档。
+
+    上游 ``backtest/engine.run_backtest`` 的 ``slippage`` / ``transfer_fee`` 形参由
+    ``backtest-kernel-engineer`` 落地。若这两个形参尚未合入（T2 未到），本函数自动
+    降级为旧签名调用，避免整个 UI 直接崩溃；T2 落地后即全量透传成本档。
+    """
+    slippage, transfer_fee = get_cost_params()
+    try:
+        accepts_cost = {"slippage", "transfer_fee"} <= set(
+            inspect.signature(run_backtest).parameters)
+    except (TypeError, ValueError):
+        accepts_cost = False
+    if accepts_cost:
+        return run_backtest(strategy_cls, df, params, symbol=symbol, name=name,
+                            slippage=slippage, transfer_fee=transfer_fee)
+    return run_backtest(strategy_cls, df, params, symbol=symbol, name=name)
 
 
 def get_stock_name(symbol: str) -> str:
@@ -70,8 +103,8 @@ def run_single_backtest(symbol, strategy_cls, params, start, end,
 
     kwargs = dict(params or {})
     kwargs["market_timing"] = market_timing
-    result = run_backtest(strategy_cls, df, kwargs,
-                          symbol=str(symbol).zfill(6), name=get_stock_name(symbol))
+    result = _call_run_backtest(strategy_cls, df, kwargs,
+                                symbol=str(symbol).zfill(6), name=get_stock_name(symbol))
     if "error" in result:
         st.error(result["error"])
         return None
@@ -117,8 +150,66 @@ def run_single_backtest(symbol, strategy_cls, params, start, end,
     }
 
 
-def display_metric_cards(metrics):
-    """显示指标卡片行"""
+def _session_date_range() -> str:
+    """从 ``session_state`` 取当前回测区间，返回 ``YYYY-MM-DD ~ YYYY-MM-DD``。"""
+    s = st.session_state.get("start_date")
+    e = st.session_state.get("end_date")
+    try:
+        return f"{s.strftime('%Y-%m-%d')} ~ {e.strftime('%Y-%m-%d')}"
+    except Exception:
+        return "区间未知"
+
+
+def _closed_trade_count(trades) -> int | None:
+    """从 backtrader TradeAnalyzer 结果取已平仓笔数（``total.closed``）。
+
+    取不到返回 ``None``（绝不编造数字）；兼容不同版本里仅有 ``total.total`` 的情况。
+    """
+    if not trades:
+        return None
+    try:
+        total = trades.get("total", {})
+        if not isinstance(total, dict):
+            return None
+        if "closed" in total:
+            return int(total["closed"])
+        if "total" in total:
+            return int(total["total"])
+    except Exception:
+        return None
+    return None
+
+
+def display_metric_cards(metrics, trades=None, date_range: str | None = None,
+                         cost_profile: str | None = None) -> None:
+    """绩效指标卡 + 强制披露（样本量 n / 回测区间 / 成本档 / 非预测声明）。
+
+    参数:
+        metrics: ``analysis.metrics.MetricsResult``。
+        trades: 可选，backtrader TradeAnalyzer 结果；用于取 ``total.closed`` 作 n。
+            缺省时回退到 ``metrics.total_trades``（与前者同源，均为已平仓笔数）。
+        date_range: 可选，覆盖默认区间（默认取 ``session_state`` 的起止日期）。
+        cost_profile: 可选，覆盖默认成本档名（默认取 ``session_state["cost_profile"]``）。
+
+    注意：本函数**不改变**任何指标的计算口径，仅在展示层补充披露信息。
+    """
+    # ── 强制披露条：n / 区间 / 成本档 / 免责 ──
+    n = _closed_trade_count(trades)
+    if n is None:
+        n = getattr(metrics, "total_trades", None)
+    n_disp = str(n) if isinstance(n, int) else "未知"
+    rng = date_range or _session_date_range()
+    cost_name = cost_profile or st.session_state.get("cost_profile", DEFAULT_COST_PROFILE)
+    st.caption(f"🧾 样本 n={n_disp} 笔 · 区间 {rng} · 成本档：{cost_name} · 历史回测，非预测")
+    if isinstance(n, int) and n < 30:
+        st.markdown(
+            f"<div style='color:{WARN};font-weight:600;font-size:14px;"
+            f"border-left:3px solid {WARN};padding:2px 0 2px 8px;margin:2px 0 6px;'>"
+            f"⚠ 样本过小 (n={n})：统计显著性不足，指标仅供参考，请勿据此实盘。</div>",
+            unsafe_allow_html=True,
+        )
+
+    # ── 指标卡（计算口径保持不变）──
     c1, c2, c3, c4 = st.columns(4)
     with c1:
         delta_color = "normal" if metrics.total_return >= 0 else "inverse"

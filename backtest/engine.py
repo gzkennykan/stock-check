@@ -12,10 +12,10 @@ from .broker import set_a_share_broker
 class CerebroBuilder:
     """封装 cerebro 的创建和配置"""
 
-    def __init__(self, initial_cash: float = INITIAL_CASH):
+    def __init__(self, initial_cash: float = INITIAL_CASH, slippage=None, transfer_fee=None):
         self.cerebro = bt.Cerebro()
         self.cerebro.broker.setcash(initial_cash)
-        set_a_share_broker(self.cerebro)
+        set_a_share_broker(self.cerebro, slippage=slippage, transfer_fee=transfer_fee)
 
     def add_data(self, df: pd.DataFrame, name: str = "data") -> None:
         """添加行情数据"""
@@ -39,7 +39,8 @@ class CerebroBuilder:
 
 
 def run_backtest(strategy_cls, df: pd.DataFrame, strategy_params: dict | None = None,
-                 symbol: str = "", name: str = "") -> dict:
+                 symbol: str = "", name: str = "",
+                 slippage: float | None = None, transfer_fee: float | None = None) -> dict:
     """
     运行单次回测，返回结果字典。
 
@@ -48,11 +49,13 @@ def run_backtest(strategy_cls, df: pd.DataFrame, strategy_params: dict | None = 
         df: 行情数据 DataFrame (需包含 open/high/low/close/volume)
         strategy_params: 策略参数字典
         symbol: 股票代码（用于涨跌停幅度判断）
-        name: 股票名称（用于 ST 识别）
+        name: 股票名称（用于涨跌停分档：识别 ST/*ST 切换幅度）
+        slippage: 滑点比例；None -> config.SLIPPAGE（现实档 0.001）
+        transfer_fee: 过户费率；None -> config.TRANSFER_FEE（双向 0.00001）
     返回:
         包含策略实例、分析器结果、最终资金的字典
     """
-    builder = CerebroBuilder()
+    builder = CerebroBuilder(slippage=slippage, transfer_fee=transfer_fee)
     builder.add_data(df)
     kwargs = dict(strategy_params or {})
     kwargs.setdefault("symbol", symbol)
@@ -81,7 +84,8 @@ def run_backtest(strategy_cls, df: pd.DataFrame, strategy_params: dict | None = 
 
 
 def run_multi_backtest(strategy_map: dict, df: pd.DataFrame,
-                       symbol: str = "", name: str = "") -> dict[str, dict]:
+                       symbol: str = "", name: str = "",
+                       slippage: float | None = None, transfer_fee: float | None = None) -> dict[str, dict]:
     """
     运行多策略回测对比。
 
@@ -89,14 +93,19 @@ def run_multi_backtest(strategy_map: dict, df: pd.DataFrame,
         strategy_map: {"策略名": (策略类, 参数字典)}  e.g. {"MACross": (MACrossStrategy, {"fast": 5} ...)}
         df: 行情数据
         symbol: 股票代码（涨跌停幅度判断）
-        name: 股票名称
+        name: 股票名称（原样透传给各策略，勿被循环变量覆盖）
+        slippage: 滑点比例；None -> config.SLIPPAGE
+        transfer_fee: 过户费率；None -> config.TRANSFER_FEE
     返回:
         {"策略名": 结果字典, ...}
     """
     results = {}
-    for name, (cls, params) in strategy_map.items():
-        print(f"\n{'='*50}\n运行策略: {name}\n{'='*50}")
-        results[name] = run_backtest(cls, df, params, symbol=symbol, name=name)
+    for strat_name, (cls, params) in strategy_map.items():
+        print(f"\n{'='*50}\n运行策略: {strat_name}\n{'='*50}")
+        results[strat_name] = run_backtest(
+            cls, df, params, symbol=symbol, name=name,
+            slippage=slippage, transfer_fee=transfer_fee,
+        )
     return results
 
 

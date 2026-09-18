@@ -11,7 +11,9 @@ import re
 
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+from datetime import date
+
+import config
 
 from .theme import UP, DOWN, MUTED, BG_APP, ACCENT
 
@@ -251,13 +253,44 @@ def render_backtest_params(strategy_map: dict) -> None:
         st.session_state["params"] = params
 
         st.subheader("回测日期")
-        start_date = st.date_input("起始日期", value=datetime(2024, 1, 1), key="bt_start")
-        end_date = st.date_input("结束日期", value=datetime(2025, 5, 8), key="bt_end")
+        # 默认区间统一从 config 读，禁止再出现字面量日期（旧值 2024-01-01~2025-05-08 是
+        # 样本内「蜜罐窗口」：仅约 1.3 年、年化约为全区间两倍、样本外衰减 4~9pp）。
+        # ⚠️ 组件 key 用 *_input：原 key="bt_start"/"bt_end" 与 tab1_backtest._store_backtest_meta
+        #    写入的元数据键同名，导致每次跑完回测抛
+        #    StreamlitAPIException("bt_start cannot be modified after the widget ... instantiated")。
+        #    契约键仍是 st.session_state["start_date"]/["end_date"]（保持不变）。
+        start_date = st.date_input(
+            "起始日期",
+            value=date.fromisoformat(config.DEFAULT_START),
+            key="bt_start_input",
+            help="默认覆盖本地库全量区间（2021-08 起）。旧默认窗口（2024-01-01 起）仅约 1.3 年"
+                 "且落在样本内，实测其年化约为全区间两倍、样本外衰减 4~9pp，已弃用。",
+        )
+        end_date = st.date_input(
+            "结束日期",
+            value=date.fromisoformat(config.DEFAULT_END),
+            key="bt_end_input",
+            help="默认取库内最新交易日，便于与样本外表现对照。",
+        )
+        st.caption("默认区间已覆盖本地全量数据；旧默认属样本内「蜜罐窗口」，其年化约为全区间两倍、"
+                   "样本外衰减 4~9pp，故弃用。")
         st.session_state["start_date"] = start_date
         st.session_state["end_date"] = end_date
 
         initial_cash = st.number_input("初始资金 (元)", value=1000000, step=100000)
         st.session_state["initial_cash"] = initial_cash
+
+        st.subheader("交易成本档")
+        _cost_profile_names = list(config.COST_PROFILES)
+        cost_profile = st.selectbox(
+            "交易成本档",
+            _cost_profile_names,
+            index=_cost_profile_names.index(config.DEFAULT_COST_PROFILE),
+            help="乐观＝旧口径（滑点 0.01%、无过户费，仅用于对比）；"
+                 "现实＝1 跳滑点 + 过户费（默认）；悲观＝2 跳滑点 + 过户费。"
+                 "所选成本假设会随回测结果一并披露。",
+        )
+        st.session_state["cost_profile"] = cost_profile
 
         benchmark = st.selectbox("对比基准", ["沪深300", "中证500"], index=0)
         st.session_state["benchmark"] = "000300" if benchmark == "沪深300" else "000905"

@@ -110,6 +110,8 @@ def run_portfolio_backtest(
     stock_data: dict[str, pd.DataFrame],
     weights: dict[str, float] | None = None,
     strategy_params: dict | None = None,
+    slippage: float | None = None,
+    transfer_fee: float | None = None,
 ) -> PortfolioResult | None:
     """
     运行组合回测。
@@ -120,6 +122,8 @@ def run_portfolio_backtest(
         stock_data: {symbol: DataFrame} 每只股票的行情数据
         weights: {symbol: weight} 权重分配，None 则等权
         strategy_params: 策略参数字典
+        slippage: 滑点比例；None -> config.SLIPPAGE（由 run_backtest 解释默认值）
+        transfer_fee: 过户费率；None -> config.TRANSFER_FEE
     """
     if not symbols or not stock_data:
         return None
@@ -138,7 +142,10 @@ def run_portfolio_backtest(
         df = stock_data.get(sym)
         if df is None or df.empty:
             continue
-        result = run_backtest(strategy_cls, df, params, symbol=str(sym).zfill(6))
+        # 透传交易成本档（slippage/transfer_fee 为 None 时由 run_backtest 解释为
+        # config 默认值）；组合逻辑（权重/收益叠加/权益曲线）不在这里改动。
+        result = run_backtest(strategy_cls, df, params, symbol=str(sym).zfill(6),
+                              slippage=slippage, transfer_fee=transfer_fee)
         all_results.append(result)
         eq = _equity_from_result(result)
         if eq is not None:

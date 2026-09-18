@@ -1,12 +1,12 @@
 """Tab 11: 组合回测 — 多股票组合 + 权重分配"""
 import streamlit as st
 import pandas as pd
-from data.fetcher import fetch_data
+from data.fetcher import fetch_data, fetch_benchmark
 from backtest.portfolio import run_portfolio_backtest
 from visualization.plotly_charts import plot_equity_drawdown
-from backtest_utils import display_metric_cards
-from analysis.metrics import compute_metrics
-from config import INITIAL_CASH
+from backtest_utils import display_metric_cards, display_benchmark_metrics, get_cost_params
+from analysis.metrics import compute_metrics, compute_benchmark_metrics
+from config import INITIAL_CASH, DEFAULT_COST_PROFILE, DEFAULT_START, DEFAULT_END
 from ui.theme import INFO, FLAT, CORR_RYG, rgba
 
 import plotly.graph_objects as go
@@ -182,8 +182,9 @@ def render():
     # 回测日期
     start_date = st.session_state.get("start_date")
     end_date = st.session_state.get("end_date")
-    start_s = start_date.strftime("%Y-%m-%d") if start_date else "2024-01-01"
-    end_s = end_date.strftime("%Y-%m-%d") if end_date else "2025-05-08"
+    # 回退值同样从 config 读，禁止字面量日期（旧值 2024-01-01~2025-05-08 属样本内蜜罐窗口）
+    start_s = start_date.strftime("%Y-%m-%d") if start_date else DEFAULT_START
+    end_s = end_date.strftime("%Y-%m-%d") if end_date else DEFAULT_END
 
     # ── 运行 ──
     if st.button("🚀 运行组合回测", type="primary", width='stretch'):
@@ -207,6 +208,7 @@ def render():
                 st.error("至少需要2只有效股票数据才能构建组合")
                 return
 
+            _slip, _tf = get_cost_params()
             result = run_portfolio_backtest(
                 strategy_cls,
                 list(stock_data.keys()),
@@ -214,6 +216,8 @@ def render():
                 weights={s: weights.get(s, 1.0 / len(stock_data))
                          for s in stock_data},
                 strategy_params=params,
+                slippage=_slip,
+                transfer_fee=_tf,
             )
 
         if result is None:
@@ -251,7 +255,26 @@ def render():
         start_value=result.start_value,
         end_value=result.end_value,
     )
-    display_metric_cards(metrics)
+    # 组合回测已接通成本档：run_portfolio_backtest 逐票透传当前档位，此处披露实际生效档名。
+    _pf_cost_name = st.session_state.get("cost_profile", DEFAULT_COST_PROFILE)
+    display_metric_cards(metrics, cost_profile=_pf_cost_name)
+
+    # U5：基准对比（组合口径）—— 避免只看绝对收益把 Beta 当能力
+    st.subheader("基准对比")
+    bm_code = st.session_state.get("benchmark", "000300")
+    bm_name = {"000300": "沪深300", "000905": "中证500"}.get(bm_code, bm_code)
+    try:
+        bm_df = fetch_benchmark(bm_code, start_s, end_s)
+    except Exception:
+        bm_df = None
+    bm_metrics = None
+    if bm_df is not None and not bm_df.empty and result.combined_equity is not None:
+        bm_metrics = compute_benchmark_metrics(
+            result.combined_equity, bm_df["close"], result.start_value, bm_name)
+    if bm_metrics is not None:
+        display_benchmark_metrics(bm_metrics)
+    else:
+        st.caption("基准数据不可用，未生成基准对比。")
 
     # 组合资金曲线
     st.subheader("组合资金曲线 & 个股走势")

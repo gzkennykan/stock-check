@@ -12,7 +12,7 @@ class BaseStrategy(bt.Strategy):
         ("trailing_stop", 0.0),   # 跟踪止损比例 (0=禁用)
         ("position_pct", 0.95),   # 仓位使用比例
         ("symbol", ""),           # 股票代码（涨跌停幅度按板块判断）
-        ("name", ""),             # 股票名称（用于 ST 识别）
+        ("name", ""),             # 股票名称（用于涨跌停分档：识别 ST/*ST 以切换幅度）
         ("market_timing", False),  # 是否启用大盘择时（按基准牛熊动态调仓）
     )
 
@@ -103,8 +103,8 @@ class BaseStrategy(bt.Strategy):
     # ── 涨跌停 & 停牌约束 ──
 
     def _limit_pct(self) -> float:
-        """当前股票单日涨跌停幅度"""
-        return limit_pct(self.params.symbol, self.params.name)
+        """当前股票单日涨跌停幅度（按当前 bar 成交日期分档，含 ST 切换）"""
+        return limit_pct(self.params.symbol, self.params.name, self.data.datetime.date(0))
 
     def _is_limit_up(self) -> bool:
         """当前 bar 收盘价封涨停（昨收 × (1+幅度)），近似判断不可买入"""
