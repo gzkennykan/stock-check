@@ -17,7 +17,10 @@
   vipdoc/sz/lday/sz000001.day  → 深市A股 000001
   vipdoc/bj/lday/bj8xxxxx.day  → 北交所
 """
+import json
+import os
 import struct
+import tempfile
 import pandas as pd
 from pathlib import Path
 from datetime import datetime
@@ -137,7 +140,11 @@ def scan_vipdoc(vipdoc_root: str | Path) -> list[dict]:
         vipdoc_root: vipdoc 目录路径，如 C:/zd_zxzq_gm/vipdoc
 
     返回:
-        [{"market": "sh", "symbol": "600036", "path": Path, "size": int, "estimated_rows": int}, ...]
+        [{"market": "sh", "symbol": "600036", "path": Path,
+          "size": int, "mtime_ns": int, "estimated_rows": int}, ...]
+
+    注：`mtime_ns` 与 `size` 组成文件指纹，供增量同步「无变化短路」做变更检测
+        （见 import_vipdoc_to_db_incremental）。二者取自同一次 stat，不额外开销。
     """
     vipdoc = Path(vipdoc_root)
     if not vipdoc.exists():
@@ -153,12 +160,14 @@ def scan_vipdoc(vipdoc_root: str | Path) -> list[dict]:
             if parsed is None:
                 continue
             market, symbol = parsed
-            file_size = f.stat().st_size
+            st = f.stat()  # 一次 stat 同时拿 size 与 mtime，供变更检测
+            file_size = st.st_size
             files.append({
                 "market": market,
                 "symbol": symbol,
                 "path": f,
                 "size": file_size,
+                "mtime_ns": st.st_mtime_ns,
                 "estimated_rows": file_size // TDX_DAY_SIZE,
             })
 
@@ -224,6 +233,86 @@ def import_vipdoc_to_db(vipdoc_root: str | Path,
     return result
 
 
+# ══════════════════════════════════════════
+# 增量同步「无变化短路」指纹缓存
+# ══════════════════════════════════════════
+# 为什么用 JSON 文件（data_cache/tdx_scan_cache.json）而非 DuckDB 表：
+#   1) 指纹是「可再生的派生元数据」，不是业务数据 —— 放文件里不必进库、不进 schema；
+#   2) 写 DuckDB 需要拿写锁，而启动期刻意只做只读访问；若把缓存写进 DuckDB，同步扫描
+#      阶段就会变成「渲染期同时写库」，破坏单写者约定；
+#   3) JSON 可原子替换（临时文件 + os.replace），并可用 version 字段整体失效，简单可靠。
+_SCAN_CACHE_VERSION = 1
+_SCAN_CACHE_NAME = "tdx_scan_cache.json"
+
+
+def _scan_cache_path() -> Path:
+    """指纹缓存落地路径（data_cache/tdx_scan_cache.json）。"""
+    from config import DATA_DIR
+    return Path(DATA_DIR) / _SCAN_CACHE_NAME
+
+
+def _load_scan_cache(vipdoc_root: str | Path) -> dict | None:
+    """读取指纹缓存。
+
+    返回 {相对vipdoc根的路径: (mtime_ns, size)}；以下任一情况返回 None（调用方据此走全量重扫）：
+      - 缓存文件不存在 / 不是合法 JSON / 顶层结构不符；
+      - version 与当前版本不一致（缓存格式升级）；
+      - 记录的 vipdoc_root 与本次不同（数据源路径变化）。
+    合法条目必须是 [int, int]；个别坏条目丢弃，其余仍可用（不因一条坏数据整体失效）。
+    """
+    try:
+        raw = json.loads(_scan_cache_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, dict) or raw.get("version") != _SCAN_CACHE_VERSION:
+        return None
+    try:
+        if Path(str(raw.get("vipdoc_root", ""))) != Path(str(vipdoc_root)):
+            return None
+    except Exception:
+        return None
+    files = raw.get("files")
+    if not isinstance(files, dict):
+        return None
+    out: dict[str, tuple[int, int]] = {}
+    for sym, v in files.items():
+        if (isinstance(v, list) and len(v) == 2
+                and isinstance(v[0], int) and isinstance(v[1], int)):
+            out[str(sym)] = (v[0], v[1])
+    return out
+
+
+def _save_scan_cache(vipdoc_root: str | Path, fingerprints: dict) -> None:
+    """原子写入指纹缓存。
+
+    - 先写同目录临时文件，再 os.replace 覆盖（Windows 上为原子替换），避免进程中断
+      留下半截 JSON 导致下次误判；
+    - 任何异常都吞掉：缓存只是加速手段，写失败绝不影响本次同步结果。
+    """
+    p = _scan_cache_path()
+    payload = {
+        "version": _SCAN_CACHE_VERSION,
+        "vipdoc_root": str(vipdoc_root),
+        "files": {str(s): [int(fp[0]), int(fp[1])] for s, fp in fingerprints.items()},
+    }
+    tmp = None
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, p)
+        tmp = None
+    except Exception:
+        pass
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
 def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
                                      symbols: list[str] = None,
                                      n_days: int = 5,
@@ -232,6 +321,19 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
     增量同步：每个 .day 文件只读取末尾 N 条记录，按单只股票各自最新日期过滤。
 
     比全量导入快 100 倍以上（每个文件只读 ~160 字节 vs 全部 37KB）。
+
+    「无变化短路」（性能优化）：
+        scan_vipdoc 已用一次 stat 拿到每个文件的 (mtime_ns, size)，二者构成指纹。
+        将本次指纹与上次落盘指纹比对——
+          * 指纹未变 **且** 库中已有该股票数据 → 直接跳过，不再读文件；
+          * 指纹变化 / 新增文件 / 库中尚无该股票 → 正常读 tail（或全量）并入库。
+        无缓存（首次）、缓存损坏、缓存版本不符、vipdoc 路径变化 → 全量读一次并重建缓存，
+        与优化前行为完全一致（不引入「首次启动漏同步」的新语义）。
+
+    语义保证（与优化前逐字段一致）：
+        * 该入库的仍会入库；``imported``/``skipped``/``errors`` 含义不变；
+        * 出错的文件不写指纹 → 下次自动重试；
+        * 短路仅在「指纹一致 且 库中已有数据」时发生，故不会漏过任何新增 / 变更。
 
     注意：数据库中完全没有数据的股票会自动触发全量导入（而非仅读尾部），
     确保新加入的股票能获取完整历史。
@@ -250,13 +352,34 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
     # 一次查询获取所有股票的最新日期（替代 5000+ 次单股查询）
     stock_date_map = get_all_latest_dates()
 
+    # 上次指纹快照（None=无有效缓存 → 本次全量读并重建）
+    root_p = Path(vipdoc_root)
+    prev_fp = _load_scan_cache(vipdoc_root)
+    new_fp: dict[str, tuple[int, int]] = {}
+
     result = {"imported": 0, "stocks": [], "errors": [], "skipped": 0}
     total = len(all_files)
 
     for idx, finfo in enumerate(all_files):
         sym = finfo["symbol"]
+        fp = (int(finfo.get("mtime_ns", -1)), int(finfo.get("size", -1)))
+        # 缓存键用「相对 vipdoc 根的路径」而非 symbol：同一代码会同时在沪深两市各有一个
+        # 文件（如 sh000001 与 sz000001），仅用 6 位 symbol 会键冲突，导致其中一份每次被重读。
+        try:
+            key = finfo["path"].relative_to(root_p).as_posix()
+        except Exception:
+            key = f"{finfo['market']}/{sym}.day"
         try:
             stock_latest = stock_date_map.get(sym)
+
+            # ── 无变化短路：指纹一致 且 库中已有该股票 → 无需读文件 ──
+            if (prev_fp is not None and stock_latest is not None
+                    and prev_fp.get(key) == fp):
+                new_fp[key] = fp
+                result["skipped"] += 1
+                if progress_callback:
+                    progress_callback(idx + 1, total, sym)
+                continue
 
             if stock_latest is None:
                 # 数据库中完全没有该股票数据 → 全量导入
@@ -269,12 +392,15 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
                     df = df[df.index > pd.Timestamp(stock_latest)]
 
             if df is None or df.empty:
+                # 已读且确认无新数据 → 记录指纹，供下次短路
+                new_fp[key] = fp
                 result["skipped"] += 1
                 if progress_callback:
                     progress_callback(idx + 1, total, sym)
                 continue
 
             n = insert_kline(sym, df, source="tdx")
+            new_fp[key] = fp
             result["imported"] += 1
             result["stocks"].append({
                 "symbol": sym, "market": finfo["market"],
@@ -283,11 +409,14 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
                 "end": str(df.index.max().date()),
             })
         except Exception as e:
+            # 出错不记录指纹 → 下次自动重试该文件
             result["errors"].append(f"{sym}: {e}")
 
         if progress_callback:
             progress_callback(idx + 1, total, sym)
 
+    # 原子落盘：new_fp 只含「已成功处理或确认未变」的文件（消失的文件自然被剔除）
+    _save_scan_cache(vipdoc_root, new_fp)
     return result
 
 

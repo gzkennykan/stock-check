@@ -30,6 +30,13 @@ def _is_lock_error(msg: str) -> bool:
     ))
 
 
+# 启动期锁重试预算：总睡眠 ≤3s。
+# 瞬时锁（另一个实例/后台任务短暂占用）确实存在，值得等；但原先 1.5+3+4.5+6=15s
+# 会让「同时开着第二个实例」时首屏被硬拖长 15s，代价过大 —— 压到 1.0+2.0=3.0s。
+# 尝试次数 = len(_LOCK_RETRY_DELAYS) + 1（首跑 + 每次重试）。
+_LOCK_RETRY_DELAYS: tuple[float, ...] = (1.0, 2.0)
+
+
 def _startup_tdx_sync():
     """
     启动时自动从通达信本地 .day 文件增量同步到 DuckDB。
@@ -60,8 +67,9 @@ def _startup_tdx_sync():
     last_exc = None
     stats_after = None
     result = None
-    # 数据库文件锁（另一个进程同步中）通常是瞬时：最多重试 3 次
-    for attempt in range(4):
+    # 数据库文件锁（另一个进程同步中）通常是瞬时：按 _LOCK_RETRY_DELAYS 重试，
+    # 总睡眠预算 ≤3s（见 _LOCK_RETRY_DELAYS 注释）。
+    for attempt in range(len(_LOCK_RETRY_DELAYS) + 1):
         try:
             stats_after = get_db_stats()
             result = sync_from_tdx(str(vipdoc_path), full_import=False)
@@ -71,7 +79,8 @@ def _startup_tdx_sync():
             last_exc = e
             if not _is_lock_error(str(e)):
                 break
-            _t.sleep(1.5 * (attempt + 1))
+            if attempt < len(_LOCK_RETRY_DELAYS):
+                _t.sleep(_LOCK_RETRY_DELAYS[attempt])
 
     if last_exc is not None:
         if _is_lock_error(str(last_exc)):
