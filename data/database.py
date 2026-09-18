@@ -97,6 +97,12 @@ def get_connection(read_only: bool = False):
     if c is None:
         raw = duckdb.connect(str(DB_PATH), read_only=False)
         raw.execute("PRAGMA threads=2")
+        # 止血开关（任务 #40/#47）：本库 daily_kline 的行组 zone-map 统计已过期，
+        # 优化器 filter_pushdown 会把 `symbol = ?` 下推成整块跳过，静默丢行
+        # （实测 110,523 行 / 5,241 只股票读不到，如 get_kline('601123') 返回 0）。
+        # 禁用 filter_pushdown 后等值查与全表扫结果一致。
+        # TODO(任务#40)：库文件重建完成后，评估是否可移除此开关（重建后应可移除）。
+        raw.execute("SET disabled_optimizers='filter_pushdown'")
         c = _SharedConnection(raw)
         _thread_conn._conn = c
         with _DB_CONNS_LOCK:
