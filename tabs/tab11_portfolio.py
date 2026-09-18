@@ -7,7 +7,7 @@ from visualization.plotly_charts import plot_equity_drawdown
 from backtest_utils import display_metric_cards
 from analysis.metrics import compute_metrics
 from config import INITIAL_CASH
-from ui.theme import INFO, FLAT, rgba
+from ui.theme import INFO, FLAT, CORR_RYG, rgba
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -93,7 +93,7 @@ def _plot_correlation_heatmap(corr_matrix: pd.DataFrame) -> go.Figure:
         x=labels,
         y=labels,
         zmin=-1, zmax=1,
-        colorscale="RdBu",
+        colorscale=CORR_RYG,
         text=[[f"{v:.2f}" for v in row] for row in corr_matrix.values],
         texttemplate="%{text}",
         textfont=dict(size=12),

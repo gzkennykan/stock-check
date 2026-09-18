@@ -25,7 +25,7 @@ from data.industry_db import (
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from ui.theme import INFO, UP, DOWN, CATEGORICAL, FLAT, rgba
+from ui.theme import INFO, UP, DOWN, CATEGORICAL, FLAT, SCORE_RYG, CORR_RYG, rgba
 
 
 def _add_names(df: pd.DataFrame, sym_col: str = "symbol") -> pd.DataFrame:
@@ -137,7 +137,8 @@ def _render_factor_ranking():
         orientation="h",
         marker=dict(
             color=top20["composite"].values,
-            colorscale="RdYlGn",
+            colorscale=SCORE_RYG,
+            cmin=0, cmax=100,
             showscale=False,
         ),
         text=top20["composite"].round(1).values,
@@ -315,7 +316,7 @@ def _render_industry_rotation():
                 z=hm.values,
                 x=hm.columns,
                 y=hm.index,
-                colorscale="RdYlGn",
+                colorscale=SCORE_RYG,
                 zmid=0,
                 text=[[f"{v:+.1f}%" if not pd.isna(v) else "" for v in row]
                       for row in hm.values],
@@ -432,7 +433,7 @@ def _render_correlation():
     # 热力图
     fig = go.Figure(data=[go.Heatmap(
         z=corr.values, x=corr.columns.tolist(), y=corr.index.tolist(),
-        colorscale="RdYlGn", zmin=-1, zmax=1,
+        colorscale=CORR_RYG, zmin=-1, zmax=1,
         text=[[f"{v:.3f}" for v in row] for row in corr.values],
         texttemplate="%{text}", textfont={"size": 9},
     )])

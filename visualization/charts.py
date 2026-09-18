@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from ui.theme import MUTED
+from ui.theme import MUTED, UP, DOWN, FLAT, CATEGORICAL
 
 # 中文字体设置
 plt.rcParams["font.sans-serif"] = ["SimHei", "Microsoft YaHei", "DejaVu Sans"]
@@ -25,9 +25,9 @@ def plot_backtest(results: dict, save_path: str | None = "backtest_result.png") 
     ax1 = axes[0]
     equity = results.get("equity_curve")
     if equity is not None and len(equity) > 0:
-        ax1.plot(equity.index, equity.values, color="#1f77b4", linewidth=1.5)
+        ax1.plot(equity.index, equity.values, color=CATEGORICAL[0], linewidth=1.5)
         ax1.fill_between(equity.index, equity.values, equity.values[0],
-                          alpha=0.1, color="#1f77b4")
+                          alpha=0.1, color=CATEGORICAL[0])
         ax1.axhline(y=equity.values[0], color=MUTED, linestyle="--", linewidth=0.8, label="初始资金")
         ax1.set_ylabel("资金 (¥)")
         ax1.legend(loc="upper left")
@@ -39,7 +39,7 @@ def plot_backtest(results: dict, save_path: str | None = "backtest_result.png") 
     if equity is not None and len(equity) > 0:
         rolling_max = equity.cummax()
         drawdown = (equity - rolling_max) / rolling_max * 100
-        ax2.fill_between(drawdown.index, drawdown.values, 0, alpha=0.6, color="#d62728")
+        ax2.fill_between(drawdown.index, drawdown.values, 0, alpha=0.6, color=DOWN)
         ax2.set_ylabel("回撤 (%)")
     ax2.set_title("回撤曲线")
     ax2.grid(True, alpha=0.3)
@@ -49,8 +49,8 @@ def plot_backtest(results: dict, save_path: str | None = "backtest_result.png") 
     returns = results.get("daily_returns")
     if returns is not None and len(returns) > 1:
         arr = np.array(returns) * 100
-        ax3.hist(arr, bins=50, color="#2ca02c", alpha=0.7, edgecolor="white")
-        ax3.axvline(x=0, color="red", linestyle="--", linewidth=0.8)
+        ax3.hist(arr, bins=50, color=CATEGORICAL[0], alpha=0.7, edgecolor="white")
+        ax3.axvline(x=0, color=FLAT, linestyle="--", linewidth=0.8)
         ax3.set_xlabel("日收益率 (%)")
         ax3.set_ylabel("频数")
     ax3.set_title("日收益分布")
@@ -92,11 +92,17 @@ def plot_kline_with_signals(df: pd.DataFrame, buy_signals: list | None = None,
 
     apds = []
     if buy_signals or sell_signals:
-        apds.append(mpf.make_addplot(buys, type="scatter", markersize=80, marker="^", color="red"))
-        apds.append(mpf.make_addplot(sells, type="scatter", markersize=80, marker="v", color="green"))
+        apds.append(mpf.make_addplot(buys, type="scatter", markersize=80, marker="^", color=UP))
+        apds.append(mpf.make_addplot(sells, type="scatter", markersize=80, marker="v", color=DOWN))
+
+    # CN 语义 K 线配色：mplfinance 的 "charles" 样式沿用美式涨跌色
+    # (实测 up=#006340 绿 / down=#a02128 红)，与本项目「红涨绿跌」相反。
+    # 故显式传入 marketcolors 覆盖：up=UP(红) / down=DOWN(绿)，edge/wick/volume 一并继承。
+    _mc = mpf.make_marketcolors(up=UP, down=DOWN, inherit=True)
+    cn_kstyle = mpf.make_mpf_style(base_mpf_style="charles", marketcolors=_mc)
 
     kwargs = dict(
-        type="candle", style="charles", volume=True,
+        type="candle", style=cn_kstyle, volume=True,
         title="K线图 + 买卖信号", savefig=save_path,
         figsize=(14, 8)
     )

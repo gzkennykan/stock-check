@@ -9,7 +9,7 @@ from data.ml_factors import (
 )
 from data.database import today_or_latest_trading_day
 from utils import round_df
-from ui.theme import UP, DOWN, CATEGORICAL, DIVERGING_5, FLAT
+from ui.theme import UP, DOWN, CATEGORICAL, DIVERGING_5, CORR_RYG, FLAT
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -141,8 +141,7 @@ def render():
                     z=corr_df.values,
                     x=corr_df.columns.tolist(),
                     y=corr_df.index.tolist(),
-                    colorscale="RdBu_r",
-                    zmid=0,
+                    colorscale=CORR_RYG,
                     zmin=-1, zmax=1,
                     text=[[f"{v:.2f}" for v in row] for row in corr_df.values],
                     texttemplate="%{text}",

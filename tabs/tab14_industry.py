@@ -10,7 +10,7 @@ from data.industry import (
 import plotly.graph_objects as go
 from visualization.plotly_charts import plot_horizontal_bars
 from utils import round_df
-from ui.theme import UP, DOWN, WARN, FLAT, DIVERGING_5, DIVERGING_11
+from ui.theme import UP, DOWN, WARN, FLAT, DIVERGING_5, DIVERGING_12
 
 
 @st.cache_data(ttl=300)
@@ -274,7 +274,7 @@ def render():
                 pct_binned = pd.cut(pct_vals, bins=bins, labels=labels, right=True)
                 dist = pct_binned.value_counts().reindex(labels, fill_value=0)
 
-                colors_bar = DIVERGING_11
+                colors_bar = DIVERGING_12
 
                 fig_dist = go.Figure(data=[go.Bar(
                     x=labels, y=dist.values,
@@ -506,7 +506,7 @@ def render():
 
             c_in, c_out = st.columns(2)
             with c_in:
-                st.markdown("#### 🟢 净流入 TOP10")
+                st.markdown("#### 🔴 净流入 TOP10")
                 fig_in = go.Figure(go.Bar(
                     x=top_in["净额(亿)"], y=top_in["行业"], orientation="h",
                     marker_color=UP,
@@ -515,7 +515,7 @@ def render():
                                      yaxis=dict(autorange="reversed"))
                 st.plotly_chart(fig_in, width='stretch')
             with c_out:
-                st.markdown("#### 🔴 净流出 TOP10")
+                st.markdown("#### 🟢 净流出 TOP10")
                 fig_out = go.Figure(go.Bar(
                     x=top_out["净额(亿)"], y=top_out["行业"], orientation="h",
                     marker_color=DOWN,

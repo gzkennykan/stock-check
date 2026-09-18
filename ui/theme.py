@@ -34,8 +34,6 @@ COLORWAY = [UP, INFO, DOWN, WARN, "#7C5CFC", "#14B8A6", "#F97316", "#0EA5E9"]
 
 # 连续色标（红=强/高，绿=弱/低；CN语境）
 SCORE_RYG = [[0, DOWN], [0.5, "#FFFFFF"], [1, UP]]          # 评分/动量热图
-# deprecated: 保留仅为兼容，请使用 CORR_RYG
-CORR_RdBu = [[0, "#3B82F6"], [0.5, "#FFFFFF"], [1, "#E4393F"]]  # 相关性 -1..1
 CORR_RYG = [[0, DOWN], [0.5, "#FFFFFF"], [1, UP]]           # 相关性（绿↔红，红=强）
 
 # 涨跌语义底色（表格单元格 / 徽标背景；CN 红涨绿跌）
@@ -48,8 +46,9 @@ FLAT_TINT = "#F3F5F7"
 # 5 档分歧色阶（负↔正；CN：绿↔红）
 DIVERGING_5 = [[0.0, DOWN], [0.3, "#7FC48F"], [0.6, "#F5F5F5"], [0.8, "#EFA0A5"], [1.0, UP]]
 
-# 11 档涨跌渐变（跌停端 → 平 → 涨停端；用于收益分布条等离散渐变）
-DIVERGING_11 = [DOWN] + ["#7FC48F"] * 4 + ["#F5F5F5"] + ["#EFA0A5"] * 4 + [UP]
+# 12 档涨跌渐变（跌停端 → 平 → 涨停端；用于收益分布条等离散渐变）
+DIVERGING_12 = [DOWN, "#55B06B", "#7FC48F", "#A6D5B2", "#CBE7D2", "#E8F3EA",
+                "#FBE6E8", "#F8CDD1", "#EFA3AA", "#E77D87", "#DC5A64", UP]
 
 # 非语义类别色板（饼图/散点分类取色；严禁用于表达涨跌）
 CATEGORICAL = ["#1E88E5", "#F59E0B", "#7C5CFC", "#14B8A6", "#94A3B8", "#F97316", "#0EA5E9", "#D946EF"]
