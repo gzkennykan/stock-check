@@ -207,23 +207,19 @@ def _main():
 
     # ── 前复权回填（方案B）──
     if args.backfill_qfq:
-        from .database import backfill_qfq
-        qfq_symbols = None
-        if args.qfq_symbols:
-            qfq_symbols = [s.strip() for s in args.qfq_symbols.split(",")]
+        # backfill_qfq 已废弃：daily_kline 现在**物化的就是前复权价**（2026-09-19 改造），
+        # 旧逻辑（拉取子 → 前复权=原始价/因子）会对已是前复权的数据二次缩放，越跑越错。
         print("=" * 60)
-        print("  前复权回填（方案B：拉因子 + 本地合成）")
+        print("  ⚠️ --backfill-qfq 已废弃")
         print("=" * 60)
-        result = backfill_qfq(
-            symbols=qfq_symbols, resume=True,
-            progress_cb=lambda c, t, s, st: print(f"  [{c}/{t}] {s}  {st}"),
-        )
         print()
-        print(f"✅ 完成: {result['done']} 只  |  无需复权: {result.get('no_adjust', 0)} 只  |  跳过: {result['skipped']} 只")
-        if result["errors"]:
-            print(f"⚠️ 错误 ({len(result['errors'])}):")
-            for e in result["errors"][:10]:
-                print(f"  {e}")
+        print("  daily_kline 自 2026-09-19 起存的**就是前复权价**，无需、也不能再回填。")
+        print("  新除权发生后的增量刷新请改用：")
+        print()
+        print("      python tools/refresh_qfq.py                 # 增量刷新（日常）")
+        print("      python tools/refresh_qfq.py --symbols 300908,301237")
+        print("      python tools/refresh_qfq.py --all           # 全量重算")
+        print()
         return
 
     print("=" * 60)
