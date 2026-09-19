@@ -223,7 +223,13 @@ def _ensure_tables(conn) -> None:
         CREATE INDEX IF NOT EXISTS idx_mlfc_date ON ml_factor_cache(trade_date)
     """)
 
-    # ── 复权因子（前复权 = 原始价 / factor，事件级稀疏存储）──
+    # ── 复权因子：后复权累积因子 adj（稠密：每股票每交易日一行）──
+    # 语义变更（2026-09-19 复权口径重构）：
+    #   旧：前复权比值，前复权价 = 原始价 / factor，最后一次除权后为 1.0
+    #   新：后复权累积因子，前复权价 = 原始价 × adj[d] / adj[L]
+    # 为什么改：前复权以「最新」为锚，任何一次新除权都会让整条历史全部改变，
+    # 存 qfq 价格/比值必然过期（实测锚点 2026-08-13 后 535 只已失效）。
+    # adj 单调不减、旧值永不变 → 只需追加新交易日，永不重算历史。
     conn.execute("""
         CREATE TABLE IF NOT EXISTS adjust_factor (
             symbol      VARCHAR(10)  NOT NULL,
@@ -235,6 +241,73 @@ def _ensure_tables(conn) -> None:
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_adjust_factor_symbol ON adjust_factor(symbol, trade_date)
     """)
+
+    # ── 除权除息事件（来源：本机通达信 T0002/hq_cache/gbbq，pytdx 解密）──
+    # category=1 为「分红/送转方案」，其 datetime 即除权除息日（价格下跌当日）：
+    #   cash_per10 = 每10股派息(元)  share_per10 = 每10股送转(股)
+    #   pg_price   = 配股价(元)      pg_per10    = 每10股配股(股)
+    # category=2/5/9/14 为「股本变动」，sh_before/sh_after 为前/后总股本(万股)；
+    #   股本倍率 = sh_after / sh_before（=1 表示仅流通股本变化，不产生除权）
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS xdxr_event (
+            symbol      VARCHAR(10)  NOT NULL,
+            ex_date     DATE         NOT NULL,
+            category    INTEGER      NOT NULL,
+            cash_per10  DOUBLE,
+            share_per10 DOUBLE,
+            pg_price    DOUBLE,
+            pg_per10    DOUBLE,
+            sh_before   DOUBLE,
+            sh_after    DOUBLE,
+            PRIMARY KEY (symbol, ex_date, category)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_xdxr_symbol ON xdxr_event(symbol, ex_date)
+    """)
+
+    # ── 除权因子校准记录（破产重整/债转股等「交易所口径 ≠ 简单公式」的除权）──
+    # 背景：compute_adj 用简单公式算理论除权价
+    #   C' = (C − 每股现金 + 配股价 × 每股配股) / (1 + 每股送转 + 每股配股)
+    # 但破产重整的资本公积转增（转增股份用于抵债 / 投资人受让）交易所按加权平均价
+    # 除权，不走这个公式 → 理论除权价与当日实际收盘偏离 27%~41%，远超涨跌幅限制。
+    # 此类事件改用观测口径 step = C / C_obs（令除权日残留恰为 0），并在此留痕，
+    # 便于审计「哪些股票的因子不是理论值、为什么」。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS xdxr_calibration (
+            symbol      VARCHAR,
+            ex_date     DATE,
+            c_prev      DOUBLE,
+            c_theory    DOUBLE,
+            c_obs       DOUBLE,
+            step_theory DOUBLE,
+            step_used   DOUBLE,
+            resid       DOUBLE,
+            PRIMARY KEY (symbol, ex_date)
+        )
+    """)
+
+    # ── 人工标注（manual override）：限幅校准的「不校准」白名单 ──
+    # 限幅校准是自动判据（|resid| > CALIB_THRESHOLD），但存在**误伤**：某些除权
+    # 的简单公式口径本来就是对的，超过 25% 的残留是真实市场行为而非算错 —— 这类
+    # 在数值上无法与「交易所口径不符」区分（28.0% vs 27.5%），只能靠人工标注。
+    # 登记方式：python tools/build_adj_factor.py --skip-calib 000564:2021-12-31
+    # 机制是通用的、可跨次重建持续生效：manual=TRUE 的行在 compute_adj 中不改写
+    # step（直接用理论口径），全量重建写表时保留 manual/note，不会覆盖成 FALSE。
+    # 注意：必须先查 PRAGMA table_info 判断是否缺列，不要无条件执行
+    # `ALTER TABLE ... ADD COLUMN IF NOT EXISTS ... DEFAULT FALSE` —— 实测 DuckDB
+    # 该语句会连同默认值一起重新施加到已有行上，把已登记的 manual=TRUE 刷回 FALSE，
+    # 导致人工标注在下次启动 _ensure_tables 时静默丢失。
+    _calib_cols = {r[1] for r in
+                   conn.execute("PRAGMA table_info('xdxr_calibration')").fetchall()}
+    if "manual" not in _calib_cols:
+        conn.execute("""
+            ALTER TABLE xdxr_calibration ADD COLUMN manual BOOLEAN DEFAULT FALSE
+        """)
+    if "note" not in _calib_cols:
+        conn.execute("""
+            ALTER TABLE xdxr_calibration ADD COLUMN note VARCHAR(200)
+        """)
 
     # ── 前复权回填进度（断点续传：记录已完成股票）──
     conn.execute("""
@@ -430,6 +503,33 @@ def _ensure_tables(conn) -> None:
 
 # ────────────────────────── 写入操作 ──────────────────────────
 
+def _write_kline_df(conn, write_df: pd.DataFrame) -> int:
+    """统一 daily_kline 写入口：按 (symbol, trade_date) 排序后「单连接单事务」写入。
+
+    背景（任务 #40/#47）：daily_kline 曾因逐只、乱序、小批量 INSERT OR REPLACE 追加，
+    使行组 zone-map 统计与数据失配，导致等值查询静默丢行。此处改为排序 + 单事务，
+    减少行组乱序，降低复发概率。
+    """
+    if write_df is None or write_df.empty:
+        return 0
+    # 🔴 索引名可能与列名冲突：调用方若传入 index.name == 'trade_date' 的 DataFrame
+    # （get_kline 返回的正是这种），下面 sort_values('trade_date') 会抛
+    # "ValueError: 'trade_date' is both an index level and a column label"。
+    # 统一清掉索引名，避免每个调用方各自踩坑。
+    if write_df.index.name is not None:
+        write_df = write_df.rename_axis(None)
+    sort_cols = [c for c in ("symbol", "trade_date") if c in write_df.columns]
+    w = write_df.sort_values(sort_cols) if sort_cols else write_df
+    conn.execute("BEGIN")
+    try:
+        conn.execute("INSERT OR REPLACE INTO daily_kline BY NAME SELECT * FROM w")
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return len(w)
+
+
 def insert_kline(symbol: str, df: pd.DataFrame, source: str = "akshare") -> int:
     """
     将一只股票的日线数据写入 daily_kline 表（upsert 语义：主键冲突时更新）。
@@ -463,26 +563,14 @@ def insert_kline(symbol: str, df: pd.DataFrame, source: str = "akshare") -> int:
         write_df["trade_date"] = write_df.index  # index 是 date
         write_df["updated_at"] = datetime.now()
 
-        # DuckDB 原生 upsert: INSERT OR REPLACE
-        conn.execute("BEGIN")
-        conn.execute("""
-            INSERT OR REPLACE INTO daily_kline
-                (symbol, trade_date, open, high, low, close, volume, amount, source, updated_at)
-            SELECT symbol, trade_date, open, high, low, close, volume, amount, source, updated_at
-            FROM write_df
-        """)
-        conn.execute("COMMIT")
-        return len(write_df)
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+        return _write_kline_df(conn, write_df)
     finally:
         conn.close()
 
 
 def insert_kline_batch(records: list[dict]) -> int:
     """
-    批量写入多只股票的日线数据。
+    批量写入多只股票的日线数据（合并为一次排序写入，单连接单事务）。
 
     参数:
         records: [{"symbol": "600036", "df": DataFrame, "source": "akshare"}, ...]
@@ -490,27 +578,34 @@ def insert_kline_batch(records: list[dict]) -> int:
     返回:
         总写入行数
     """
-    total = 0
+    frames = []
+    now = datetime.now()
+    for rec in records:
+        df = rec.get("df")
+        if df is None or df.empty:
+            continue
+        base_cols = ["open", "high", "low", "close", "volume"]
+        if "amount" in df.columns:
+            base_cols.append("amount")
+        write_df = df[base_cols].copy()
+        if "amount" not in write_df.columns:
+            write_df["amount"] = None
+        write_df["symbol"] = rec["symbol"]
+        write_df["source"] = rec.get("source", "akshare")
+        write_df["trade_date"] = write_df.index
+        write_df["updated_at"] = now
+        frames.append(write_df)
+
+    if not frames:
+        return 0
+
+    combined = pd.concat(frames, ignore_index=True)
     conn = get_connection()
     try:
         _ensure_tables(conn)
-        for rec in records:
-            df = rec["df"]
-            if df.empty:
-                continue
-            base_cols = ["open", "high", "low", "close", "volume"]
-            if "amount" in df.columns:
-                base_cols.append("amount")
-            write_df = df[base_cols].copy()
-            write_df["symbol"] = rec["symbol"]
-            write_df["source"] = rec.get("source", "akshare")
-            write_df["trade_date"] = write_df.index
-            write_df["updated_at"] = datetime.now()
-            conn.execute("INSERT OR REPLACE INTO daily_kline BY NAME SELECT * FROM write_df")
-            total += len(write_df)
+        return _write_kline_df(conn, combined)
     finally:
         conn.close()
-    return total
 
 
 def upsert_stock_info(symbol: str, name: str = None, market: str = None,
@@ -540,13 +635,15 @@ def delete_kline(symbol: str, before_date: str = None) -> int:
     """
     conn = get_connection()
     try:
+        # 用 trim(symbol)=? 而非 symbol=?：后者在 filter_pushdown 下推时可能因
+        # 过期行组统计整块跳过、静默少删（任务 #40/#47）。trim 形状不被错误下推。
         if before_date:
             result = conn.execute(
-                "DELETE FROM daily_kline WHERE symbol = ? AND trade_date < ?",
+                "DELETE FROM daily_kline WHERE trim(symbol) = ? AND trade_date < ?",
                 [symbol, before_date]
             )
         else:
-            result = conn.execute("DELETE FROM daily_kline WHERE symbol = ?", [symbol])
+            result = conn.execute("DELETE FROM daily_kline WHERE trim(symbol) = ?", [symbol])
         return result.fetchall()[0][0] if result else 0
     finally:
         conn.close()
@@ -626,96 +723,26 @@ def apply_qfq_factor(kline: pd.DataFrame, factor_df: pd.DataFrame) -> pd.DataFra
 def backfill_qfq(symbols: list[str] | None = None, resume: bool = True,
                  progress_cb=None, max_stocks: int | None = None) -> dict:
     """
-    一次性前复权回填（方案B：本地原始价复用 + 网络只拉因子）。
-    1) 每只股票拉取前复权因子（AKShare qfq-factor）
-    2) 本地合成：前复权 = 原始价 / 因子
-    3) 覆盖 daily_kline（source='akshare_qfq'），因子落 adjust_factor 表
-    断点续传：resume=True 时跳过 qfq_backfill_log 中已完成的股票。
+    🔴 已废弃（2026-09-19 复权口径重构），保留签名仅为兼容旧调用方。
 
-    返回: {"done": N, "skipped": N, "errors": [...], "total": N}
+    废弃原因：本函数把 akshare 的 qfq 因子套到 daily_kline 上
+    （前复权 = 原始价 / 因子）。而重构后 **daily_kline 里存的已经是前复权价**，
+    再跑一次会对前复权价**二次缩放**，直接把全库价格毁掉。
+    同时它依赖联网逐只抓因子（5,000+ 次请求、易断、且锚点会过期）。
+
+    现在的正确流程（全程本地、秒级）：
+        1) python tools/build_xdxr_from_gbbq.py   # 解析本机通达信 gbbq → 除权事件
+        2) python tools/build_adj_factor.py       # 算后复权因子 adj
+        3) python tools/materialize_qfq.py        # 把原始价物化为前复权价（一次性）
+        4) python tools/refresh_qfq.py            # 日常增量刷新（新除权后重算）
+
+    返回: {"done": 0, "skipped": 0, "errors": [...], "total": 0,
+           "deprecated": True, "message": "..."}
     """
-    import time as _t
-
-    if symbols is None:
-        symbols = [s for s in get_all_symbols() if is_target_stock(s)]
-    if max_stocks:
-        symbols = symbols[:max_stocks]
-
-    done = 0
-    no_adjust = 0
-    skipped = 0
-    errors: list[str] = []
-    conn = get_connection()
-    _ensure_tables(conn)
-
-    done_set: set[str] = set()
-    if resume:
-        done_set = {r[0] for r in conn.execute("SELECT symbol FROM qfq_backfill_log").fetchall()}
-
-    total = len(symbols)
-    for i, sym in enumerate(symbols):
-        if resume and sym in done_set:
-            skipped += 1
-            if progress_cb:
-                progress_cb(i + 1, total, sym, "skip")
-            continue
-        try:
-            factor_df = fetch_adjust_factor(sym)
-            if factor_df is None:
-                errors.append(f"{sym}: 因子获取失败（网络/临时错误，可重试）")
-                if progress_cb:
-                    progress_cb(i + 1, total, sym, "no_factor")
-                continue
-
-            raw = conn.execute(
-                "SELECT trade_date, open, high, low, close, volume, amount "
-                "FROM daily_kline WHERE symbol = ? ORDER BY trade_date", [sym]
-            ).df()
-            if raw is None or raw.empty:
-                errors.append(f"{sym}: 无原始K线")
-                continue
-            raw["trade_date"] = pd.to_datetime(raw["trade_date"])
-            raw = raw.set_index("trade_date")
-
-            qfq = apply_qfq_factor(raw, factor_df)
-
-            # 因子落 adjust_factor 表（覆盖旧值）
-            conn.execute("DELETE FROM adjust_factor WHERE symbol = ?", [sym])
-            for _, r in factor_df.iterrows():
-                conn.execute(
-                    "INSERT INTO adjust_factor (symbol, trade_date, factor) VALUES (?, ?, ?)",
-                    [sym, r["date"].date(), float(r["factor"])]
-                )
-
-            # 覆盖 daily_kline（保留 amount）
-            insert_kline(sym, qfq, source="akshare_qfq")
-
-            anchor = factor_df["date"].iloc[0]
-            conn.execute(
-                "INSERT OR REPLACE INTO qfq_backfill_log (symbol, done_at, factor_anchor) "
-                "VALUES (?, CURRENT_TIMESTAMP, ?)",
-                [sym, str(anchor.date())]
-            )
-            done += 1
-            if progress_cb:
-                progress_cb(i + 1, total, sym, "+qfq")
-            _t.sleep(0.15)
-        except NoFactorData:
-            # 新浪无此股数据/无复权因子 → 无需复权（原始价即前复权价），标记完成
-            conn.execute(
-                "INSERT OR REPLACE INTO qfq_backfill_log (symbol, done_at, factor_anchor) "
-                "VALUES (?, CURRENT_TIMESTAMP, NULL)", [sym]
-            )
-            no_adjust += 1
-            if progress_cb:
-                progress_cb(i + 1, total, sym, "无复权")
-        except Exception as e:
-            errors.append(f"{sym}: {e}")
-            if progress_cb:
-                progress_cb(i + 1, total, sym, "err")
-
-    return {"done": done, "no_adjust": no_adjust, "skipped": skipped,
-            "errors": errors, "total": total}
+    msg = ("「前复权回填」已废弃：daily_kline 存储的已是前复权价，"
+           "重复执行会造成二次缩放。如需刷新复权，请运行 tools/refresh_qfq.py。")
+    return {"done": 0, "no_adjust": 0, "skipped": 0, "errors": [],
+            "total": 0, "deprecated": True, "message": msg}
 
 
 # ════════════════ 选股信号记录（后验证闭环） ════════════════
@@ -959,12 +986,44 @@ def get_fund_flow_ranking(date: str = None, sort_by: str = "main_net",
 
 
 
-_TARGET_PREFIXES = ("60", "00", "30", "688")
+# 🔴 必须按「市场 + 前缀」联合判定，不能只看前缀：
+# 上证指数系列是 sh 目录下的 000xxx（000001=上证指数、000300=沪深300…），
+# 与深市主板个股代码完全同形（000001=平安银行）。只看前缀会把指数当个股入库，
+# 造成 46 个代码沪深撞码污染。
+_SH_STOCK_PREFIXES = ("600", "601", "603", "605", "688", "689")
+_SZ_STOCK_PREFIXES = ("000", "001", "002", "003", "300", "301", "302")
+_BJ_STOCK_PREFIXES = ("920",)
+
+# 兼容旧引用
+_TARGET_PREFIXES = _SH_STOCK_PREFIXES + _SZ_STOCK_PREFIXES
 
 
-def is_target_stock(symbol: str) -> bool:
-    """判断是否为四大板块目标股票（上海主板/深圳主板/创业板/科创板）"""
-    return symbol.startswith(_TARGET_PREFIXES)
+def is_target_stock(symbol: str, market: str | None = None) -> bool:
+    """判断是否为 A 股个股。
+
+    参数:
+        symbol: 6 位代码
+        market: 市场标识（'sh'/'sz'/'bj'，来自 TDX 文件所在目录）。
+                **强烈建议传入**：只有结合市场才能把 sh 目录的 000xxx 上证指数
+                与 sz 目录的 000xxx 深市主板个股区分开。
+
+    不传 market 时：按「沪深两市个股前缀」判定（用于过滤已入库代码），
+    口径与改动前一致，不含北交所。
+    """
+    s = str(symbol).strip().zfill(6)
+    if market:
+        m = str(market).strip().lower()
+        if m in ("sh", "sse", "ss"):
+            return s.startswith(_SH_STOCK_PREFIXES)
+        if m in ("sz", "szse"):
+            return s.startswith(_SZ_STOCK_PREFIXES)
+        if m in ("bj", "bse"):
+            # 北交所暂不纳入，与重构前 _TARGET_PREFIXES 口径一致（沪深两市）。
+            # 若要启用：改为 return s.startswith(_BJ_STOCK_PREFIXES)，
+            # 并同步确认 screener 选股口径与 backtest/limit.py 的 30% 涨跌停档位。
+            return False
+        return False
+    return s.startswith(_SH_STOCK_PREFIXES) or s.startswith(_SZ_STOCK_PREFIXES)
 
 
 def delete_non_target_stocks() -> dict:
@@ -1040,16 +1099,104 @@ def _table_exists(conn, table: str) -> bool:
         return False
 
 
+# ────────────────────── 复权（读时实时计算） ──────────────────────
+
+def fetch_adj_factor(symbols: list[str]) -> dict[str, "pd.Series"]:
+    """取后复权累积因子 adj：{symbol: Series(index=trade_date, values=adj)}。
+
+    daily_kline 只存原始价；前复权在读取时按当前锚点计算：
+        qfq[d] = raw[d] × adj[d] / adj[L]
+    因此这里返回的是 adj 本身（单调不减），锚点 L 在缩放时取该股票最新交易日。
+    """
+    if not symbols:
+        return {}
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "adjust_factor"):
+            return {}
+        out: dict[str, "pd.Series"] = {}
+        ph = ",".join(["?"] * len(symbols))
+        d = _fetch_df(
+            conn,
+            f"SELECT symbol, trade_date, factor FROM adjust_factor "
+            f"WHERE symbol IN ({ph}) ORDER BY symbol, trade_date",
+            list(symbols),
+        )
+        if d.empty:
+            return {}
+        d["trade_date"] = pd.to_datetime(d["trade_date"])
+        for sym, g in d.groupby("symbol"):
+            out[sym] = g.set_index("trade_date")["factor"].sort_index()
+        return out
+    finally:
+        conn.close()
+
+
+def to_qfq(df: "pd.DataFrame", adj: "pd.Series") -> "pd.DataFrame":
+    """把原始价 DataFrame 缩放为前复权价。
+
+    df:  index=trade_date，含 open/high/low/close/volume（amount 不变）
+    adj: 该股票的后复权累积因子 Series（index=trade_date）
+
+    前复权价 = 原始价 × adj[d] / adj[L]；
+    成交量反向缩放（成交额守恒：qfq价 × qfq量 = 原始价 × 原始量）；
+    amount 保持不变。
+    """
+    if df is None or df.empty or adj is None or len(adj) == 0:
+        return df
+    # 对齐到 df 的日期（缺失日期向前/向后填充；无因子记录 → 1.0 即原始价）
+    a = adj.reindex(df.index.union(adj.index)).ffill().bfill().reindex(df.index)
+    a = a.fillna(1.0).astype(float)
+    adj_l = float(adj.iloc[-1]) if len(adj) else 1.0
+    if adj_l <= 0:
+        return df
+    r = a / adj_l
+    out = df.copy()
+    for c in ("open", "high", "low", "close"):
+        if c in out.columns:
+            out[c] = out[c] * r
+    if "volume" in out.columns:
+        out["volume"] = out["volume"] / r.replace(0, float("nan"))
+    return out
+
+
+def to_raw(df: "pd.DataFrame", adj: "pd.Series") -> "pd.DataFrame":
+    """前复权价 → 原始价（daily_kline 物化前复权后的逆运算）。
+
+    raw[d] = qfq[d] × adj[L] / adj[d]
+    """
+    if df is None or df.empty or adj is None or len(adj) == 0:
+        return df
+    a = adj.reindex(df.index.union(adj.index)).ffill().bfill().reindex(df.index)
+    a = a.fillna(1.0).astype(float)
+    adj_l = float(adj.iloc[-1]) if len(adj) else 1.0
+    if adj_l <= 0:
+        return df
+    r = a / adj_l
+    out = df.copy()
+    for c in ("open", "high", "low", "close"):
+        if c in out.columns:
+            out[c] = out[c] / r.replace(0, float("nan"))
+    if "volume" in out.columns:
+        out["volume"] = out["volume"] * r
+    return out
+
+
 def get_kline(symbol: str, start: str = None, end: str = None,
-              source: str = None) -> pd.DataFrame:
+              source: str = None, adjust: str = "qfq") -> pd.DataFrame:
     """
     从数据库查询单只股票的日线数据。
+
+    ⚠️ daily_kline 中存储的**就是前复权价**（由 data/sync 在写入时物化），
+    因此 adjust="qfq"（默认）直接读取即可，无需额外计算。
 
     参数:
         symbol: 股票代码
         start: 起始日期 "YYYY-MM-DD"（含）
         end:   结束日期 "YYYY-MM-DD"（含）
         source: 数据来源过滤
+        adjust: "qfq"（默认，直接返回库内前复权价）
+                "raw"（按后复权因子还原为原始价）
 
     返回:
         DataFrame，index 为 trade_date，列为 [open, high, low, close, volume]
@@ -1082,15 +1229,17 @@ def get_kline(symbol: str, start: str = None, end: str = None,
             return pd.DataFrame()
         df["trade_date"] = pd.to_datetime(df["trade_date"])
         df = df.set_index("trade_date")
+        if adjust == "raw":
+            df = to_raw(df, fetch_adj_factor([symbol]).get(symbol))
         return df
     finally:
         conn.close()
 
 
 def get_kline_batch(symbols: list[str], start: str = None,
-                    end: str = None) -> dict[str, pd.DataFrame]:
+                    end: str = None, adjust: str = "qfq") -> dict[str, pd.DataFrame]:
     """
-    批量查询多只股票的日线数据。
+    批量查询多只股票的日线数据（库内即为前复权价）。
 
     返回:
         {"600036": DataFrame, "000001": DataFrame, ...}
@@ -1123,24 +1272,30 @@ def get_kline_batch(symbols: list[str], start: str = None,
             return {}
 
         df["trade_date"] = pd.to_datetime(df["trade_date"])
+
+        adj_map = fetch_adj_factor(list(symbols)) if adjust == "raw" else {}
         result = {}
         for sym, group in df.groupby("symbol"):
             g = group.set_index("trade_date")[["open", "high", "low", "close", "volume"]]
-            result[sym] = g.sort_index()
+            g = g.sort_index()
+            if adjust == "raw":
+                g = to_raw(g, adj_map.get(sym))
+            result[sym] = g
         return result
     finally:
         conn.close()
 
 
 def search_kline(symbols: list[str], start: str, end: str,
-                 fields: list[str] = None) -> pd.DataFrame:
+                 fields: list[str] = None, adjust: str = "qfq") -> pd.DataFrame:
     """
-    灵活查询接口：返回指定股票的指定字段，适合分析型查询。
+    灵活查询接口：返回指定股票的指定字段，适合分析型查询（默认**前复权**）。
 
     参数:
         symbols: 股票代码列表
         start/end: 日期范围
         fields: 需要的列，默认全部。支持: symbol, trade_date, open, high, low, close, volume
+        adjust: "qfq"（默认）/ "raw"
 
     返回:
         DataFrame（不设 index，方便 join/groupby）
@@ -1168,8 +1323,17 @@ def search_kline(symbols: list[str], start: str, end: str,
             ORDER BY symbol, trade_date
         """
         df = _fetch_df(conn, query, list(symbols) + [start, end])
-        if not df.empty and "trade_date" in df.columns:
+        if df.empty:
+            return df
+        if "trade_date" in df.columns:
             df["trade_date"] = pd.to_datetime(df["trade_date"])
+
+        if adjust == "raw" and "symbol" in df.columns:
+            adj_map = fetch_adj_factor(list(symbols))
+            parts = []
+            for sym, g in df.groupby("symbol", sort=False):
+                parts.append(to_raw(g.set_index("trade_date"), adj_map.get(sym)).reset_index())
+            df = pd.concat(parts, ignore_index=True)
         return df
     finally:
         conn.close()

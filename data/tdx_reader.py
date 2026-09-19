@@ -188,7 +188,7 @@ def import_vipdoc_to_db(vipdoc_root: str | Path,
     返回:
         {"imported": 行数, "stocks": [...], "errors": [...]}
     """
-    from .database import insert_kline
+    from .database import insert_kline, is_target_stock
     from .fetcher import _detect_source
 
     # 这里需要用绝对导入避免循环问题
@@ -199,6 +199,10 @@ def import_vipdoc_to_db(vipdoc_root: str | Path,
 
     if symbols:
         all_files = [f for f in all_files if f["symbol"] in symbols]
+
+    # 🔴 按「市场 + 前缀」过滤，丢弃指数/基金/债券：
+    # sh 目录的 000xxx 是上证指数系列，与深市主板个股同形，只看前缀会撞码污染。
+    all_files = [f for f in all_files if is_target_stock(f["symbol"], f.get("market"))]
 
     if not all_files:
         return {"imported": 0, "stocks": [], "errors": ["未找到 .day 文件"]}
@@ -345,7 +349,8 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
         all_files = [f for f in all_files if f["symbol"] in symbols]
     # 只保留四大板块 A股（排除指数399xxx/债券/ETF/基金等）
     from .database import is_target_stock
-    all_files = [f for f in all_files if is_target_stock(f["symbol"])]
+    # 🔴 必须传 market：sh 目录 000xxx 是上证指数，与深市 000xxx 个股同形
+    all_files = [f for f in all_files if is_target_stock(f["symbol"], f.get("market"))]
     if not all_files:
         return {"imported": 0, "stocks": [], "errors": ["未找到 .day 文件"]}
 
@@ -426,12 +431,15 @@ def import_vipdoc_to_db_direct(vipdoc_root: str | Path,
     """
     与 import_vipdoc_to_db 相同，但使用直接导入避免循环引用问题。
     """
-    from data.database import insert_kline
+    from data.database import insert_kline, is_target_stock
 
     all_files = scan_vipdoc(vipdoc_root)
 
     if symbols:
         all_files = [f for f in all_files if f["symbol"] in symbols]
+
+    # 🔴 按「市场 + 前缀」过滤，丢弃 sh 目录的 000xxx 上证指数等
+    all_files = [f for f in all_files if is_target_stock(f["symbol"], f.get("market"))]
 
     if not all_files:
         return {"imported": 0, "stocks": [], "errors": ["未找到 .day 文件"]}

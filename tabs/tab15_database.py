@@ -528,37 +528,23 @@ def _render_qfq_backfill():
         st.info("数据库为空，请先导入数据")
         return
 
+    # 🔴 2026-09-19 复权口径重构：daily_kline 里存的已经是前复权价，
+    # 旧的「一次性前复权回填」会对前复权价二次缩放，已废弃（backfill_qfq 现为空实现）。
+    st.success("✅ 全库已是前复权价 —— 由本地除权事件实时重算，无需回填")
+    st.caption(
+        "复权口径已重构：价格来自 TDX 原始价 × 本机通达信 gbbq 除权事件算出的复权因子，"
+        "全程本地、无网络依赖、不会因新除权而过期。"
+    )
+    with st.expander("🛠️ 需要刷新复权时怎么做"):
+        st.markdown(
+            "日常**无需任何操作**：每日 TDX 增量同步写入的就是当日前复权价（最新日因子=1）。\n\n"
+            "只有当某只股票发生新的分红/送转、需要重算其历史时，执行：\n"
+            "```bash\npython tools/refresh_qfq.py\n```\n"
+            "它会按「上次刷新 − 30 天」的回看窗口找出新除权的股票并重算（通常几十只，秒级）。"
+        )
+    return
+
     remaining = max(total - done, 0)
-
-    if remaining == 0:
-        st.success("✅ 全部股票已完成前复权回填")
-        if st.button("🔄 清除进度并重新回填", key="qfq_reset"):
-            conn.execute("DELETE FROM qfq_backfill_log")
-            st.rerun()
-        return
-
-    st.warning(f"还有 {remaining:,} 只股票未回填（首次运行约 20-40 分钟）")
-
-    if st.button("🚀 开始回填", type="primary", key="qfq_backfill_btn", width='stretch'):
-        with st.spinner("回填中（约 20-40 分钟，中断后可重新点击续传）..."):
-            progress = st.progress(0)
-            status = st.empty()
-
-            def on_progress(cur, tot, sym, st_msg):
-                progress.progress(cur / tot)
-                if cur % 100 == 0:
-                    status.text(f"[{cur}/{tot}] {sym} {st_msg}")
-
-            result = backfill_qfq(resume=True, progress_cb=on_progress)
-            progress.empty()
-            status.empty()
-
-        st.success(f"回填完成: 成功 {result['done']} 只, 无需复权 {result.get('no_adjust', 0)} 只, 跳过 {result['skipped']} 只")
-        if result["errors"]:
-            with st.expander(f"错误详情 ({len(result['errors'])})"):
-                for e in result["errors"][:30]:
-                    st.warning(e)
-        st.rerun()
 
 
 def _render_management():

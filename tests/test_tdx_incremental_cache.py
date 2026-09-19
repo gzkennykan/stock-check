@@ -49,7 +49,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path, raising=False)
 
     state = {"latest": {}, "inserts": []}
-    monkeypatch.setattr(dbmod, "is_target_stock", lambda s: True)
+    # is_target_stock 现为 (symbol, market=None) 双参数签名，此处放行所有代码
+    monkeypatch.setattr(dbmod, "is_target_stock", lambda s, market=None: True)
 
     def _fake_latest():
         return dict(state["latest"])
