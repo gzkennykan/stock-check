@@ -238,9 +238,10 @@ def _ensure_tables(conn) -> None:
             PRIMARY KEY (symbol, trade_date)
         )
     """)
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_adjust_factor_symbol ON adjust_factor(symbol, trade_date)
-    """)
+    # ⚠️ 原先这里还有一个 idx_adjust_factor_symbol(symbol, trade_date)，
+    # 与主键**完全相同**（2026-09-19 移除）。实测该索引占 78.2 MB 且从未被
+    # 查询计划使用（EXPLAIN 无 INDEX_SCAN，DuckDB 靠 zone-map 顺序扫描，
+    # 6.1M 行条件查 5~10 ms）。加上它纯属翻倍付费。
 
     # ── 除权除息事件（来源：本机通达信 T0002/hq_cache/gbbq，pytdx 解密）──
     # category=1 为「分红/送转方案」，其 datetime 即除权除息日（价格下跌当日）：
