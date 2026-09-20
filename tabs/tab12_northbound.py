@@ -279,6 +279,7 @@ def render():
                 st.metric(
                     "融资余额", f"{mb:,.0f} 亿",
                     delta=f"{mb_chg:+,.0f} 亿" if mb_chg else None,
+                    delta_color="inverse",  # CN: 数值增=红
                     help="沪深两市融资总余额"
                 )
             with c2:
@@ -290,6 +291,7 @@ def render():
                 st.metric(
                     "融资净买入", f"{net:+,.0f} 亿",
                     delta=f"{net_chg:+,.0f} 亿" if net_chg else None,
+                    delta_color="inverse",  # CN: 数值增=红
                     help="融资买入 - 融资偿还"
                 )
             with c4:
@@ -298,6 +300,7 @@ def render():
                 st.metric(
                     "融券余额", f"{sb:,.0f} 亿",
                     delta=f"{sb_chg:+,.0f} 亿" if sb_chg else None,
+                    delta_color="inverse",  # 沿用全站"数值增=红"，与"融券增=偏空"无关
                     help="融券做空余额"
                 )
 

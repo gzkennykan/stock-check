@@ -100,7 +100,8 @@ def render():
         st.metric("➖ 平盘", f"{flat_count} 只")
     with qc4:
         st.metric("均涨跌", f"{avg_pct:.2f}%",
-                  delta=f"{up_count - down_count}")
+                  delta=f"{up_count - down_count}",
+                  delta_color="inverse")  # CN: 涨家数多于跌家数=红
 
     # 排序选项
     sort_col1, sort_col2 = st.columns([2, 3])

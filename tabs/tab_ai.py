@@ -467,7 +467,8 @@ def _render_sentiment_result(code: str, name: str, result: dict):
         avg = result.get("avg_score", 0)
         trend = result.get("sentiment_trend", "stable")
         trend_emoji = {"improving": "📈", "deteriorating": "📉", "stable": "➡️"}
-        st.metric("情绪均分", f"{avg:.2f}", delta=trend_emoji.get(trend, ""))
+        st.metric("情绪均分", f"{avg:.2f}", delta=trend_emoji.get(trend, ""),
+                  delta_color="off", delta_arrow="off")  # emoji 已表方向，勿再着色/加箭头
 
     # 趋势图
     daily = result.get("daily_scores", [])
@@ -524,6 +525,7 @@ def _render_llm_sentiment(code: str, name: str, res: dict):
         score_str = f"{float(overall):+.2f}" if overall is not None else "N/A"
         delta = "看多" if (overall or 0) > 0.1 else ("看空" if (overall or 0) < -0.1 else "中性")
         st.metric("LLM 情绪分", score_str, delta=delta,
+                  delta_color="off", delta_arrow="off",  # 文本状态("看多/看空")，无符号
                   help="-1~1，>0.1 偏多，<-0.1 偏空")
     with llm_c2:
         st.caption("**整体研判**")

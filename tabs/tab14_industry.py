@@ -186,7 +186,8 @@ def render():
             c1, c2, c3, c4, c5 = st.columns(5)
             if pct_col and pct_col in spot_df.columns:
                 with c1:
-                    st.metric("上涨家数", up_count, delta=f"{up_ratio:.0f}%")
+                    st.metric("上涨家数", up_count, delta=f"{up_ratio:.0f}%",
+                              delta_color="off", delta_arrow="off")  # 恒正占比：仅作补充信息
                 with c2:
                     st.metric("下跌家数", down_count)
                 with c3:
@@ -224,7 +225,8 @@ def render():
 
                 cc1, cc2, cc3, cc4 = st.columns(4)
                 with cc1:
-                    st.metric("主力净流入家数", fund_positive, delta=f"{fund_breadth:.0f}%")
+                    st.metric("主力净流入家数", fund_positive, delta=f"{fund_breadth:.0f}%",
+                              delta_color="off", delta_arrow="off")  # 恒正占比：仅作补充信息
                 with cc2:
                     st.metric("资金宽度", f"{fund_breadth:.0f}%",
                               help="主力净流入为正的股票占比。>50%=资金面偏暖，<30%=资金面偏冷")

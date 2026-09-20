@@ -188,19 +188,24 @@ def fmt_wan(val: float, signed: bool = False) -> str:
 import streamlit as st
 
 
-def display_kpi_row(items: list[tuple[str, str | int | float, str | None]]) -> None:
+def display_kpi_row(items: list[tuple[str, str | int | float, str | None]],
+                    *, delta_color: str = "inverse") -> None:
     """
     渲染一行等宽 KPI 指标卡片。
 
     参数:
         items: [(label, value, delta), ...] 每项一个三元组，delta 可为 None
+        delta_color: 透传给 st.metric 的配色。默认 "inverse" 即 CN 红涨绿跌
+            （Streamlit 默认 "normal" 是美股配色：正=绿，与本项目约定相反）。
+            ⚠️ delta 若非带正负号的数值（如恒正占比 "85%"、文本状态 "超卖"），
+            必须显式传 "off"，否则 Streamlit 只看首字符判正负 → 颜色恒定。
     """
     if not items:
         return
     cols = st.columns(len(items))
     for i, (label, val, delta) in enumerate(items):
         with cols[i]:
-            st.metric(label, val, delta=delta)
+            st.metric(label, val, delta=delta, delta_color=delta_color)
 
 
 # ════════════════ 数据展示辅助 ════════════════

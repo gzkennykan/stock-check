@@ -212,10 +212,12 @@ def display_metric_cards(metrics, trades=None, date_range: str | None = None,
     # ── 指标卡（计算口径保持不变）──
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        delta_color = "normal" if metrics.total_return >= 0 else "inverse"
+        _pnl = metrics.end_value - metrics.start_value
         st.metric("累计收益率", f"{metrics.total_return:.2%}",
-                  delta=f"¥{metrics.end_value - metrics.start_value:,.0f}",
-                  delta_color=delta_color)
+                  # 符号必须在首位：Streamlit 仅按首字符判正负，"¥" 开头会让亏损也被判成 UP
+                  delta=f"{_pnl:+,.0f} 元",
+                  delta_color="inverse",  # CN: 盈利=红、亏损=绿
+                  help="delta = 区间盈亏金额")
     with c2:
         st.metric("年化收益率", f"{metrics.annual_return:.2%}")
     with c3:

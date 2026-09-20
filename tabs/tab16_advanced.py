@@ -249,7 +249,10 @@ def _render_industry_rotation():
                     st.metric(
                         r["industry"],
                         f"{r['composite_momentum']:.0f}",
-                        delta=f"20日: {r.get('ret_20d', 0):+.1f}%"
+                        # 符号必须在首位：Streamlit 仅看首字符判正负，"20日: " 前缀会让涨跌都显示同色
+                        delta=f"{r.get('ret_20d', 0):+.1f}%",
+                        delta_color="inverse",  # CN: 涨=红
+                        help="主值=综合动量分；delta=近 20 日涨跌幅",
                     )
             with col_cold:
                 st.markdown("##### ❄️ 最弱行业 BOTTOM5")
@@ -257,7 +260,10 @@ def _render_industry_rotation():
                     st.metric(
                         r["industry"],
                         f"{r['composite_momentum']:.0f}",
-                        delta=f"20日: {r.get('ret_20d', 0):+.1f}%"
+                        # 符号必须在首位：Streamlit 仅看首字符判正负，"20日: " 前缀会让涨跌都显示同色
+                        delta=f"{r.get('ret_20d', 0):+.1f}%",
+                        delta_color="inverse",  # CN: 涨=红
+                        help="主值=综合动量分；delta=近 20 日涨跌幅",
                     )
 
             # 柱状图
@@ -600,7 +606,8 @@ def _render_quant_signals():
             with c4:
                 sig_val = last["signal"]
                 label = "🟢 底部区域" if sig_val < 25 else ("🔴 顶部区域" if sig_val > 75 else "↔️ 中性")
-                st.metric("市场信号", f"{sig_val:.0f}", delta=label)
+                st.metric("市场信号", f"{sig_val:.0f}", delta=label,
+                          delta_color="off", delta_arrow="off")  # 文本状态(含 emoji)，无符号
 
             # 信号历史曲线
             fig = go.Figure()
@@ -717,7 +724,8 @@ def _render_fund_flow():
         today_net = summary["today_main_net_yi"]
         with c1:
             st.metric("最新收盘", f"{summary['close']:.2f}",
-                      delta=f"{summary['pct_change']:+.2f}%")
+                      delta=f"{summary['pct_change']:+.2f}%",
+                      delta_color="inverse")  # CN: 涨=红
         with c2:
             st.metric("今日净额", f"{today_net:+.4f}亿")
         with c3:
@@ -930,7 +938,9 @@ def _render_stock_diagnosis():
         if rsi is None:
             st.metric("RSI(14)", "N/A")
         else:
-            st.metric("RSI(14)", f"{rsi:.1f}", delta="超卖" if rsi < 30 else ("超买" if rsi > 70 else None))
+            st.metric("RSI(14)", f"{rsi:.1f}",
+                      delta="超卖" if rsi < 30 else ("超买" if rsi > 70 else None),
+                      delta_color="off", delta_arrow="off")  # 文本状态，无符号
 
     # ── MACD ──
     st.caption(
@@ -981,7 +991,8 @@ def _render_stock_diagnosis():
             # 计算近20日累计
             recent_total = sum(d["main_net_yi"] for d in ff_summary.get("recent_days", []))
             st.metric("近20日累计", f"{recent_total:+.2f}亿",
-                      delta="净流出" if recent_total < 0 else "净流入")
+                      delta="净流出" if recent_total < 0 else "净流入",
+                      delta_color="off", delta_arrow="off")  # 文本状态，无符号
     else:
         st.caption("暂无资金流数据（需每日使用以积累历史）")
 

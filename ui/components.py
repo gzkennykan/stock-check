@@ -66,9 +66,11 @@ def metric_cn(label: str, value, *, delta: float = None, good: str = "up",
     if delta is None:
         st.metric(label, value)
         return
-    is_good_positive = (delta > 0) == (good == "up")
-    color = UP if is_good_positive else DOWN
-    st.metric(label, value, delta=f"{delta:+.2f}", delta_color="off")
+    # good="up"  → 数值增为"好"（涨幅/盈利/净流入）→ inverse（正=红）
+    # good="down"→ 数值增为"坏"（回撤/负债/成本）    → normal（正=绿）
+    # 注：Streamlit 只按 delta 正负着色，无法表达"幅度→色"；此处 delta 恒为带符号数值，故安全。
+    st.metric(label, value, delta=f"{delta:+.2f}",
+              delta_color="inverse" if good == "up" else "normal")
     if help:
         st.caption(help)
 

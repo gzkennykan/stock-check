@@ -50,7 +50,8 @@ def _render_stats():
             with cols[i]:
                 color = INFO if r["board"] in ("上海主板", "深主板", "创业板", "科创板") else MUTED
                 st.metric(r["board"], f"{r['stock_count']} 只",
-                          delta=f"{r['rows']:,} 行")
+                          delta=f"{r['rows']:,} 行",
+                          delta_color="off", delta_arrow="off")  # 行数=量级，非涨跌
                 st.caption(f"关注{'✅' if color == INFO else '❌'}")
 
 
