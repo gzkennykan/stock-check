@@ -1,31 +1,50 @@
 @echo off
-chcp 65001 >nul
 REM ============================================
-REM  åˆ›å»º Windows å®šæ—¶ä»»åŠ¡ï¼šæ¯ä¸ªäº¤æ˜“æ—¥ 15:30 è‡ªåŠ¨åŒæ­¥
-REM  å³é”® â†’ ä»¥ç®¡ç†å‘˜èº«ä»½è¿è¡Œ
+REM  ´´½¨/¸üÐÂ Windows ¶¨Ê±ÈÎÎñ£ºÃ¿ÈÕ 15:30 ×Ô¶¯Í¬²½
+REM  ÓÃ·¨£ºÓÒ¼ü -^> ÒÔ¹ÜÀíÔ±Éí·ÝÔËÐÐ
+REM
+REM  ENCODING: ±¾ÎÄ¼þ±ØÐëÊÇ GBK + CRLF£¬ÇÒ²»ÄÜ³öÏÖ chcp ÃüÁîÐÐ¡£
+REM  cmd.exe ÓÃ¡¸¿ØÖÆÌ¨´úÂëÒ³¡¹½âÂë .bat£¬½Å±¾ÀïµÄ chcp ²»»á¸Ä±äºóÐø
+REM  ÄÚÈÝµÄ½âÂë·½Ê½£»UTF-8 ÖÐÎÄ×Ö½Ú±»°´ GBK ½âÂë»áÍÌµô»»ÐÐ£¬°ÑÐÐÅü³É
+REM  ·Ç·¨ÃüÁî¡£Ïê¼û sync_daily.bat Í·²¿µÄ ENCODING ËµÃ÷¡£
+REM
+REM  ±¾½Å±¾´ÓÍ¬Ä¿Â¼µÄ StockSystemDailySync.xml ×¢²áÈÎÎñ¡£
+REM  ²»Òª¸Ä»Ø¾ÉµÄ schtasks ÃüÁîÐÐÐ´·¨£º¾ÉÐ´·¨²»´« --scheduled£¬
+REM  ²¢°Ñ»Ö¸´²ßÂÔÉè³É IgnoreNew + 72 Ð¡Ê±ÉÏÏÞ£¬»áÈÃÈÎÎñ¿¨ËÀÇÒ±»¾²Ä¬Ìø¹ý¡£
 REM ============================================
 
-set SCRIPT_DIR=%~dp0
-set TASK_NAME=StockSystemDailySync
+set "SCRIPT_DIR=%~dp0"
+set "TASK_NAME=StockSystemDailySync"
+set "XML_FILE=%SCRIPT_DIR%%TASK_NAME%.xml"
 
-echo æ­£åœ¨åˆ›å»ºå®šæ—¶ä»»åŠ¡: %TASK_NAME%
-echo è„šæœ¬è·¯å¾„: %SCRIPT_DIR%sync_daily.bat
+echo ÕýÔÚ´´½¨¶¨Ê±ÈÎÎñ: %TASK_NAME%
+echo ÈÎÎñ¶¨ÒåÎÄ¼þ: %XML_FILE%
 echo.
 
-schtasks /Create /SC DAILY /TN %TASK_NAME% /TR "\"%SCRIPT_DIR%sync_daily.bat\"" /ST 15:30 /F
+if not exist "%XML_FILE%" goto :NO_XML
 
-if %ERRORLEVEL% EQU 0 (
-    echo.
-    echo ========================================
-    echo  å®šæ—¶ä»»åŠ¡å·²åˆ›å»º!
-    echo  ä»»åŠ¡å: %TASK_NAME%
-    echo  æ¯å¤© 15:30 è‡ªåŠ¨è¿è¡Œ
-    echo.
-    echo  ç®¡ç†: taskschd.msc â†’ ä»»åŠ¡è®¡åˆ’ç¨‹åºåº“
-    echo ========================================
-) else (
-    echo.
-    echo åˆ›å»ºå¤±è´¥ï¼Œè¯·ä»¥ç®¡ç†å‘˜èº«ä»½é‡æ–°è¿è¡Œæ­¤è„šæœ¬
-)
+schtasks /Create /TN %TASK_NAME% /XML "%XML_FILE%" /F
+if %ERRORLEVEL% NEQ 0 goto :CREATE_FAILED
 
+echo.
+echo ========================================
+echo  ¶¨Ê±ÈÎÎñÒÑ´´½¨»ò¸üÐÂ
+echo  ÈÎÎñÃû: %TASK_NAME%
+echo  Ã¿Ìì 15:30 ×Ô¶¯ÔËÐÐ£¬µ÷ÓÃ sync_daily.bat --scheduled
+echo  ¹ÜÀí: taskschd.msc ´ò¿ª ÈÎÎñ¼Æ»®³ÌÐò¿â
+echo ========================================
+goto :END
+
+:NO_XML
+echo.
+echo [Ê§°Ü] ÕÒ²»µ½ÈÎÎñ¶¨ÒåÎÄ¼þ: %XML_FILE%
+echo ÇëÔÚÏîÄ¿¸ùÄ¿Â¼È·ÈÏ StockSystemDailySync.xml ´æÔÚ¡£
+goto :END
+
+:CREATE_FAILED
+echo.
+echo ´´½¨Ê§°Ü£¬ÇëÒÔ¹ÜÀíÔ±Éí·ÝÖØÐÂÔËÐÐ´Ë½Å±¾¡£
+
+:END
 pause
+
