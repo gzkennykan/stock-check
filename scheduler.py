@@ -175,6 +175,28 @@ def run_daily_workflow(logger: Callable = None) -> dict:
         if vipdoc:
             sync_from_tdx(str(vipdoc), full_import=False)
 
+        # 前复权增量刷新（**必须在上面的同步之后**）
+        # daily_kline 存的是前复权价，而前复权以「最新」为锚：某只股票一旦发生新的
+        # 分红/送转，它的整条历史都要按新锚点重算。本步补齐新交易日的因子行，并
+        # 重算「自上次刷新以来发生新除权」的股票（从 .day 原始价重算全历史）。
+        # 不做这步的话，除权当天起该股的历史就是错的。
+        _log("刷新前复权因子...")
+        try:
+            import subprocess
+            from data.qfq_pipeline import resolve_python
+            _script = Path(__file__).resolve().parent / "tools" / "refresh_qfq.py"
+            # 🔴 必须用装了 duckdb 的解释器：PATH 上的 `python` 是托管 3.13，
+            # import duckdb 会直接失败（历史踩坑）。resolve_python() 优先系统 3.12。
+            _r = subprocess.run([resolve_python(), str(_script)],
+                                capture_output=True, text=True, timeout=1800,
+                                check=False)
+            if _r.returncode == 0:
+                _log("前复权刷新完成")
+            else:
+                _log(f"前复权刷新失败（不中断流程）: {(_r.stderr or '').strip()[:200]}")
+        except Exception as _e:  # 刷新失败不应中断选股日报
+            _log(f"前复权刷新异常（不中断流程）: {_e}")
+
         _log("拉取涨停板...")
         from data.zt_pool import get_zt_pool
         zt_df = get_zt_pool(force_refresh=True)

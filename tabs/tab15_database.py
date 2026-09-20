@@ -12,7 +12,7 @@ from data.database import (
 from data.fetcher import fetch_data, _detect_source
 from data.import_csv import _find_kline_csvs, import_csv_to_db
 from data.tdx_reader import (
-    scan_vipdoc, import_vipdoc_to_db_direct, import_vipdoc_to_db_incremental,
+    scan_vipdoc, import_vipdoc_to_db_incremental,
 )
 from data.sync import sync_daily, sync_from_tdx
 from config import DATA_DIR, DB_PATH
@@ -204,6 +204,71 @@ def _render_csv_import():
                 st.write(f"  • {s['symbol']}: {s['rows']} 行 ({s['start']} ~ {s['end']})")
 
 
+def _run_qfq_rebuild(vipdoc: Path) -> None:
+    """一键跑完整重建链：重灌原始价 → 重算因子 → 物化前复权（顺序固定）。
+
+    🔴 这是**唯一安全**的全库重灌路径。绝不能直接调用 `import_vipdoc_to_db_direct`
+    ——它写入的是**原始价**，而 `daily_kline` 物化的是**前复权价**，会静默报废全库复权。
+
+    三步由 `data.qfq_pipeline.run_pipeline()` 顺序执行，流式回显，任一步失败立即中止。
+    """
+    from data.qfq_pipeline import build_steps, run_pipeline
+
+    total = len(build_steps(vipdoc=str(vipdoc)))
+
+    with st.status("🔄 正在全量重建前复权数据…", expanded=True) as status:
+        log_box = st.empty()
+        lines: list[str] = []
+
+        def _refresh_log() -> None:
+            log_box.code("\n".join(lines[-80:]), language="text")
+
+        def _on_step_start(i, name, cmd):
+            lines.append(f"\n▶ 步骤 {i + 1}/{total}：{name}")
+            status.update(label=f"🔄 步骤 {i + 1}/{total}：{name}")
+            _refresh_log()
+
+        def _on_output(i, line):
+            lines.append(line)
+            _refresh_log()
+
+        def _on_step_end(i, rc, dur):
+            flag = "✅" if rc == 0 else "❌"
+            lines.append(f"{flag} 步骤 {i + 1} 结束（退出码 {rc}，{dur}s）")
+            _refresh_log()
+
+        result = run_pipeline(
+            vipdoc=str(vipdoc),
+            on_step_start=_on_step_start,
+            on_output=_on_output,
+            on_step_end=_on_step_end,
+        )
+
+        if result.ok:
+            status.update(label="✅ 全量重建完成", state="complete", expanded=False)
+        else:
+            status.update(
+                label=f"❌ 重建中止于「{result.failed_step}」",
+                state="error", expanded=True,
+            )
+
+    if result.ok:
+        st.success(
+            "✅ 全量重建前复权完成：重灌原始价 → 重算后复权因子 → 物化前复权价 三步全部成功。"
+        )
+    else:
+        st.error(
+            f"❌ 重建失败并已中止。\n\n"
+            f"**失败步骤**：{result.failed_step}\n\n"
+            f"**⚠️ 重要**：数据库可能处于「原始价、未物化前复权」的中间态，"
+            f"K 线报价可能不正确。请勿在此状态下使用，务必重跑本流水线直到成功。\n\n"
+            f"{result.message}"
+        )
+        if result.last_tail:
+            with st.expander("查看最后输出（排查用）"):
+                st.code(result.last_tail, language="text")
+
+
 def _render_tdx_import():
     """渲染通达信 .day → DB 导入面板"""
     st.subheader("📡 从券商客户端导入 (通达信 .day)")
@@ -332,32 +397,34 @@ def _render_tdx_import():
             st.rerun()
 
     with col_act2:
-        if st.button("📥 全量导入（较慢）", width='stretch',
-                     help="重新解析全部历史数据，适合首次导入或数据修复"):
-            with st.spinner("全量导入中..."):
-                progress = st.progress(0)
-                status = st.empty()
+        if st.button("🔄 全量重建前复权（较慢）", width='stretch',
+                     key="tdx_rebuild_btn",
+                     help="按固定顺序重灌全部 .day：① 原始价 → ② 重算后复权因子 → "
+                          "③ 物化前复权价。用于首次导入或数据修复。"
+                          "会重写整库 daily_kline，耗时较长。"):
+            st.session_state["tdx_rebuild_confirm"] = True
 
-                def on_progress(cur, tot, sym):
-                    progress.progress(cur / tot)
-                    if cur % 200 == 0:
-                        status.text(f"[{cur}/{tot}] {sym}")
-
-                result = import_vipdoc_to_db_direct(
-                    vipdoc, progress_callback=on_progress
-                )
-                progress.empty()
-                status.empty()
-
-            st.success(
-                f"导入完成: {result['imported']:,} 行 "
-                f"({len(result['stocks'])} 只股票)"
+        # 二次确认：避免误触一键报废全库前复权数据
+        if st.session_state.get("tdx_rebuild_confirm"):
+            st.warning(
+                "⚠️ **全量重建会重写整库前复权数据**，耗时较长，请确认：\n\n"
+                "将按固定顺序执行三步：\n"
+                "① 从 .day 重灌**原始价**（覆盖 daily_kline）\n"
+                "② 重算后复权因子 adjust_factor\n"
+                "③ 物化为**前复权价**（再次覆盖 daily_kline）\n\n"
+                "任一步失败会自动中止，数据库将处于「原始价、未物化」的中间态，"
+                "需重跑本流水线直至成功。"
             )
-            if result["errors"]:
-                with st.expander(f"错误 ({len(result['errors'])})"):
-                    for e in result["errors"]:
-                        st.warning(e)
-            st.rerun()
+            c_yes, c_no = st.columns(2)
+            with c_yes:
+                if st.button("✅ 确认重建", type="primary", width='stretch',
+                             key="tdx_rebuild_yes"):
+                    st.session_state["tdx_rebuild_confirm"] = False
+                    _run_qfq_rebuild(vipdoc)
+            with c_no:
+                if st.button("取消", width='stretch', key="tdx_rebuild_no"):
+                    st.session_state["tdx_rebuild_confirm"] = False
+                    st.rerun()
 
     with col_act3:
         if st.button("🔍 预览（不写入）", width='stretch', key="tdx_preview_btn"):

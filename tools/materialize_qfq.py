@@ -57,6 +57,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--allow-mixed", action="store_true",
+                    help="确知后果，允许对已含 source='qfq' 的库执行")
     args = ap.parse_args()
 
     from data.database import get_connection, _ensure_tables
@@ -88,6 +90,21 @@ def main() -> int:
         if args.dry_run:
             print("\n[dry-run] 未写库。")
             return 0
+
+        # 🔴 混源闸门（放在 dry-run 之后是有意的：dry-run 不写库，必须放行，
+        #    否则 python -m data.qfq_pipeline --dry-run 自检会在第③步误报失败）：
+        #    daily_kline 里 source='qfq' 的行**已是前复权价**，若本次 UPDATE 再乘一次
+        #    ratio 就是二次缩放、静默报废。--force 只绕过上面的「已物化探测」，不解决
+        #    混源，故必须在真正写库前独立拦一道。
+        n_mixed = conn.execute(
+            "SELECT count(*) FROM daily_kline WHERE source = 'qfq'").fetchone()[0]
+        if n_mixed and not args.allow_mixed:
+            print(f"✗ daily_kline 中有 {n_mixed:,} 行 source='qfq'（已是前复权价）。"
+                  "\n  直接重跑会对这些行**二次缩放**，静默报废它们。"
+                  "\n  正确做法：先跑 tools/rebuild_kline_from_tdx.py（把全行重灌为原始价、"
+                  "\n  source 回到 tdx），再跑本脚本；或直接 python -m data.qfq_pipeline。"
+                  "\n  确知后果仍要执行请加 --allow-mixed。")
+            return 1
 
         print("\n物化中 …")
         conn.execute("BEGIN")

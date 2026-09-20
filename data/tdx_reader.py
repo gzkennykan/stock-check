@@ -29,6 +29,10 @@ from datetime import datetime
 TDX_DAY_FORMAT = "<IIIIIfII"
 TDX_DAY_SIZE = struct.calcsize(TDX_DAY_FORMAT)  # 32
 
+# 批量写阈值：把「逐只一次 INSERT」收敛为每 N 只一次批量写（insert_kline_batch）。
+# 一次全量约 5,232 只 → 从 ~5232 条独立语句降到 ~6 条。取值 1000 兼顾内存与收益。
+_WRITE_BATCH_SIZE = 1000
+
 
 def parse_day_file(file_path: Path) -> pd.DataFrame | None:
     """
@@ -132,6 +136,41 @@ def parse_filename(file_name: str) -> tuple[str, str] | None:
     return None
 
 
+def resolve_day_file(vipdoc_root: str | Path, symbol: str) -> tuple[str, Path] | None:
+    """把 6 位代码解析为「正确的市场 + .day 文件路径」。
+
+    🔴 绝不能按 ("sh", "sz", "bj") 顺序取第一个存在的文件：
+    sh 目录下的 000xxx 是**上证指数系列**（000001=上证指数、000300=沪深300…），
+    与深市主板个股代码完全同形。实测：
+
+        000681 → sh000681 是上证指数（1875.47 点） / sz000681 是视觉中国（16.32 元）
+        000009 → sh000009 是指数（6900.72）      / sz000009 是中国宝安（7.00 元）
+        000682 → sh000682 是指数（2685.10）      / sz000682 是东方电子（10.72 元）
+        000905 → sh000905 是指数（7799.61）      / sz000905 是厦门港务（9.40 元）
+
+    顺序取「第一个存在的」会把指数点位写进股票 K 线（2026-09-19 实际发生，
+    污染 4 只股票共 4,984 行，并使 000681 的 adjust_factor 被误删 1,193 行）。
+
+    正确做法：先用 is_target_stock(symbol, market) 按「市场 + 前缀」筛出候选
+    市场，再取该市场的文件。与 rebuild_kline_from_tdx / import_vipdoc_to_db
+    的过滤口径一致（北交所当前不纳入）。
+
+    返回:
+        (market, path)；无匹配市场或无文件时返回 None
+    """
+    from .database import is_target_stock
+
+    vipdoc = Path(vipdoc_root)
+    sym = str(symbol).strip().zfill(6)
+    for mkt in ("sh", "sz", "bj"):
+        if not is_target_stock(sym, mkt):
+            continue
+        cand = vipdoc / mkt / "lday" / f"{mkt}{sym}.day"
+        if cand.exists():
+            return mkt, cand
+    return None
+
+
 def scan_vipdoc(vipdoc_root: str | Path) -> list[dict]:
     """
     扫描通达信 vipdoc 目录，找到所有 .day 文件。
@@ -210,6 +249,43 @@ def import_vipdoc_to_db(vipdoc_root: str | Path,
     result = {"imported": 0, "stocks": [], "errors": []}
     total = len(all_files)
 
+    # 先解析收集，达到阈值再批量写（复用已有 insert_kline_batch），
+    # 把「逐只一次 INSERT」收敛为每 N 只一次，写路径等价、语句数大幅下降。
+    pending: list[dict] = []
+
+    def _book(batch: list[dict]) -> None:
+        """登记已成功落盘的一批：累计行数 + 逐只明细。"""
+        for rec in batch:
+            result["imported"] += rec["rows"]
+            result["stocks"].append({
+                "symbol": rec["symbol"],
+                "market": rec["market"],
+                "rows": rec["rows"],
+                "start": rec["start"],
+                "end": rec["end"],
+            })
+
+    def _flush() -> None:
+        """批量落盘 pending。
+
+        与逐只 insert_kline 等价：写入行数 / source / 主键「新值覆盖旧值」语义一致。
+        批量失败时回退逐只写，保留「单只出错不影响其余」的逐股错误粒度。
+        """
+        if not pending:
+            return
+        batch = list(pending)
+        pending.clear()
+        try:
+            db.insert_kline_batch(batch)
+            _book(batch)
+        except Exception:
+            for rec in batch:
+                try:
+                    db.insert_kline(rec["symbol"], rec["df"], source="tdx")
+                    _book([rec])
+                except Exception as e2:
+                    result["errors"].append(f"{rec['symbol']}: {e2}")
+
     for idx, finfo in enumerate(all_files):
         sym = finfo["symbol"]
         try:
@@ -218,15 +294,17 @@ def import_vipdoc_to_db(vipdoc_root: str | Path,
                 result["errors"].append(f"{sym}: 文件为空或格式异常")
                 continue
 
-            n = db.insert_kline(sym, df, source="tdx")
-            result["imported"] += n
-            result["stocks"].append({
+            pending.append({
                 "symbol": sym,
+                "df": df,
+                "source": "tdx",
                 "market": finfo["market"],
-                "rows": n,
+                "rows": len(df),
                 "start": str(df.index.min().date()),
                 "end": str(df.index.max().date()),
             })
+            if len(pending) >= _WRITE_BATCH_SIZE:
+                _flush()
 
         except Exception as e:
             result["errors"].append(f"{sym}: {e}")
@@ -234,6 +312,7 @@ def import_vipdoc_to_db(vipdoc_root: str | Path,
         if progress_callback:
             progress_callback(idx + 1, total, sym)
 
+    _flush()
     return result
 
 
@@ -342,7 +421,7 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
     注意：数据库中完全没有数据的股票会自动触发全量导入（而非仅读尾部），
     确保新加入的股票能获取完整历史。
     """
-    from data.database import insert_kline, get_all_latest_dates
+    from data.database import insert_kline, insert_kline_batch, get_all_latest_dates
 
     all_files = scan_vipdoc(vipdoc_root)
     if symbols:
@@ -364,6 +443,43 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
 
     result = {"imported": 0, "stocks": [], "errors": [], "skipped": 0}
     total = len(all_files)
+
+    # 先收集「有新数据」的文件，达到阈值再批量写；指纹/计数只在落盘成功后登记
+    # （见 _book），与逐只 insert_kline 的语义逐字段一致：写失败的文件不写指纹 →
+    # 下次自动重试。注意「无变化短路」判定逻辑完全不受影响（只读 prev_fp）。
+    pending: list[dict] = []
+
+    def _book(batch: list[dict]) -> None:
+        """登记一批已成功落盘的文件：更新指纹快照 + imported(按只计) + stocks 明细。"""
+        for rec in batch:
+            new_fp[rec["key"]] = rec["fp"]
+            result["imported"] += 1
+            result["stocks"].append({
+                "symbol": rec["symbol"], "market": rec["market"],
+                "rows": rec["rows"],
+                "start": rec["start"], "end": rec["end"],
+            })
+
+    def _flush() -> None:
+        """批量落盘 pending。
+
+        与逐只 insert_kline 等价：写入行数 / source / 主键覆盖语义一致；
+        批量失败时回退逐只写，保留逐股错误粒度（出错文件不写指纹）。
+        """
+        if not pending:
+            return
+        batch = list(pending)
+        pending.clear()
+        try:
+            insert_kline_batch(batch)
+            _book(batch)
+        except Exception:
+            for rec in batch:
+                try:
+                    insert_kline(rec["symbol"], rec["df"], source="tdx")
+                    _book([rec])
+                except Exception as e2:
+                    result["errors"].append(f"{rec['symbol']}: {e2}")
 
     for idx, finfo in enumerate(all_files):
         sym = finfo["symbol"]
@@ -404,15 +520,15 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
                     progress_callback(idx + 1, total, sym)
                 continue
 
-            n = insert_kline(sym, df, source="tdx")
-            new_fp[key] = fp
-            result["imported"] += 1
-            result["stocks"].append({
-                "symbol": sym, "market": finfo["market"],
-                "rows": n,
+            # 收集待写；指纹 / imported / stocks 在落盘成功后由 _book 登记
+            pending.append({
+                "key": key, "symbol": sym, "df": df, "source": "tdx",
+                "fp": fp, "market": finfo["market"], "rows": len(df),
                 "start": str(df.index.min().date()),
                 "end": str(df.index.max().date()),
             })
+            if len(pending) >= _WRITE_BATCH_SIZE:
+                _flush()
         except Exception as e:
             # 出错不记录指纹 → 下次自动重试该文件
             result["errors"].append(f"{sym}: {e}")
@@ -420,6 +536,8 @@ def import_vipdoc_to_db_incremental(vipdoc_root: str | Path,
         if progress_callback:
             progress_callback(idx + 1, total, sym)
 
+    # 先把待写批量落盘（登记 new_fp），再原子落盘指纹缓存
+    _flush()
     # 原子落盘：new_fp 只含「已成功处理或确认未变」的文件（消失的文件自然被剔除）
     _save_scan_cache(vipdoc_root, new_fp)
     return result
@@ -429,9 +547,24 @@ def import_vipdoc_to_db_direct(vipdoc_root: str | Path,
                                symbols: list[str] = None,
                                progress_callback=None) -> dict:
     """
-    与 import_vipdoc_to_db 相同，但使用直接导入避免循环引用问题。
+    🔴🔴 危险：本函数直接写入**原始价（不复权）**，会**静默报废整库前复权数据**！🔴🔴
+
+    自 2026-09-19 起，`daily_kline` 物化存储的是**前复权价**（由 `adjust_factor` +
+    `xdxr_event` 计算）。本函数调用 `insert_kline(sym, df, source="tdx")` 写入的却是
+    `.day` 解析出的**原始价**，一旦执行，整库所有股票的 K 线都会被替换成未复权价，
+    且**不报错、不提示**，用户往往很久以后才察觉数据全错。
+
+    绝不要用本函数做「全量导入/数据修复」。正确做法是走固定顺序的三步重建链：
+
+        ① tools/rebuild_kline_from_tdx.py   重灌原始价
+        ② tools/build_adj_factor.py         重算后复权因子
+        ③ tools/materialize_qfq.py --force  物化为前复权价
+
+    或直接调用封装好的 `data.qfq_pipeline.run_pipeline()`（UI 按钮即走此路径）。
+
+    仅保留本函数用于：逐符号调试、单只股票原始价对照等**明确知道自己在做什么**的场景。
     """
-    from data.database import insert_kline, is_target_stock
+    from data.database import insert_kline, insert_kline_batch, is_target_stock
 
     all_files = scan_vipdoc(vipdoc_root)
 
@@ -447,6 +580,37 @@ def import_vipdoc_to_db_direct(vipdoc_root: str | Path,
     result = {"imported": 0, "stocks": [], "errors": []}
     total = len(all_files)
 
+    # 先解析收集 → 达到阈值批量写（复用 insert_kline_batch）
+    pending: list[dict] = []
+
+    def _book(batch: list[dict]) -> None:
+        for rec in batch:
+            result["imported"] += rec["rows"]
+            result["stocks"].append({
+                "symbol": rec["symbol"],
+                "market": rec["market"],
+                "rows": rec["rows"],
+                "start": rec["start"],
+                "end": rec["end"],
+            })
+
+    def _flush() -> None:
+        """批量落盘 pending；批量失败时回退逐只写以保留逐股错误粒度。"""
+        if not pending:
+            return
+        batch = list(pending)
+        pending.clear()
+        try:
+            insert_kline_batch(batch)
+            _book(batch)
+        except Exception:
+            for rec in batch:
+                try:
+                    insert_kline(rec["symbol"], rec["df"], source="tdx")
+                    _book([rec])
+                except Exception as e2:
+                    result["errors"].append(f"{rec['symbol']}: {e2}")
+
     for idx, finfo in enumerate(all_files):
         sym = finfo["symbol"]
         try:
@@ -455,15 +619,17 @@ def import_vipdoc_to_db_direct(vipdoc_root: str | Path,
                 result["errors"].append(f"{sym}: 文件为空或格式异常")
                 continue
 
-            n = insert_kline(sym, df, source="tdx")
-            result["imported"] += n
-            result["stocks"].append({
+            pending.append({
                 "symbol": sym,
+                "df": df,
+                "source": "tdx",
                 "market": finfo["market"],
-                "rows": n,
+                "rows": len(df),
                 "start": str(df.index.min().date()),
                 "end": str(df.index.max().date()),
             })
+            if len(pending) >= _WRITE_BATCH_SIZE:
+                _flush()
 
         except Exception as e:
             result["errors"].append(f"{sym}: {e}")
@@ -471,6 +637,7 @@ def import_vipdoc_to_db_direct(vipdoc_root: str | Path,
         if progress_callback:
             progress_callback(idx + 1, total, sym)
 
+    _flush()
     return result
 
 

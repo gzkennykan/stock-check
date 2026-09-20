@@ -2238,3 +2238,132 @@ def get_stock_news_db(symbol: str, n_days: int = 30) -> pd.DataFrame:
         """, [symbol, cutoff]).df()
     finally:
         conn.close()
+
+
+# ══════════════════ 常驻哨兵：等值查静默丢行自检 ══════════════════
+
+# 故障背景（2026-09-19 实测，勿再重复调查）：
+#   DuckDB 的 filter_pushdown 优化器配合「过期行组 zone-map 统计」，会把
+#   `WHERE symbol = ?` 之类等值谓词整块下推跳过，**静默返回看似正常的空集**：
+#   5,241/5,252 只股票、110,523 行不可见；trade_date 等值查 33/1,246 个交易日
+#   截面全空。CHECKPOINT / ANALYZE / VACUUM / force_checkpoint 全部无效，也**不是**
+#   索引损坏（EXPLAIN 全是 SEQ_SCAN）。唯一止血：get_connection() 里的
+#   `SET disabled_optimizers='filter_pushdown'`（库级全局，新连接自动继承）。
+#
+# 哨兵原理：对同一列值做「等值查」与「范围查 >= v AND <= v」对照，两者必须相等；
+# 范围查是基准真值（不走等值下推）。等值查少行即为故障复发。
+# ⚠️ 必须同时覆盖 symbol 与 trade_date —— 当初 QA 断言「trade_date 不受影响」
+#    已被实测证伪，只查 symbol 会漏判。
+_INTEGRITY_COLUMNS = ("symbol", "trade_date")
+
+
+def _db_size_info(conn) -> dict:
+    """读 PRAGMA database_size 的块信息（失败时各字段为 None）。
+
+    free_pct 偏高说明文件里有死块 → 可跑 tools/compact_duckdb.py 收缩。
+    """
+    empty = {"total_blocks": None, "used_blocks": None,
+             "free_blocks": None, "free_pct": None}
+    try:
+        df = conn.execute("PRAGMA database_size").df()
+    except Exception:
+        return empty
+    if df is None or df.empty:
+        return empty
+
+    def _int(name):
+        if name not in df.columns:
+            return None
+        try:
+            v = df.iloc[0][name]
+            return int(v) if v is not None and pd.notna(v) else None
+        except Exception:
+            return None
+
+    total = _int("total_blocks")
+    used = _int("used_blocks")
+    free = _int("free_blocks")
+    free_pct = round(free / total * 100.0, 2) if (total and free is not None) else None
+    return {"total_blocks": total, "used_blocks": used,
+            "free_blocks": free, "free_pct": free_pct}
+
+
+def _sample_distinct(conn, column: str, n: int) -> list:
+    """取 column 的去重值后抽样（固定种子 → 结果可复现；不足 n 则全取）。
+
+    column 只允许 _INTEGRITY_COLUMNS 中的值（调用方保证，避免 SQL 注入）。
+    """
+    if column not in _INTEGRITY_COLUMNS:
+        raise ValueError(f"unsupported column: {column!r}")
+    values = [r[0] for r in conn.execute(
+        f"SELECT DISTINCT {column} FROM daily_kline ORDER BY {column}").fetchall()]
+    if n >= len(values):
+        return values
+    import random
+    picked = random.Random(20260919).sample(values, n)
+    return sorted(picked, key=lambda v: str(v))
+
+
+def check_index_integrity(sample: int = 200) -> dict:
+    """常驻哨兵：检测 DuckDB「等值查静默丢行」故障是否复发（只读，不改库）。
+
+    对 daily_kline 的 symbol 与 trade_date 各抽样 ``sample`` 个值，逐个做
+    等值查 vs 范围查（``>= v AND <= v``）对照。范围查是基准真值；等值查少行
+    即为故障复发（见模块内故障背景注释）。
+
+    参数:
+        sample: 每列抽样个数，默认 200。
+
+    返回 dict:
+        ok             : 是否全部一致（True = 健康）
+        checked_symbols: 实际抽到的 symbol 个数
+        checked_dates  : 实际抽到的 trade_date 个数
+        bad_symbols    : [{"value":.., "eq":.., "range":..}, ...] 不一致的 symbol
+        bad_dates      : 同上，trade_date
+        total_rows     : daily_kline 总行数
+        db_size        : {"total_blocks","used_blocks","free_blocks","free_pct"}
+        checked_at     : ISO 时间戳
+
+    注意：**不要在 get_connection() / 启动路径里调用**（抽样有一定开销），
+    应作为周期性任务（见 tools/check_db_integrity.py）运行。
+    """
+    from datetime import datetime as _dt
+    result = {
+        "ok": True,
+        "checked_symbols": 0,
+        "checked_dates": 0,
+        "bad_symbols": [],
+        "bad_dates": [],
+        "total_rows": 0,
+        "db_size": {"total_blocks": None, "used_blocks": None,
+                    "free_blocks": None, "free_pct": None},
+        "checked_at": _dt.now().isoformat(timespec="seconds"),
+    }
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "daily_kline"):
+            return result
+        result["total_rows"] = int(
+            conn.execute("SELECT count(*) FROM daily_kline").fetchone()[0])
+        result["db_size"] = _db_size_info(conn)
+
+        for column, bad_key, cnt_key in (
+                ("symbol", "bad_symbols", "checked_symbols"),
+                ("trade_date", "bad_dates", "checked_dates")):
+            values = _sample_distinct(conn, column, sample)
+            result[cnt_key] = len(values)
+            for v in values:
+                eq = int(conn.execute(
+                    f"SELECT count(*) FROM daily_kline WHERE {column} = ?",
+                    [v]).fetchone()[0])
+                rng = int(conn.execute(
+                    f"SELECT count(*) FROM daily_kline "
+                    f"WHERE {column} >= ? AND {column} <= ?", [v, v]).fetchone()[0])
+                if eq != rng:
+                    # 等值查少行 → filter_pushdown 下推丢行（故障复发）
+                    result[bad_key].append({"value": str(v), "eq": eq, "range": rng})
+
+        result["ok"] = not result["bad_symbols"] and not result["bad_dates"]
+        return result
+    finally:
+        conn.close()

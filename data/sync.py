@@ -13,6 +13,9 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from config import DATA_DIR
 
+# 批量写阈值：逐只 insert_kline → 每 N 只一次 insert_kline_batch（写路径收敛）。
+_WRITE_BATCH_SIZE = 1000
+
 
 def _list_tracked_symbols(only_target: bool = True) -> list[str]:
     """获取数据库中已有的股票代码，默认只返回四大板块"""
@@ -93,7 +96,7 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
     返回：
         {"updated": int, "skipped": int, "errors": [...], "new_rows": int}
     """
-    from .database import insert_kline
+    from .database import insert_kline, insert_kline_batch
 
     if symbols is None:
         symbols = _list_tracked_symbols()
@@ -110,6 +113,31 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
 
     total = len(symbols)
     result = {"updated": 0, "skipped": 0, "errors": [], "new_rows": 0}
+
+    # 先收集待写 → 达到阈值批量写；updated / new_rows 在落盘成功后登记（见 _book）。
+    pending: list[dict] = []
+
+    def _book(batch: list[dict]) -> None:
+        for rec in batch:
+            result["updated"] += 1
+            result["new_rows"] += rec["rows"]
+
+    def _flush() -> None:
+        """批量落盘 pending；批量失败回退逐只写以保留逐股错误粒度。"""
+        if not pending:
+            return
+        batch = list(pending)
+        pending.clear()
+        try:
+            insert_kline_batch(batch)
+            _book(batch)
+        except Exception:
+            for rec in batch:
+                try:
+                    insert_kline(rec["symbol"], rec["df"], source="akshare")
+                    _book([rec])
+                except Exception as e2:
+                    result["errors"].append(f"{rec['symbol']}: {e2}")
 
     for i, sym in enumerate(symbols):
         try:
@@ -129,10 +157,11 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
                     progress_cb(i + 1, total, sym, "no_data")
                 continue
 
-            # 写入数据库
-            n = insert_kline(sym, df, source="akshare")
-            result["updated"] += 1
-            result["new_rows"] += n
+            # 收集待写（行数在落盘成功后由 _book 计入 new_rows）
+            n = len(df)
+            pending.append({"symbol": sym, "df": df, "source": "akshare", "rows": n})
+            if len(pending) >= _WRITE_BATCH_SIZE:
+                _flush()
 
             if progress_cb:
                 progress_cb(i + 1, total, sym, f"+{n}")
@@ -145,6 +174,7 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
             if progress_cb:
                 progress_cb(i + 1, total, sym, "err")
 
+    _flush()
     return result
 
 
@@ -161,7 +191,7 @@ def sync_from_tdx(vipdoc_path: str = None, symbols: list[str] = None,
     返回：
         {"imported": int, "stocks": [...], "errors": [...]}
     """
-    from .tdx_reader import import_vipdoc_to_db_direct, import_vipdoc_to_db_incremental
+    from .tdx_reader import import_vipdoc_to_db_incremental
 
     if vipdoc_path is None:
         from config import get_tdx_vipdoc_path
@@ -172,9 +202,21 @@ def sync_from_tdx(vipdoc_path: str = None, symbols: list[str] = None,
             return {"imported": 0, "stocks": [], "errors": ["未找到券商客户端目录"]}
 
     if full_import:
-        return import_vipdoc_to_db_direct(vipdoc_path, symbols)
-    else:
-        return import_vipdoc_to_db_incremental(vipdoc_path, symbols, n_days=5)
+        # 🔴 已停用（2026-09-19）：`import_vipdoc_to_db_direct` 写入的是 **原始价**，
+        # 而 `daily_kline` 自前复权改造（c9a0483）起物化的是 **前复权价**。
+        # 直接调用会把全库 5,232 只的历史一次性覆盖成原始价 —— 除权跳空全部复现，
+        # 且只有「当天有新除权」的股票会被 refresh_qfq 救回，其余静默报废。
+        # 全库重灌必须走固定三步链（原始价 → 重算因子 → 物化前复权）：
+        #     from data.qfq_pipeline import run_pipeline; run_pipeline()
+        #     python -m data.qfq_pipeline            # CLI
+        # 或 UI：数据库页 →「🔄 全量重建前复权」。
+        raise ValueError(
+            "sync_from_tdx(full_import=True) 已停用：直写 .day 原始价会报废 "
+            "daily_kline 中物化的前复权价。请改用 data.qfq_pipeline.run_pipeline()"
+            "（或 UI 的「🔄 全量重建前复权」按钮），它按 重灌原始价 → 重算 "
+            "adjust_factor → 物化前复权 的固定顺序执行。"
+        )
+    return import_vipdoc_to_db_incremental(vipdoc_path, symbols, n_days=5)
 
 
 # ══════════════════════════════════════════

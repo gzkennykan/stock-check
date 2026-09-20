@@ -9,8 +9,11 @@
 import pandas as pd
 from pathlib import Path
 from config import DATA_DIR
-from .database import insert_kline, upsert_stock_info, get_stocks_in_db
+from .database import insert_kline, insert_kline_batch, upsert_stock_info, get_stocks_in_db
 from .fetcher import _detect_source
+
+# 批量写阈值：逐只 insert_kline → 每 N 只一次 insert_kline_batch（写路径收敛）。
+_WRITE_BATCH_SIZE = 1000
 
 
 def _is_kline_csv(df: pd.DataFrame) -> bool:
@@ -54,6 +57,30 @@ def import_csv_to_db(symbols: list[str] = None, dry_run: bool = False) -> dict:
 
     result = {"imported": 0, "stocks": [], "errors": []}
 
+    # 先收集待写 → 达到阈值批量写；imported（行数）在落盘成功后登记（见 _book）。
+    pending: list[dict] = []
+
+    def _book(batch: list[dict]) -> None:
+        for rec in batch:
+            result["imported"] += rec["rows"]
+
+    def _flush() -> None:
+        """批量落盘 pending；批量失败回退逐只写以保留逐股错误粒度。"""
+        if not pending:
+            return
+        batch = list(pending)
+        pending.clear()
+        try:
+            insert_kline_batch(batch)
+            _book(batch)
+        except Exception:
+            for rec in batch:
+                try:
+                    insert_kline(rec["symbol"], rec["df"], source=rec["source"])
+                    _book([rec])
+                except Exception as e2:
+                    result["errors"].append(f"{rec['symbol']}: {e2}")
+
     for csv_path in csv_files:
         sym = csv_path.stem
         try:
@@ -70,12 +97,14 @@ def import_csv_to_db(symbols: list[str] = None, dry_run: bool = False) -> dict:
 
             if not dry_run:
                 source = _detect_source(sym)
-                n = insert_kline(sym, df, source=source)
-                result["imported"] += n
+                pending.append({"symbol": sym, "df": df, "source": source, "rows": len(df)})
+                if len(pending) >= _WRITE_BATCH_SIZE:
+                    _flush()
 
         except Exception as e:
             result["errors"].append(f"{sym}: {e}")
 
+    _flush()
     return result
 
 

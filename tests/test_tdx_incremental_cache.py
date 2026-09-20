@@ -60,8 +60,25 @@ def env(tmp_path, monkeypatch):
         state["latest"][sym] = str(df.index.max().date())
         return len(df)
 
+    def _fake_insert_batch(records):
+        """批量写入口（insert_kline 的收敛版）：逐条登记，语义与逐只插入一致。
+
+        自 Step 2b 起 import_vipdoc_to_db_incremental 改为「先收集后批量写」，
+        主路径调用 insert_kline_batch；insert_kline 仅作为批量失败时的回退。
+        两者都打桩，测试仍在验证同一件事：短路判定 + 有变化才入库。
+        """
+        total = 0
+        for rec in records:
+            sym = rec["symbol"]
+            df = rec["df"]
+            state["inserts"].append((sym, len(df)))
+            state["latest"][sym] = str(df.index.max().date())
+            total += len(df)
+        return total
+
     monkeypatch.setattr(dbmod, "get_all_latest_dates", _fake_latest)
     monkeypatch.setattr(dbmod, "insert_kline", _fake_insert)
+    monkeypatch.setattr(dbmod, "insert_kline_batch", _fake_insert_batch)
 
     counts = {"tail": 0, "full": 0}
     _orig_tail = tdxr.parse_day_file_tail

@@ -107,20 +107,21 @@ def append_missing_adj(conn) -> int:
 
 
 def refresh_symbols(conn, symbols: list[str], baf, vipdoc: Path) -> int:
-    """(b) 对指定股票：读 .day 原始价 → 按最新因子重算 qfq → 覆盖 daily_kline。"""
+    """(b) 对指定股票：读 .day 原始价 → 按最新因子重算 qfq → 覆盖 daily_kline。
+
+    🔴 文件解析必须走 resolve_day_file（市场感知）。曾经按 ("sh","sz","bj") 顺序
+    取第一个存在的文件，对沪深撞码的 000xxx 取到了 sh 侧的上证指数，
+    把指数点位写进股票 K 线（已实际污染 4 只）。详见 tdx_reader.resolve_day_file。
+    """
     from data.database import to_qfq, insert_kline
-    from data.tdx_reader import parse_day_file
+    from data.tdx_reader import parse_day_file, resolve_day_file
 
     done = 0
     for sym in symbols:
-        p = None
-        for mkt in ("sh", "sz", "bj"):
-            cand = vipdoc / mkt / "lday" / f"{mkt}{sym}.day"
-            if cand.exists():
-                p = cand
-                break
-        if p is None:
+        resolved = resolve_day_file(vipdoc, sym)
+        if resolved is None:
             continue
+        _mkt, p = resolved
         raw = parse_day_file(p)
         if raw is None or raw.empty:
             continue
@@ -189,6 +190,25 @@ def refresh_symbols(conn, symbols: list[str], baf, vipdoc: Path) -> int:
         except Exception:
             conn.execute("ROLLBACK")
             raise
+
+        # 🔴 覆盖前先清掉「本源原始价里没有的日期」再 upsert。
+        # 指数侧历史含个股停牌日（指数照常交易），这些行是取错数据源时留下的脏行，
+        # 只靠 INSERT OR REPLACE 覆盖不掉（会以指数价永久留在 K 线里）。
+        # 行数一致时直接跳过 —— 绝大多数股票零开销。
+        n_db = conn.execute(
+            "SELECT COUNT(*) FROM daily_kline WHERE trim(symbol) = ?", [sym]).fetchone()[0]
+        if n_db != len(raw):
+            conn.execute("CREATE OR REPLACE TEMP TABLE _refresh_dates (d DATE)")
+            conn.executemany("INSERT INTO _refresh_dates VALUES (?)",
+                             [(d,) for d in raw.index.date])
+            conn.execute(
+                "DELETE FROM daily_kline WHERE trim(symbol) = ? "
+                "AND trade_date NOT IN (SELECT d FROM _refresh_dates)", [sym])
+            n_after = conn.execute(
+                "SELECT COUNT(*) FROM daily_kline WHERE trim(symbol) = ?",
+                [sym]).fetchone()[0]
+            print(f"    {sym}: 清理非本源残留 {n_db - n_after} 行"
+                  f"（{n_db} → {n_after}，本源 {len(raw)} 行）")
 
         qfq = to_qfq(raw[["open", "high", "low", "close", "volume", "amount"]].copy(), adj_s)
         insert_kline(sym, qfq, source="qfq")
