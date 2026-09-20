@@ -9,6 +9,7 @@ dist/
 build/
 data_cache/
 data_cache/llm_config.json
+logs/
 .claude/
 .pytest_cache/
 .workbuddy/

@@ -1,0 +1,10 @@
+# 批处理 / PowerShell 脚本一律以 CRLF 存储并在检出时还原为 CRLF。
+#
+# 原因：cmd.exe 用「控制台代码页」解码 .bat，而不是文件自身声明的编码。
+# 在中文 Windows（CP936）下，UTF-8 的中文字节被按 GBK 解码时，双字节字符会
+# 吞掉紧随其后的一个字节（含换行），导致行被劈开、行尾被当成非法命令执行。
+# 因此 .bat 必须是 GBK + CRLF；换行丢失会直接复现该故障。
+# 详见 sync_daily.bat 头部的 ENCODING 说明。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
