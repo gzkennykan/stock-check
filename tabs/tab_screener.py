@@ -3,9 +3,13 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime
 from data.screener import get_combined_data, smart_screen, get_industry_list
-from data.factors import compute_upside_score
+from data.factors import compute_trend_score, compute_ambush_score
 from data.signal_tracker import record_signals
 from utils import fmt_yuan, format_stock_display, style_pct_col, round_df
+
+# 基本面逐只 HTTP 取数较慢，不能全市场扫（5,000+ 只会卡死），限制扫描上限为 500 只。
+# 取数前会先按用户选定排序列排序再截断，避免沿用代码序（沪市优先）造成系统性偏差。
+FIN_SCAN_LIMIT = 500
 
 
 def _render_filter_mode(combined: pd.DataFrame):
@@ -120,15 +124,43 @@ def _render_filter_mode(combined: pd.DataFrame):
                       profitg_min > -100, debt_max > 0, netm_min > 0])
     if fin_active and not result.empty:
         from data.fundamental import fetch_financial_indicators
+
+        # 先按用户在「排序」控件选定列排序，再截断；避免沿用代码序（沪市优先）造成系统性偏差
+        if sort_choice and sort_choice in result.columns:
+            result = result.sort_values(sort_choice, ascending=(sort_order == "升序"))
+        elif not sort_choice:
+            st.warning(
+                f"⚠️ 已勾选基本面条件但未选定「排序」：将按默认顺序（代码序，偏向沪市）扫描前 "
+                f"{FIN_SCAN_LIMIT} 只。建议先在上方「排序」选一列（如涨跌幅/总市值），"
+                "以扫描更有针对性的标的。当前会扫描的范围即默认顺序前 "
+                f"{min(len(result), FIN_SCAN_LIMIT)} 只。")
+
+        total = len(result)
+        # 截断必须可见：命中数超过扫描上限时明确告知，并提示先收窄
+        if total > FIN_SCAN_LIMIT:
+            st.warning(
+                f"⚠️ 基本面条件命中 {total} 只，已扫描前 {FIN_SCAN_LIMIT} / 共 {total} 只。"
+                "请先用行情/估值/资金条件收窄范围，否则未扫描的标的不会被纳入结果。")
+
+        scan = result.head(FIN_SCAN_LIMIT)
         fin_rows = []
+        failed = 0
+        prog = st.progress(0.0)
         with st.spinner("获取基本面数据..."):
-            for _, row in result.head(50).iterrows():
+            for i, (_, row) in enumerate(scan.iterrows(), 1):
                 code = str(row.get("code", ""))
-                if not code: continue
+                if not code:
+                    continue
                 fdata = fetch_financial_indicators(code)
                 if fdata:
                     fdata["_match_code"] = code
                     fin_rows.append(fdata)
+                else:
+                    # 取数失败（网络/无数据）单独计数，避免静默丢失
+                    failed += 1
+                prog.progress(i / len(scan), text=f"获取基本面数据 {i}/{len(scan)}")
+        prog.empty()
+
         if fin_rows:
             fin_df = pd.DataFrame(fin_rows).rename(columns={"_match_code": "code"})
             # fetch_financial_indicators 的 API 路径会附带 name 键，
@@ -148,25 +180,63 @@ def _render_filter_mode(combined: pd.DataFrame):
                 result = result[result["debt_ratio"] <= debt_max]
             if netm_min > 0 and "net_margin" in result.columns:
                 result = result[result["net_margin"] >= netm_min]
+            # 区分「取数失败被排除」与「不满足阈值」：failed 是前者，len(result) 是过阈值者
+            if failed:
+                st.caption(
+                    f"ℹ️ 基本面扫描 {len(scan)} 只：{len(result)} 只满足阈值条件进入结果；"
+                    f"其中 {failed} 只因基本面数据缺失/取数失败被排除（属取数失败，非不满足阈值）。")
+        elif failed:
+            st.caption(
+                f"ℹ️ 基本面扫描 {len(scan)} 只：{failed} 只均因基本面数据缺失/取数失败而无有效数据，结果为空。")
 
     st.subheader(f"筛选结果 ({len(result)} 只)")
     _render_result_table(result)
 
 
-def _render_upside_mode(combined: pd.DataFrame):
-    """值博率排名模式（原 tab10）"""
+def _render_score_mode(combined: pd.DataFrame, kind: str):
+    """顺势榜 / 埋伏榜共用渲染（参数化，避免复制粘贴）。
+
+    kind="trend"  → 🚀 顺势榜（compute_trend_score）
+    kind="ambush" → 🪤 埋伏榜（compute_ambush_score）
+    两榜共用同一张表的渲染逻辑，仅评分列、来源、构成 caption、榜名不同。
+    """
+    is_trend = (kind == "trend")
+    score_col = "trend_score" if is_trend else "ambush_score"
+    source = "screener_trend" if is_trend else "screener_ambush"
+    score_label = "顺势分" if is_trend else "埋伏分"
+    if is_trend:
+        comp_caption = ("💡 顺势分构成：涨幅动量(22%) + 资金流入强度(18%) + 主力净流入(15%) "
+                        "+ 净流入占比(15%) + 换手活跃(15%) + 日内位置(15%) —— 奖励已在走强、资金在追")
+    else:
+        comp_caption = ("💡 埋伏分构成：温和涨幅(25%) + 缩量(20%) + 低位置(20%) + 低PE(15%) "
+                        "+ 低PB(10%) + 质量健康(10%) —— 奖励尚未启动、位置低、缩量、便宜")
+
     col_v1, col_v2, col_v3 = st.columns([2, 2, 2])
     with col_v1:
-        v_market = st.selectbox("市场板块", ["全部", "上海", "深圳", "北交所"], key="up_market")
+        v_market = st.selectbox("市场板块", ["全部", "上海", "深圳", "北交所"], key=f"sc_{kind}_market")
     with col_v2:
-        v_topn = st.selectbox("显示数量", [30, 50, 100, 200], index=1, key="up_topn")
+        v_topn = st.selectbox("显示数量", [30, 50, 100, 200], index=1, key=f"sc_{kind}_topn")
     with col_v3:
-        if st.button("🔄 刷新", width='stretch', key="up_refresh"):
+        if st.button("🔄 刷新", width='stretch', key=f"sc_{kind}_refresh"):
             st.cache_data.clear()
 
-    v_search = st.text_input("🔍 搜索代码/名称", key="up_search", placeholder="输入代码或名称过滤...")
+    v_search = st.text_input("🔍 搜索代码/名称", key=f"sc_{kind}_search", placeholder="输入代码或名称过滤...")
 
-    data = combined.copy()
+    base = combined.copy()
+    if "name" in base.columns:
+        base = base[~base["name"].astype(str).str.contains("ST|退")]
+
+    # 全市场计算评分，用于展示当期分数分布（回应旧分「有效区间只有 34~87」）
+    with st.spinner("计算评分..."):
+        base[score_col] = compute_trend_score(base) if is_trend else compute_ambush_score(base)
+
+    dist = base[score_col].describe(percentiles=[.25, .5, .75, .9])
+    st.caption(
+        f"📊 当期全市场{score_label}分布：均值 {base[score_col].mean():.1f} | "
+        f"P25 {dist['25%']:.1f} | P50 {dist['50%']:.1f} | P75 {dist['75%']:.1f} | "
+        f"P90 {dist['90%']:.1f} | 最大 {base[score_col].max():.1f}（满分 100，用满量程）")
+
+    data = base
     if v_market == "上海":
         data = data[data["code"].str.startswith("6")]
     elif v_market == "深圳":
@@ -174,11 +244,7 @@ def _render_upside_mode(combined: pd.DataFrame):
     elif v_market == "北交所":
         data = data[data["code"].str.startswith(("8", "4", "9"))]
 
-    if "name" in data.columns:
-        data = data[~data["name"].astype(str).str.contains("ST|退")]
-
-    data["upside_score"] = compute_upside_score(data)
-    data = data.sort_values("upside_score", ascending=False)
+    data = data.sort_values(score_col, ascending=False)
 
     if v_search:
         kw = v_search.lower()
@@ -186,36 +252,38 @@ def _render_upside_mode(combined: pd.DataFrame):
                     data["name"].astype(str).str.lower().str.contains(kw)]
 
     v_top = data.head(int(v_topn))
-    st.subheader(f"值博率 TOP {len(v_top)}")
+    st.subheader(f"{'🚀 顺势榜' if is_trend else '🪤 埋伏榜'} TOP {len(v_top)}")
 
     display = v_top.copy()
-    show_cols = ["code", "name", "price", "pct_change", "upside_score",
+    show_cols = ["code", "name", "price", "pct_change", score_col,
                  "main_capital", "turnover_rate", "pe", "industry"]
     show_cols = [c for c in show_cols if c in display.columns]
     display = display[show_cols]
 
-    display["upside_score"] = display["upside_score"].round(0).astype(int)
+    display[score_col] = display[score_col].round(0).astype(int)
     if "main_capital" in display.columns:
         display["资金净额"] = display["main_capital"].apply(lambda x: fmt_yuan(x, signed=True))
 
     display = format_stock_display(
-        display, extra_rename={"upside_score": "值博率", "pe": "PE(市盈率)"},
+        display, extra_rename={score_col: score_label, "pe": "PE(市盈率)"},
         drop_after=["main_capital"])
 
     st.dataframe(style_pct_col(display.style, "涨跌幅(%)"), width='stretch', hide_index=True,
         column_config={
             "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
             "换手率(%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "值博率": st.column_config.ProgressColumn(format="%d", min_value=0, max_value=100),
+            score_label: st.column_config.ProgressColumn(format="%d", min_value=0, max_value=100),
             "代码": st.column_config.TextColumn(width="small"),
             "名称": st.column_config.TextColumn(width="small"),
         })
 
-    st.caption("💡 评分：资金流入(27%) + 净流入占比(17%) + 涨幅合理性(16%) + 技术面(15%) + 换手(10%) + 盈利(10%) + 估值(5%)")
+    st.caption(comp_caption)
 
-    if st.button("📝 记录 TOP 信号（用于后验证）", key="sc_record_signal_up", width='stretch'):
-        n = record_signals(v_top, source="screener", top_n=30, score_col="upside_score")
-        st.success(f"已记录 {n} 条信号，可在「信号验证」页查看 T+N 后表现")
+    if st.button(f"📝 记录当前 {len(v_top)} 条信号（用于后验证）",
+                 key=f"sc_record_{kind}", width='stretch'):
+        # 记录的就是榜单上显示的这些（不再硬编码 30 悄悄截断用户选看的范围）
+        n = record_signals(v_top, source=source, top_n=None, score_col=score_col)
+        st.success(f"已记录 {n} 条信号（来源={source}），可在「信号验证」页查看 T+N 后表现")
 
 
 def _render_result_table(result: pd.DataFrame):
@@ -322,7 +390,8 @@ def render():
     st.caption("多维度筛选 + 值博率排名 — 统一选股工具")
 
     # 模式切换
-    mode = st.radio("模式", ["🔍 多维度筛选", "🔥 值博率排名", "📊 多因子综合"], horizontal=True, key="sc_mode")
+    mode = st.radio("模式", ["🔍 多维度筛选", "🚀 顺势榜", "🪤 埋伏榜", "📊 多因子综合"],
+                    horizontal=True, key="sc_mode")
 
     if "多因子" in mode:
         _render_factor_mode()
@@ -349,7 +418,9 @@ def render():
 
     st.divider()
 
-    if "值博率" in mode:
-        _render_upside_mode(combined)
+    if "顺势榜" in mode:
+        _render_score_mode(combined, "trend")
+    elif "埋伏榜" in mode:
+        _render_score_mode(combined, "ambush")
     else:
         _render_filter_mode(combined)

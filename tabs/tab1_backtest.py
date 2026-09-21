@@ -86,6 +86,8 @@ def render():
     if data.get("benchmark_metrics"):
         st.subheader("基准对比")
         display_benchmark_metrics(data["benchmark_metrics"])
+    elif data.get("benchmark_error"):
+        st.caption(f"⚠️ 基准数据不可用，超额/Alpha/Beta 已跳过：{data['benchmark_error']}")
 
     st.subheader("资金曲线 & 回撤")
     fig1 = plot_equity_drawdown(data["equity"], data.get("bm_equity"),

@@ -100,4 +100,8 @@ REM     daily_kline 存的是前复权价，而前复权以「最新」为锚：某只股票一旦发生
 REM     新的分红/送转，整条历史都要按新锚点重算。本步补齐新交易日因子行，并
 REM     重算「自上次刷新以来发生新除权」的股票。跳过这步，除权当天起该股历史即错。
 %PY% tools\refresh_qfq.py 2>&1
+REM (4) record today selection signals into signal_records for the post-validation loop (T+N stats)
+REM     must run AFTER (3) qfq refresh: the loop uses the same qfq close basis as daily_kline
+REM     idempotent: PK (signal_date, symbol, source) + INSERT OR REPLACE -> re-run adds no duplicate rows
+%PY% tools\record_daily_signals.py 2>&1
 exit /b %ERRORLEVEL%

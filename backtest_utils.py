@@ -8,7 +8,8 @@ import pandas as pd
 from data.fetcher import fetch_data, fetch_benchmark
 from backtest.engine import run_backtest
 from analysis.metrics import compute_metrics, compute_benchmark_metrics
-from config import (INITIAL_CASH, DEFAULT_BENCHMARK, COST_PROFILES, DEFAULT_COST_PROFILE)
+from config import (INITIAL_CASH, DEFAULT_BENCHMARK, COST_PROFILES, DEFAULT_COST_PROFILE,
+                    BENCHMARK_INDEXES)
 from ui.theme import WARN
 
 
@@ -123,12 +124,15 @@ def run_single_backtest(symbol, strategy_cls, params, start, end,
     benchmark_df = None
     benchmark_metrics = None
     bm_equity = None
+    benchmark_error = None
     try:
         benchmark_df = fetch_benchmark(benchmark_code, start, end)
         if benchmark_df is not None and not benchmark_df.empty and equity is not None:
+            # 中文名从注册表取，避免加新指数时在这里再硬编码一次
+            bm_label = BENCHMARK_INDEXES.get(benchmark_code, (None, benchmark_code))[1]
             bm_metrics = compute_benchmark_metrics(
                 equity, benchmark_df["close"],
-                INITIAL_CASH, f"沪深300" if benchmark_code == "000300" else benchmark_code,
+                INITIAL_CASH, bm_label,
             )
             if bm_metrics is not None:
                 benchmark_metrics = bm_metrics
@@ -137,8 +141,9 @@ def run_single_backtest(symbol, strategy_cls, params, start, end,
                 if len(common_dates) >= 2:
                     bm_aligned = benchmark_df["close"].loc[common_dates]
                     bm_equity = INITIAL_CASH * (bm_aligned / bm_aligned.iloc[0])
-    except Exception:
-        pass
+    except Exception as e:
+        # 🔴 不再静默吞错：把错误文案带回 UI，明示超额/Alpha/Beta 为何缺失
+        benchmark_error = str(e)[:200]
 
     return {
         "metrics": metrics,
@@ -147,6 +152,7 @@ def run_single_backtest(symbol, strategy_cls, params, start, end,
         "result": result,
         "benchmark_metrics": benchmark_metrics,
         "bm_equity": bm_equity,
+        "benchmark_error": benchmark_error,
     }
 
 
@@ -236,9 +242,19 @@ def display_metric_cards(metrics, trades=None, date_range: str | None = None,
         st.metric("卡玛比率", f"{metrics.calmar_ratio:.2f}" if metrics.calmar_ratio else "N/A")
 
 
-def display_benchmark_metrics(bm):
-    """显示基准对比指标卡片行"""
+def display_benchmark_metrics(bm, error: str | None = None):
+    """显示基准对比指标卡片行
+
+    参数:
+        bm: BenchmarkResult（compute_benchmark_metrics 结果），为 None 表示无基准对比。
+        error: 可选，取数链路捕获的错误文案。bm 为 None 且 error 非空时显式提示，
+              避免"超额/Alpha/Beta 整行无声消失"。
+    """
     if bm is None:
+        if error:
+            st.caption(f"⚠️ 基准数据不可用，超额/Alpha/Beta 已跳过：{error}")
+        else:
+            st.caption("基准数据不可用，未生成基准对比。")
         return
     c1, c2, c3, c4 = st.columns(4)
     with c1:

@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 
 from data.database import (
     insert_signal_records, get_signal_records,
-    get_kline_batch, get_kline,
+    get_kline_batch, get_index_kline, resolve_index_symbol,
 )
 
 
@@ -76,7 +76,8 @@ def validate_signals(forward_days=(1, 5, 20), benchmark: str = "000300",
     end = (recs["signal_date"].max() + timedelta(days=max(forward_days) * 2 + 15)).strftime("%Y-%m-%d")
 
     klines = get_kline_batch(symbols, start, end)
-    bm = get_kline(benchmark, start, end)
+    # 基准走独立指数表 index_daily（daily_kline 不含指数，旧 get_kline 永远返回空）
+    bm = get_index_kline(resolve_index_symbol(benchmark), start, end)
 
     # 基准前向收益按信号日缓存（同一日多只股票共用）
     bm_cache = {}

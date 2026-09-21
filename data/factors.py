@@ -147,9 +147,14 @@ def compute_volume_score(end_date: str) -> pd.DataFrame:
         conn.close()
 
 
-def compute_trend_score(end_date: str) -> pd.DataFrame:
+def compute_trend_factor(end_date: str) -> pd.DataFrame:
     """
-    计算趋势强度因子（收盘价距 MA20/MA60 的偏离度）。
+    历史 K 线趋势因子（收盘价距 MA20/MA60 的偏离度），compute_composite_ranking 的输入组件。
+
+    ⚠️ 与面向用户的「实时快照顺势分」compute_trend_score(df) 是两个不同函数、不同语义：
+    本函数基于 daily_kline 历史 K 线、接收 end_date 字符串；compute_trend_score 接收实时快照
+    DataFrame、返回 0-100 的「顺势分」。二者返回列都叫 trend_score，但来源与口径不同。
+    返回列名 trend_score 保持不变（下游 UI 依赖）。
 
     返回:
         DataFrame: symbol, ma20_dist (%), ma60_dist (%), trend_score
@@ -280,7 +285,7 @@ def compute_composite_ranking(
     mom = _cached_factor("momentum", end_date, lambda: compute_momentum(end_date))
     vol = _cached_factor("volatility", end_date, lambda: compute_volatility(end_date))
     vol_s = _cached_factor("volume", end_date, lambda: compute_volume_score(end_date))
-    trend = _cached_factor("trend", end_date, lambda: compute_trend_score(end_date))
+    trend = _cached_factor("trend", end_date, lambda: compute_trend_factor(end_date))
     dd = _cached_factor("drawdown", end_date, lambda: compute_drawdown_score(end_date))
 
     # 合并
@@ -359,7 +364,17 @@ def compute_composite_ranking(
 
 
 def compute_upside_score(df: pd.DataFrame) -> pd.Series:
-    """上涨值博率评分（0-100），基于实时快照多因子。
+    """⚠️ 已废弃（deprecated），请勿在新的 UI/排序里使用。
+
+    旧版「值博率」单一混合分：内部同时装了「资金追捧(动量)」和「未涨(反转)」两套相反哲学，
+    且 capital_inflow 用 log10/9*27 固定映射导致中位股已拿 23/27（饱和）、有效区间仅约 34~87、
+    实际是大市值/流动性代理、TOP15 全是大票。
+
+    已由两个方向相反、各自单调的独立评分取代：
+        - compute_trend_score  顺势分（已在走强、资金在追）
+        - compute_ambush_score 埋伏分（尚未启动、位置低、缩量、便宜）
+    本函数仅作为兼容别名保留，供 data/screener.py 的 smart_screen 旧分支调用，避免漏改的调用方直接崩。
+
     因子: 资金流入(27%) + 净流入占比(17%) + 涨幅合理性(16%) + 技术面(15%) +
           换手(10%) + 盈利能力(10%) + 估值(5%)
     """
@@ -464,3 +479,241 @@ def compute_upside_score(df: pd.DataFrame) -> pd.Series:
              amp_score + vp_score + div_score + tr_score + roe_score + growth_score +
              margin_score + pe_score)
     return total.round(1)
+
+
+def _pct_rank(s: pd.Series) -> pd.Series:
+    """横截面百分位排名 (0-1)，NaN 填 0.5（中性）。
+
+    核心作用：消除量纲、避免饱和——capital_inflow 这类量纲极大的项改用全市场分位打分，
+    动态范围被真正用满；且天然对绝对值不敏感（缓解大市值代理问题）。
+    """
+    s = s.astype(float)
+    return s.rank(pct=True, method="average").fillna(0.5)
+
+
+def _assemble_score(comps: dict, WEIGHTS: dict, missing: list,
+                    score_name: str, idx, return_components: bool):
+    """把各档百分位按归一化权重合并成总分（0-100）。
+
+    - 某档源列缺失 → 该档 weight 归 0、剩余档重新归一化（不抛异常、不静默给 0 分）。
+    - 每档贡献 = 该档百分位 * 归一化权重 * 100；无缺列时归一化权重 = 权重/100，
+      故 s_* = 百分位 * 权重，各档加总 = 总分（容差 0.1）。
+    """
+    active = {k: v for k, v in comps.items() if v is not None}
+    total_w = sum(WEIGHTS[k] for k in active)
+    if total_w <= 0:
+        # 全部缺列：中性 50
+        base = pd.Series(50.0, index=idx)
+        if return_components:
+            out = pd.DataFrame({score_name: base}, index=idx)
+            out["_missing"] = ",".join(missing)
+            return out
+        return base
+
+    norm_w = {k: WEIGHTS[k] / total_w for k in active}
+    contrib = {k: active[k] * (norm_w[k] * 100) for k in active}
+    total = sum(contrib.values()).round(1)
+
+    if return_components:
+        out = pd.DataFrame(index=idx)
+        for k in WEIGHTS:
+            out[k] = contrib.get(k, pd.Series(np.nan, index=idx)).round(2)
+        out[score_name] = total
+        out["_missing"] = ",".join(missing)
+        return out
+    return total
+
+
+def compute_trend_score(df: pd.DataFrame, return_components: bool = False) -> pd.Series | pd.DataFrame:
+    """顺势分（0-100）：奖励「已在走强、资金在追」的标的（实时快照口径）。
+
+    与同模块基于历史 K 线的 compute_trend_factor(end_date) 完全无关：本函数接收实时快照
+    DataFrame、做横截面分位打分；compute_trend_factor 接收 end_date 字符串、算 MA 偏离度，
+    是 compute_composite_ranking 的输入组件。两者返回列都叫 trend_score 但语义不同。
+
+    设计意图（直击旧版 compute_upside_score 两大病灶）：
+    1. 不饱和对极大项：capital_inflow / main_capital 用横截面百分位（_pct_rank）而非
+       log10/9*27 固定映射，使每项在全市场动态范围真正用满。
+    2. 不变成大市值代理：资金类档用「相对强度」= 流量 / 市值（size-neutral），
+       TOP 不再被大票垄断（见自测）。
+
+    各档权重（必须加总 = 100）：
+        s_chg    涨幅动量        22   pct_change 为正且不过热；≥8% 封顶折扣(追高)
+        s_inflow 资金流入强度     18   capital_inflow / market_cap 的百分位（相对强度）
+        s_net    主力净流入       15   main_capital / market_cap 的百分位（相对强度）
+        s_netpct 净流入占比       15   main_capital / 总流量 的百分位
+        s_turn   换手活跃         15   turnover_rate 越高越活跃
+        s_pos    日内位置(近高)   15   price 接近 high
+    ---------------------------------------------------- 100
+
+    方向约定（顺势 = 单调正向）：涨幅为正且不过热、主力净流入、资金流入强、换手活跃、
+    站上/接近高点 → 高分；涨幅 ≥8%（追高过热）封顶折扣，但不像旧版把「涨 2%」当满分。
+
+    return_components=True 返回 DataFrame，列契约（各档可单独取出，供「行业+市值中性化」下一步）：
+        s_chg, s_inflow, s_net, s_netpct, s_turn, s_pos —— 每列 = 该档百分位 * 归一化权重 * 100
+        trend_score   —— 总分（各档之和，容差 0.1）
+        _missing      —— 字符串，列出因缺列被降级的档名（无则空串 ""）
+    无缺列时归一化权重 = 权重/100，故 s_* = 百分位 * 权重，可还原原始百分位 = s_* / 权重。
+
+    容错：df 缺某档源列 → 该档给中性分(不计入)并将权重归 0，剩余档重新归一化；不抛异常、
+    不静默给 0 分（0 分会把缺数据股票打成最差，属隐性偏差）。缺哪列写入 _missing 可查。
+    """
+    WEIGHTS = {"s_chg": 22, "s_inflow": 18, "s_net": 15, "s_netpct": 15, "s_turn": 15, "s_pos": 15}
+    assert sum(WEIGHTS.values()) == 100, "trend 权重必须加总 = 100"
+
+    idx = df.index
+    missing = []
+
+    # 1. 涨幅动量（封顶折扣，避免追高）
+    if "pct_change" in df.columns:
+        pct = df["pct_change"].astype(float)
+        chg = pd.Series(0.0, index=idx)
+        chg[pct <= -3] = 0.0
+        m = (pct > -3) & (pct < 0);  chg[m] = (pct[m] + 3) / 3 * 0.4
+        m = (pct >= 0) & (pct <= 8); chg[m] = 0.4 + pct[m] / 8 * 0.6
+        m = pct > 8;                  chg[m] = (1.0 - (pct[m] - 8).clip(upper=10) * 0.03).clip(lower=0.6)
+        s_chg = _pct_rank(chg)
+    else:
+        s_chg = None; missing.append("s_chg")
+
+    # 2. 资金流入强度（相对市值，size-neutral）
+    if "capital_inflow" in df.columns:
+        if "market_cap" in df.columns:
+            mc = df["market_cap"].astype(float).replace(0, np.nan)
+            raw = (df["capital_inflow"].astype(float) / mc).fillna(df["capital_inflow"].astype(float))
+        else:
+            raw = df["capital_inflow"].astype(float)
+        s_inflow = _pct_rank(raw)
+    else:
+        s_inflow = None; missing.append("s_inflow")
+
+    # 3. 主力净流入（相对市值，size-neutral）
+    if "main_capital" in df.columns:
+        if "market_cap" in df.columns:
+            mc = df["market_cap"].astype(float).replace(0, np.nan)
+            raw = (df["main_capital"].astype(float) / mc).fillna(df["main_capital"].astype(float))
+        else:
+            raw = df["main_capital"].astype(float)
+        s_net = _pct_rank(raw)
+    else:
+        s_net = None; missing.append("s_net")
+
+    # 4. 净流入占比
+    if {"capital_inflow", "capital_outflow", "main_capital"} <= set(df.columns):
+        cin = df["capital_inflow"].astype(float)
+        cout = df["capital_outflow"].astype(float)
+        cnet = df["main_capital"].astype(float)
+        tot = (cin + cout).replace(0, np.nan)
+        netpct = (cnet / tot).fillna(0.0)
+        s_netpct = _pct_rank(netpct)
+    else:
+        s_netpct = None; missing.append("s_netpct")
+
+    # 5. 换手活跃
+    if "turnover_rate" in df.columns:
+        s_turn = _pct_rank(df["turnover_rate"].astype(float).clip(lower=0))
+    else:
+        s_turn = None; missing.append("s_turn")
+
+    # 6. 日内位置（接近高点 = 强）
+    if {"price", "high", "low"} <= set(df.columns):
+        price = df["price"].astype(float)
+        high = df["high"].astype(float)
+        low = df["low"].astype(float)
+        rng = (high - low).replace(0, np.nan)
+        pos = ((price - low) / rng).fillna(0.5).clip(0, 1)
+        s_pos = _pct_rank(pos)
+    else:
+        s_pos = None; missing.append("s_pos")
+
+    comps = {"s_chg": s_chg, "s_inflow": s_inflow, "s_net": s_net,
+             "s_netpct": s_netpct, "s_turn": s_turn, "s_pos": s_pos}
+    return _assemble_score(comps, WEIGHTS, missing, "trend_score", idx, return_components)
+
+
+def compute_ambush_score(df: pd.DataFrame, return_components: bool = False) -> pd.Series | pd.DataFrame:
+    """埋伏分（0-100）：奖励「尚未启动、位置低、缩量、便宜」的标的。
+
+    与顺势分方向相反且单调：已大涨(≥5%)、换手过热、主力大幅净流出 → 低分。
+
+    各档权重（必须加总 = 100）：
+        s_chg   温和涨幅       25   pct_change 在 -5%~+1% 温和区间高分；≥5% 给 0
+        s_turn  缩量           20   turnover_rate 越低越好（安静）
+        s_pos   低位置         20   price 接近 low 而非 high
+        s_pe    低估值PE       15   pe 越低越好（亏损给中性）
+        s_pb    低估值PB       10   pb 越低越好
+        s_qual  质量健康       10   roe / gross_margin 为正且健康
+    ------------------------------------------------ 100
+
+    方向约定（埋伏 = 单调反向）：pct_change 在 -5%~+1% 最佳；price 接近 low；turnover_rate 低；
+    pe/pb 低；roe/gross_margin 为正 → 高分。已大涨 / 过热 / 主力净流出 → 低分。
+
+    return_components 列契约同 compute_trend_score：s_chg/s_turn/s_pos/s_pe/s_pb/s_qual 每列 =
+    该档百分位 * 归一化权重 * 100，总分列 ambush_score；_missing 记录缺列档名。各档加总 = ambush_score。
+    缺列降级规则同顺势分（中性、权重归 0、剩余档重新归一化）。
+    """
+    WEIGHTS = {"s_chg": 25, "s_turn": 20, "s_pos": 20, "s_pe": 15, "s_pb": 10, "s_qual": 10}
+    assert sum(WEIGHTS.values()) == 100, "ambush 权重必须加总 = 100"
+
+    idx = df.index
+    missing = []
+
+    # 1. 温和涨幅（已启动的给 0）
+    if "pct_change" in df.columns:
+        pct = df["pct_change"].astype(float)
+        chg = pd.Series(0.0, index=idx)
+        chg[pct >= 5] = 0.0
+        m = (pct >= 1) & (pct < 5);  chg[m] = 0.5 - (pct[m] - 1) / 4 * 0.5
+        m = (pct >= 0) & (pct < 1);  chg[m] = 1.0 - pct[m] * 0.5
+        m = (pct >= -3) & (pct < 0); chg[m] = 1.0
+        m = (pct >= -5) & (pct < -3); chg[m] = 0.6 + (pct[m] + 5) / 2 * 0.4
+        m = pct < -5;                 chg[m] = (0.6 + (pct[m] + 5) * 0.1).clip(lower=0.0)
+        s_chg = _pct_rank(chg)
+    else:
+        s_chg = None; missing.append("s_chg")
+
+    # 2. 缩量（低换手）
+    if "turnover_rate" in df.columns:
+        s_turn = _pct_rank(-df["turnover_rate"].astype(float).clip(lower=0))
+    else:
+        s_turn = None; missing.append("s_turn")
+
+    # 3. 低位置（接近 low）
+    if {"price", "high", "low"} <= set(df.columns):
+        price = df["price"].astype(float)
+        high = df["high"].astype(float)
+        low = df["low"].astype(float)
+        rng = (high - low).replace(0, np.nan)
+        pos = ((price - low) / rng).fillna(0.5).clip(0, 1)
+        s_pos = _pct_rank(-pos)
+    else:
+        s_pos = None; missing.append("s_pos")
+
+    # 4. 低估值 PE（亏损 → 中性 NaN）
+    if "pe" in df.columns:
+        pe = df["pe"].astype(float)
+        raw = -(pe.where(pe > 0))
+        s_pe = _pct_rank(raw)
+    else:
+        s_pe = None; missing.append("s_pe")
+
+    # 5. 低估值 PB
+    if "pb" in df.columns:
+        pb = df["pb"].astype(float)
+        raw = -(pb.where(pb > 0))
+        s_pb = _pct_rank(raw)
+    else:
+        s_pb = None; missing.append("s_pb")
+
+    # 6. 质量健康（roe / gross_margin 为正且健康）
+    if {"roe", "gross_margin"} <= set(df.columns):
+        roe = df["roe"].astype(float).clip(lower=0, upper=30)
+        gm = df["gross_margin"].astype(float).clip(lower=0, upper=60)
+        qual = roe / 30 * 0.5 + gm / 60 * 0.5
+        s_qual = _pct_rank(qual)
+    else:
+        s_qual = None; missing.append("s_qual")
+
+    comps = {"s_chg": s_chg, "s_turn": s_turn, "s_pos": s_pos,
+             "s_pe": s_pe, "s_pb": s_pb, "s_qual": s_qual}
+    return _assemble_score(comps, WEIGHTS, missing, "ambush_score", idx, return_components)

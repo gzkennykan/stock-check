@@ -61,34 +61,60 @@ def _fetch_yfinance(symbol: str, start: str, end: str) -> pd.DataFrame:
 
 def fetch_benchmark(symbol: str, start: str, end: str, use_cache: bool = True) -> pd.DataFrame:
     """
-    获取基准指数日线数据（如沪深300=000300, 中证500=000905）— DB优先，API补充。
+    获取基准指数日线数据（沪深300 / 中证500）— DB优先，API补充（双写）。
 
-    返回的 DataFrame 包含 close 列，用于计算基准收益率曲线。
+    返回形状：index 为 date（升序），含 close 列，供 compute_benchmark_metrics 使用。
+
+    取数链路：
+      1) 库优先：get_index_kline(resolve_index_symbol(symbol))
+      2) 库空则联网：ak.stock_zh_index_daily(symbol=<市场限定形式>)，取到后双写 index_daily
+      3) 仍失败 → RuntimeError（含尝试过的 symbol 与根因，不丢）
     """
-    from data.database import get_kline
+    from data.database import get_index_kline, resolve_index_symbol, insert_index_kline
+
+    # 先解析成市场限定形式（'000300'/'sh000300'/'沪深300' 都归一到 sh000300）。
+    # ⚠️ 不走 _symbol_to_sina：那会把 0 开头的指数误写成 sz000300，取错标的。
+    market_sym = resolve_index_symbol(symbol)
 
     # 1) DB 优先
     if use_cache:
-        db_data = get_kline(symbol, start, end)
+        db_data = get_index_kline(market_sym, start, end)
         if not db_data.empty:
-            df = db_data[["close"]].copy()
-            df = df.sort_index()
-            return df
+            return db_data[["close"]].copy().sort_index()
 
-    # 2) API
+    # 2) API（新浪指数日线接口服务指数，AKShare 的 stock_zh_index_daily）
     import akshare as ak
     try:
-        raw = ak.stock_zh_a_daily(
-            symbol=_symbol_to_sina(symbol),
-            start_date=start, end_date=end, adjust="qfq"
-        )
-        df = raw.copy()
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.set_index("date")
-        df = df[["close"]].sort_index()
-        return df
+        raw = ak.stock_zh_index_daily(symbol=market_sym)
     except Exception as e:
-        raise RuntimeError(f"获取基准指数 {symbol} 失败: {e}")
+        raise RuntimeError(
+            f"获取基准指数失败: 输入={symbol!r} 已解析为 {market_sym!r} —— 根因: {e}"
+        ) from e
+
+    if raw is None or raw.empty:
+        raise RuntimeError(
+            f"获取基准指数失败: 输入={symbol!r} 已解析为 {market_sym!r} —— "
+            f"接口返回空（可能代码不存在或网络异常）"
+        )
+
+    df = raw.copy()
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.set_index("date")
+    df = df[["open", "high", "low", "close", "volume"]].sort_index()
+
+    # 2.5) 双写回库，下次直接走 DB 优先
+    try:
+        insert_index_kline(market_sym, df, source="akshare_index")
+    except Exception:
+        pass  # 回写失败不阻断本次返回
+
+    # 3) 按请求区间裁剪（接口返回全历史）
+    if start:
+        df = df[df.index >= pd.Timestamp(start)]
+    if end:
+        df = df[df.index <= pd.Timestamp(end)]
+    return df[["close"]].copy()
+
 
 
 def _detect_source(symbol: str) -> str:

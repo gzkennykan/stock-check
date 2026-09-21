@@ -53,8 +53,9 @@ def render():
         bm_name = {"000300": "沪深300", "000905": "中证500"}.get(bm_code, bm_code)
         try:
             bm_df = fetch_benchmark(bm_code, start_s, end_s)
-        except Exception:
+        except Exception as e:
             bm_df = None
+            st.warning(f"基准数据获取失败，跳过基准对比：{e}")
 
         strategy_map = {}
         for name, cls in STRATEGY_MAP.items():

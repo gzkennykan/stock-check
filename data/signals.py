@@ -163,23 +163,40 @@ def backtest_factor_returns(
     """
     验证因子有效性：将股票按因子分3组，对比各组未来收益。
 
+    分组定义（依赖 compute_composite_ranking 已按 rank 升序排序的 DataFrame）：
+      - top    组 = composite 排名最靠前（rank 最小、即综合得分最高）的 n//3 只；
+      - bottom 组 = composite 排名最靠后（rank 最大、即综合得分最低）的 n//3 只；
+      - mid    组 = 中间的剩余股票（不参与收益对比）。
+      其中 n = 全市场股票数，top_n = max(1, n//3)，分组取的是排序后 DataFrame 的
+      前 top_n 行（df.iloc[:top_n]）与后 top_n 行（df.iloc[-top_n:]）。
+
+    top/bottom 收益 = 各组内股票「未来 period 个交易日收益」的等权平均（%）。
+    未来收益口径：close[D+period] / close[D] - 1（D = end_date，用 LEAD 窗口取
+    D 之后第 period 个交易日的收盘价，避免把 end_date 当天算进去）。
+
     返回:
-        DataFrame: period, top_group_ret, bottom_group_ret, spread
+        DataFrame: period, top, bottom, spread, factor_valid
+          - spread       = top 组平均收益 - bottom 组平均收益
+          - factor_valid = (spread > 0)，即高分组收益高于低分组
+
+    说明：若 end_date 太接近库内最新交易日、没有足够前向行情（LEAD 为空），
+    本函数返回**空 DataFrame**。这是合理行为（样本不足），调用方不应据此
+    判定因子无效（空表不含 factor_valid 列）。真实 SQL 异常会直接抛出，不再被吞掉。
     """
     from .database import get_latest_trading_date
-    from .factors import compute_composite_ranking, compute_momentum
+    from .factors import compute_composite_ranking
 
     if end_date is None:
         end_date = get_latest_trading_date()
         if end_date is None:
             return pd.DataFrame()
 
-    # 获取排名
+    # 获取排名（已按 rank 升序排序）
     df = compute_composite_ranking(end_date)
     if df.empty or "composite" not in df.columns:
         return pd.DataFrame()
 
-    # 分三组
+    # 分三组（依赖排序后顺序：前 top_n = 高分组，后 top_n = 低分组）
     n = len(df)
     top_n = max(1, n // 3)
     df["group"] = "mid"
@@ -193,59 +210,46 @@ def backtest_factor_returns(
 
         results = []
         for period in periods:
-            p = (pd.to_datetime(end_date) + pd.Timedelta(days=1)
-                 ).strftime("%Y-%m-%d")
-            e = (pd.to_datetime(end_date) + pd.Timedelta(days=period + 10)
-                 ).strftime("%Y-%m-%d")
-
+            # as_of 日期 = end_date（排名日）；前向收益 = close[D+period]/close[D]-1
             for group in ["top", "bottom"]:
                 symbols = df[df["group"] == group]["symbol"].tolist()
                 if not symbols:
                     continue
                 placeholders = ",".join(["?"] * len(symbols))
-                try:
-                    r = conn.execute(f"""
-                        WITH prices AS (
-                            SELECT symbol, trade_date, close,
-                                FIRST_VALUE(close) OVER (PARTITION BY symbol
-                                    ORDER BY trade_date
-                                    ROWS BETWEEN CURRENT ROW AND {period} FOLLOWING
-                                ) as future_close
-                            FROM daily_kline
-                            WHERE symbol IN ({placeholders})
-                              AND trade_date >= ?
-                              AND trade_date <= ?
-                        )
-                        SELECT
-                            AVG((future_close / NULLIF(close, 0) - 1) * 100) as avg_ret
-                        FROM prices
-                        WHERE trade_date = ?
-                          AND future_close IS NOT NULL
-                    """, symbols + [p, e, p]).fetchone()
-                    if r and r[0] is not None:
-                        results.append({
-                            "period": f"{period}d",
-                            "group": group,
-                            "avg_return": round(r[0], 2),
-                        })
-                except Exception:
-                    continue
-
+                # 🔧 修复：用 LEAD(close, period) 取 D 之后第 period 个交易日的收盘价，
+                #    不再用 FIRST_VALUE（其首行即当前行 → future_close ≡ close → 收益恒 0）。
+                #    去掉 trade_date <= ? 日历日上界（period 是交易日数，应由 LEAD 是否
+                #    非空界定前向数据是否充足）。参数顺序：symbols + [start, as_of]。
+                r = conn.execute(f"""
+                    WITH prices AS (
+                        SELECT symbol, trade_date, close,
+                            LEAD(close, {int(period)}) OVER (
+                                PARTITION BY symbol ORDER BY trade_date
+                            ) AS future_close
+                        FROM daily_kline
+                        WHERE symbol IN ({placeholders}) AND trade_date >= ?
+                    )
+                    SELECT
+                        AVG((future_close / NULLIF(close, 0) - 1) * 100) AS avg_ret
+                    FROM prices
+                    WHERE trade_date = ?
+                      AND future_close IS NOT NULL
+                """, symbols + [end_date, end_date]).fetchone()
+                if r and r[0] is not None:
+                    results.append({
+                        "period": f"{period}d",
+                        "group": group,
+                        "avg_return": round(r[0], 2),
+                    })
+    finally:
         conn.close()
 
-        if not results:
-            return pd.DataFrame()
-
-        result = pd.DataFrame(results)
-        pivot = result.pivot(index="period", columns="group", values="avg_return")
-        if "top" in pivot.columns and "bottom" in pivot.columns:
-            pivot["spread"] = (pivot["top"] - pivot["bottom"]).round(2)
-            pivot["factor_valid"] = pivot["spread"] > 0
-        return pivot.reset_index()
-    except Exception:
+    if not results:
         return pd.DataFrame()
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+
+    result = pd.DataFrame(results)
+    pivot = result.pivot(index="period", columns="group", values="avg_return")
+    if "top" in pivot.columns and "bottom" in pivot.columns:
+        pivot["spread"] = (pivot["top"] - pivot["bottom"]).round(2)
+        pivot["factor_valid"] = pivot["spread"] > 0
+    return pivot.reset_index()

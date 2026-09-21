@@ -265,8 +265,9 @@ def render():
     bm_name = {"000300": "沪深300", "000905": "中证500"}.get(bm_code, bm_code)
     try:
         bm_df = fetch_benchmark(bm_code, start_s, end_s)
-    except Exception:
+    except Exception as e:
         bm_df = None
+        st.warning(f"基准数据获取失败，跳过基准对比：{e}")
     bm_metrics = None
     if bm_df is not None and not bm_df.empty and result.combined_equity is not None:
         bm_metrics = compute_benchmark_metrics(

@@ -801,7 +801,8 @@ def smart_screen(
         "price", "pct_change", "volume", "turnover",
         "main_capital", "hot_money", "net_flow_pct",
         "pe", "pb", "market_cap", "turnover_rate",
-        "upside_score", "roe", "profit_growth", "gross_margin",
+        "upside_score", "trend_score", "ambush_score",
+        "roe", "profit_growth", "gross_margin",
     ]
     if sort_by and sort_by in sort_cols and sort_by in result.columns:
         result = result.sort_values(sort_by, ascending=ascending)
@@ -809,6 +810,14 @@ def smart_screen(
         from .factors import compute_upside_score
         result["upside_score"] = compute_upside_score(result)
         result = result.sort_values("upside_score", ascending=False)
+    elif sort_by == "trend_score" and "trend_score" not in result.columns:
+        from .factors import compute_trend_score
+        result["trend_score"] = compute_trend_score(result)
+        result = result.sort_values("trend_score", ascending=False)
+    elif sort_by == "ambush_score" and "ambush_score" not in result.columns:
+        from .factors import compute_ambush_score
+        result["ambush_score"] = compute_ambush_score(result)
+        result = result.sort_values("ambush_score", ascending=False)
 
     # 取前N
     if top_n is not None and top_n > 0:

@@ -23,7 +23,10 @@ from .database import (
 # 1. 全市场因子计算
 # ══════════════════════════════════════════════════════════
 
-_FACTOR_VERSION = 1  # 因子计算逻辑变更时 +1，使旧缓存失效
+_FACTOR_VERSION = 2  # 因子计算逻辑变更时 +1，使旧缓存失效
+                 # v2: 修复 vol_20d 前视偏差（P0-4）——加 trade_date<=end_date 上界 +
+                 #      行相对窗口，确保是恰好 end_date 之前最近 20 个交易日波动。
+                 #      v1 的污染行因 version 不匹配自动失效（不 DELETE）。
 
 
 def compute_all_factors(end_date: str, force_refresh: bool = False) -> pd.DataFrame:
@@ -145,19 +148,37 @@ def _compute_all_factors_sql(end_date: str) -> pd.DataFrame:
             return df
 
         # ── 波动率(滚动std) ──
+        # 🔧 P0-4 修复前视偏差：旧实现窗口从 (end_date-100天) 一路延到库内最新日，
+        #    导致 vol_20d 实际是「≈150 日波动」且在不同 end_date 重算会得到相同值。
+        #    现改为 point-in-time：上界 trade_date <= end_date，并用行相对窗口
+        #    ROWS BETWEEN 19 PRECEDING AND CURRENT ROW 取恰好 end_date 之前最近 20 个
+        #    交易日收益（20 个日收益 → 21 个收盘价）的滚动 std。样本不足（<15 个非
+        #    空日收益）时 vol_20d = NULL，不产生垃圾值。
         base2 = (pd.to_datetime(end_date) - timedelta(days=100)).strftime("%Y-%m-%d")
-        vol_df = conn.execute("""
-            WITH rets AS (
-                SELECT symbol,
-                    (close - LAG(close,1) OVER (PARTITION BY symbol ORDER BY trade_date))
-                    / NULLIF(LAG(close,1) OVER (PARTITION BY symbol ORDER BY trade_date), 0) AS ret
-                FROM daily_kline WHERE trade_date >= ?
+        vol_df = conn.execute(f"""
+            WITH r AS (
+                SELECT symbol, trade_date,
+                    (close - LAG(close) OVER w)
+                        / NULLIF(LAG(close) OVER w, 0) AS ret
+                FROM daily_kline
+                WHERE trade_date >= ? AND trade_date <= ?
+                WINDOW w AS (PARTITION BY symbol ORDER BY trade_date)
+            ),
+            r2 AS (
+                SELECT symbol, trade_date, ret,
+                    COUNT(ret) OVER (PARTITION BY symbol ORDER BY trade_date
+                        ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS n_ret,
+                    STDDEV_SAMP(ret) OVER (PARTITION BY symbol ORDER BY trade_date
+                        ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS sd
+                FROM r
             )
             SELECT symbol,
-                ROUND(STDDEV_SAMP(ret) * SQRT(252) * 100, 4) AS vol_20d
-            FROM rets
-            GROUP BY symbol HAVING COUNT(*) >= 15
-        """, [base2]).df()
+                CASE WHEN n_ret >= 15
+                     THEN ROUND(sd * SQRT(252) * 100, 4)
+                     ELSE NULL END AS vol_20d
+            FROM r2
+            WHERE trade_date = ?
+        """, [base2, end_date, end_date]).df()
 
         df = df.merge(vol_df, on="symbol", how="left")
 
@@ -214,7 +235,9 @@ def compute_factor_ic(
         return pd.DataFrame()
 
     if factor_cols is None:
-        exclude = {"symbol", "trade_date", "daily_ret"}
+        # 🔧 P0-3：排除非因子列。close 只是价格分母、daily_ret 是噪声列，
+        #    都不应作为「因子」参与 IC 计算（旧实现漏了 close）。
+        exclude = {"symbol", "trade_date", "daily_ret", "close"}
         factor_cols = [c for c in factors_df.columns if c not in exclude]
 
     # 构建前向收益
@@ -292,19 +315,200 @@ def compute_factor_ic(
         sort_col = ic_cols[0] if ic_cols else None
 
     if sort_col is not None:
+        # 🔧 P0-3 修复：IC_IR 定义 = mean_t(IC_t)/std_t(IC_t)，须沿时间轴。
+        #    本函数输入只是单个 trade_date 的横截面，无法沿时间聚合 → IC_IR 恒为 NaN，
+        #    不再输出误导性的广播常数（旧实现对所有因子填同一个 -0.7）。
+        #    多期真实 IC_IR 由 compute_factor_ic_series() 提供。
         ic_vals = pd.to_numeric(ic_df[sort_col], errors="coerce")
-        ic_std = ic_vals.std()
-        if ic_std and ic_std > 0:
-            ic_df["IC_IR"] = round(ic_vals.mean() / ic_std, 2)
-        else:
-            ic_df["IC_IR"] = 0
+        ic_df["IC_IR"] = np.nan
         # 按 IC 绝对值降序：用清洗后的数值序列排序，避免 key=abs 作用于含 None 的 object 列报错
         ic_df = ic_df.assign(_abs_sort=ic_vals.abs())
         ic_df = ic_df.sort_values("_abs_sort", ascending=False).drop(columns="_abs_sort")
         return ic_df
 
-    ic_df["IC_IR"] = 0
+    ic_df["IC_IR"] = np.nan
     return ic_df
+
+
+# ══════════════════════════════════════════════════════════
+# 2b. 等间隔 as_of 日期 + 多期 IC 序列（真实验证入口）
+# ══════════════════════════════════════════════════════════
+
+def build_as_of_dates(n_periods: int = 6, step: int = 20,
+                      end_date: str = None) -> list[str]:
+    """
+    从 end_date（默认库内最新交易日）往前，按 step 个交易日的等间隔取 n_periods 个
+    as_of 日期，供 compute_factor_ic_series 做多期 IC 汇总。
+
+    参数:
+        n_periods: 取多少个 as_of 日期（如 3/6/12）
+        step:      相邻 as_of 日期间隔的交易日数（默认 20）
+        end_date:  终点日期，None=最新交易日
+
+    返回:
+        list[str]，按升序排列的 'YYYY-MM-DD'；不足 n_periods 个时返回实际能取到的数量。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "daily_kline"):
+            return []
+        ed = end_date or get_latest_trading_date()
+        if ed is None:
+            return []
+        dates = conn.execute(
+            "SELECT DISTINCT trade_date FROM daily_kline WHERE trade_date <= ? "
+            "ORDER BY trade_date DESC",
+            [ed],
+        ).df()["trade_date"].tolist()
+        if not dates:
+            return []
+        # dates 降序（最新在前），每隔 step 取一个，最多取 n_periods 个
+        chosen = dates[::step][:n_periods]
+        chosen = chosen[::-1]  # 转升序
+        return [str(d)[:10] for d in chosen]
+    finally:
+        conn.close()
+
+
+def compute_factor_ic_series(
+    as_of_dates: list[str],
+    forward_periods: list[int] = [1, 5, 20],
+    factor_cols: list[str] | None = None,
+    version: int | None = None,
+) -> pd.DataFrame:
+    """
+    对每个 as_of 日期算一次横截面 IC，再沿时间轴汇总 —— 因子 IC 的真正验证入口。
+
+    流程：
+      1) 每个 as_of 日期调一次 compute_all_factors(date)（复用 ml_factor_cache，不绕过缓存）；
+      2) 每条 (date, period) 用「一条 SQL + LEAD 窗口」取该日期之后第 period 个交易日的
+         收盘价，前向收益 = close[D+period]/close[D] - 1（起点是 as_of 当日收盘价，非 D+1）；
+      3) 逐日期算每个因子的横截面 IC / RankIC（Pearson / 秩相关）；
+      4) 沿时间轴对每个 (因子, 期) 取 IC_t 的均值 / std，得到 IC_IR。
+
+    参数:
+        as_of_dates:     as_of 日期列表（升序），如 build_as_of_dates 返回
+        forward_periods: 前向收益周期，如 [1, 5, 20]
+        factor_cols:     因子列（None=自动识别，排除 symbol/trade_date/daily_ret/close 噪声列）
+        version:         因子缓存版本（None=用当前 _FACTOR_VERSION）
+
+    返回:
+        DataFrame，一个因子一行，列含：
+          IC_{p}d / RankIC_{p}d   -- 各期 IC 的**时间序列均值**
+          IC_IR_{p}d              -- mean_t(IC_t) / std_t(IC_t)（沿时间轴，不再是常数）
+          IC_win_rate_5d          -- IC_t > 0 的占比（仅当 5 在 forward_periods 中计算）
+          n_dates                 -- 实际参与汇总的日期数（满足 min_cross_section 的日期）
+    """
+    if not as_of_dates:
+        return pd.DataFrame()
+
+    min_cross_section = 100  # 每个 as_of 日期至少需 100 只股票才计入
+
+    # 1) 各日期因子截面（复用 ml_factor_cache；version 仅用于记录，逻辑版本由 _FACTOR_VERSION 控制）
+    factor_dfs: dict[str, pd.DataFrame] = {}
+    for d in as_of_dates:
+        try:
+            fdf = compute_all_factors(d)
+        except Exception:
+            fdf = pd.DataFrame()
+        factor_dfs[d] = fdf
+
+    # 默认因子列（排除非因子噪声列）
+    if factor_cols is None:
+        sample = next((val for val in factor_dfs.values()
+                       if val is not None and not val.empty), None)
+        if sample is None:
+            return pd.DataFrame()
+        exclude = {"symbol", "trade_date", "daily_ret", "close"}
+        factor_cols = [c for c in sample.columns if c not in exclude]
+    valid_cols = next((val.columns for val in factor_dfs.values()
+                       if val is not None and not val.empty), [])
+    factor_cols = [c for c in factor_cols if c in valid_cols]
+
+    # 聚合容器：accum[(factor, period)] = {"ic": [...], "ric": [...]}
+    accum: dict = {(f, p): {"ic": [], "ric": []}
+                   for f in factor_cols for p in forward_periods}
+    valid_dates: list = []
+
+    conn = get_connection(read_only=True)
+    try:
+        for d in as_of_dates:
+            fdf = factor_dfs.get(d)
+            if fdf is None or fdf.empty or len(fdf) < min_cross_section:
+                continue  # 样本不足，跳过该日期（n_dates 如实反映）
+
+            merged = fdf.copy()
+            ok_periods = []
+            for p in forward_periods:
+                r = conn.execute(f"""
+                    WITH base AS (
+                        SELECT symbol, trade_date, close,
+                            LEAD(close, {int(p)}) OVER (
+                                PARTITION BY symbol ORDER BY trade_date
+                            ) AS fwd_close
+                        FROM daily_kline
+                        WHERE trade_date >= ?
+                    )
+                    SELECT symbol, close, fwd_close
+                    FROM base
+                    WHERE trade_date = ?
+                """, [d, d]).df()
+                if r.empty:
+                    continue
+                r["fwd_ret"] = (r["fwd_close"] / r["close"] - 1) * 100
+                merged = merged.merge(
+                    r[["symbol", "fwd_close", "fwd_ret"]].rename(
+                        columns={"fwd_close": f"fwd_close_{p}", "fwd_ret": f"fwd_ret_{p}"}),
+                    on="symbol", how="left")
+                ok_periods.append(p)
+
+            if not ok_periods:
+                continue
+            valid_dates.append(d)
+
+            for factor in factor_cols:
+                fvals = pd.to_numeric(merged[factor], errors="coerce")
+                for p in ok_periods:
+                    fwd = pd.to_numeric(merged[f"fwd_ret_{p}"], errors="coerce")
+                    mask = fvals.notna() & fwd.notna()
+                    if mask.sum() < min_cross_section:
+                        continue
+                    ic = fvals[mask].corr(fwd[mask])
+                    ric = fvals[mask].rank().corr(fwd[mask].rank())
+                    accum[(factor, p)]["ic"].append(ic)
+                    accum[(factor, p)]["ric"].append(ric)
+    finally:
+        conn.close()
+
+    if not valid_dates:
+        return pd.DataFrame()
+
+    # 2) 沿时间轴汇总
+    win_period = 5 if 5 in forward_periods else forward_periods[0]
+    rows = []
+    for factor in factor_cols:
+        row = {"Factor": factor}
+        for p in forward_periods:
+            ic_list = accum[(factor, p)]["ic"]
+            ric_list = accum[(factor, p)]["ric"]
+            n = len(ic_list)
+            row[f"IC_{p}d"] = round(float(np.mean(ic_list)), 4) if n >= 1 else None
+            row[f"RankIC_{p}d"] = round(float(np.mean(ric_list)), 4) if n >= 1 else None
+            if n >= 2:
+                mean_t = float(np.mean(ic_list))
+                std_t = float(np.std(ic_list, ddof=1))
+                row[f"IC_IR_{p}d"] = round(mean_t / std_t, 4) if std_t > 0 else None
+            else:
+                row[f"IC_IR_{p}d"] = None
+        # 胜率：IC_t > 0 的占比（仅 win_period 期）
+        win_list = accum[(factor, win_period)]["ic"]
+        row["IC_win_rate_5d"] = (
+            round(float(np.mean([1 if v > 0 else 0 for v in win_list])), 4)
+            if win_list else None)
+        row["n_dates"] = len(accum[(factor, win_period)]["ic"])
+        rows.append(row)
+
+    return pd.DataFrame(rows)
 
 
 # ══════════════════════════════════════════════════════════

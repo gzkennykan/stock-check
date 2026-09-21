@@ -10,7 +10,7 @@ import time as _time
 import pandas as pd
 from pathlib import Path
 from datetime import datetime
-from config import DB_PATH
+from config import DB_PATH, BENCHMARK_INDEXES
 
 # ── DuckDB 1.5.4 兼容：.df() 对空结果可能返回 None ──
 import duckdb
@@ -334,6 +334,29 @@ def _ensure_tables(conn) -> None:
     """)
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_signal_date ON signal_records(signal_date)
+    """)
+
+    # ── 基准指数日线（独立表，不进 daily_kline，避免与个股主键冲突）──
+    # ⚠️ symbol 用市场限定形式 sh000300 / sh000905（裸 6 位会与厦门港务等个股撞码：
+    #    000905 合法属于厦门港务，000300 易被误当上证指数混入个股横截面）。
+    # amount 新浪指数接口不返回，允许 NULL（双写时填 NULL）。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS index_daily (
+            symbol      VARCHAR      NOT NULL,
+            trade_date  DATE         NOT NULL,
+            open        DOUBLE,
+            high        DOUBLE,
+            low         DOUBLE,
+            close       DOUBLE,
+            volume      DOUBLE,
+            amount      DOUBLE,
+            source      VARCHAR,
+            updated_at  TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (symbol, trade_date)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_index_symbol ON index_daily(symbol)
     """)
 
     # ── 行业板块实时行情 ──
@@ -662,6 +685,39 @@ def _symbol_to_sina(symbol: str) -> str:
     elif s.startswith(("4", "8")):
         return f"bj{s}"
     return s
+
+
+# ── 基准指数注册表（单一事实来源来自 config.BENCHMARK_INDEXES）──
+# 仅沪深300 / 中证500 两个；用户拍板不加中证1000/中证全指。
+INDEX_SYMBOLS = BENCHMARK_INDEXES
+
+
+def resolve_index_symbol(code: str) -> str:
+    """把基准指数 code 解析为市场限定形式 'sh000300' / 'sh000905'。
+
+    支持输入：裸 6 位 '000300'、市场限定 'sh000300'、中文名 '沪深300'。
+    未知 code **明确抛 ValueError**（不猜测、不写成 sz000300 取错标的）。
+    """
+    if code is None:
+        raise ValueError("基准指数 code 不能为空")
+    c = str(code).strip()
+    # 中文名 -> 查注册表
+    for _code, (_sym, _name) in INDEX_SYMBOLS.items():
+        if c == _name:
+            return _sym
+    # 市场限定形式 sh000300 -> 校验在注册表中
+    if c.lower().startswith(("sh", "sz", "bj")):
+        for _code, (_sym, _name) in INDEX_SYMBOLS.items():
+            if c.lower() == _sym:
+                return _sym
+        raise ValueError(f"未知基准指数代码: {code!r}（注册表不含 {c!r}）")
+    # 裸 6 位代码
+    if c.isdigit() and len(c) == 6:
+        if c in INDEX_SYMBOLS:
+            return INDEX_SYMBOLS[c][0]
+        raise ValueError(f"未知基准指数代码: {code!r}（注册表不含 {c!r}）")
+    raise ValueError(f"无法解析基准指数代码: {code!r}")
+
 
 
 class NoFactorData(Exception):
@@ -1233,6 +1289,99 @@ def get_kline(symbol: str, start: str = None, end: str = None,
         if adjust == "raw":
             df = to_raw(df, fetch_adj_factor([symbol]).get(symbol))
         return df
+    finally:
+        conn.close()
+
+
+# ══════════════════════════════════════════════════════════════════
+# 基准指数日线（index_daily，独立表）
+# ══════════════════════════════════════════════════════════════════
+
+def insert_index_kline(symbol: str, df: pd.DataFrame, source: str = "akshare_index") -> int:
+    """将指数日线 upsert 进 index_daily 表。
+
+    df: index 为 date，含 open/high/low/close/volume（amount 可选，NULL 填充）。
+    返回写入行数。
+    """
+    if df is None or df.empty:
+        return 0
+    conn = get_connection()
+    try:
+        _ensure_tables(conn)
+        write_df = df.copy()
+        if write_df.index.name is not None:
+            write_df = write_df.rename_axis(None)
+        base_cols = ["open", "high", "low", "close", "volume"]
+        w = write_df[[c for c in base_cols if c in write_df.columns]].copy()
+        if "amount" not in write_df.columns:
+            w["amount"] = None
+        w["symbol"] = symbol
+        w["source"] = source
+        w["trade_date"] = w.index
+        w["updated_at"] = datetime.now()
+        conn.execute("BEGIN")
+        try:
+            conn.execute("INSERT OR REPLACE INTO index_daily BY NAME SELECT * FROM w")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        return len(w)
+    finally:
+        conn.close()
+
+
+def get_index_kline(symbol: str, start: str = None, end: str = None) -> pd.DataFrame:
+    """从 index_daily 读取基准指数日线。
+
+    返回形状与 get_kline 一致：index 为 trade_date（DatetimeIndex 升序），
+    列为 [open, high, low, close, volume]。下游 compute_benchmark_metrics 与
+    signal_tracker._series_fwd_return 只用 close 列，但形状须对齐以便替换 get_kline。
+
+    ⚠️ 用 trim(symbol)=? 而非 symbol=?：规避 filter_pushdown 把等值查下推成
+    整块跳过导致静默丢行（同 daily_kline，任务 #40/#47）。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "index_daily"):
+            return pd.DataFrame()
+        where = ["trim(symbol) = ?"]
+        params = [symbol]
+        if start:
+            where.append("trade_date >= ?")
+            params.append(start)
+        if end:
+            where.append("trade_date <= ?")
+            params.append(end)
+        query = """
+            SELECT trade_date, open, high, low, close, volume
+            FROM index_daily
+            WHERE {where}
+            ORDER BY trade_date
+        """.format(where=" AND ".join(where))
+        df = _fetch_df(conn, query, params)
+        if df is None or df.empty:
+            return pd.DataFrame()
+        df["trade_date"] = pd.to_datetime(df["trade_date"])
+        df = df.set_index("trade_date")
+        return df.sort_index()
+    finally:
+        conn.close()
+
+
+def get_index_latest_date(symbol: str = None) -> str | None:
+    """index_daily 最新交易日；指定 symbol 则返回该 symbol 的最新日（'YYYY-MM-DD'）。"""
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "index_daily"):
+            return None
+        if symbol:
+            r = conn.execute(
+                "SELECT MAX(trade_date) FROM index_daily WHERE trim(symbol) = ?", [symbol]
+            ).fetchone()
+        else:
+            r = conn.execute("SELECT MAX(trade_date) FROM index_daily").fetchone()
+        return str(r[0]) if r and r[0] else None
     finally:
         conn.close()
 

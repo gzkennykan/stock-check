@@ -4,7 +4,8 @@ import pandas as pd
 import numpy as np
 
 from data.ml_factors import (
-    compute_all_factors, compute_factor_ic, compute_factor_correlation,
+    compute_all_factors, compute_factor_ic, compute_factor_ic_series,
+    build_as_of_dates, compute_factor_correlation,
     train_lightgbm_ranker, stratified_backtest,
 )
 from data.database import today_or_latest_trading_day
@@ -69,50 +70,52 @@ def render():
         st.subheader("因子 IC（信息系数）分析")
         st.caption("IC = 因子值与未来N日收益的 Pearson 相关系数。|IC| > 0.03 有预测力，|IC| > 0.05 优秀。")
 
+        ic_mode = st.radio(
+            "分析模式", ["多期序列(IC_IR)", "单期截面"],
+            horizontal=True, key="ml_ic_mode",
+        )
         forward_days = st.multiselect(
             "前向周期", [1, 5, 20],
             default=[5, 20], key="ml_ic_periods",
             format_func=lambda x: f"{x}日",
         )
 
-        if st.button("计算 IC", key="ml_ic_go"):
-            with st.spinner("计算因子 IC（含未来收益查询）..."):
-                ic_df = compute_factor_ic(df, forward_periods=forward_days, factor_cols=factor_cols)
-
-            if ic_df.empty:
-                st.warning("IC 计算失败，数据不足")
-            else:
-                st.session_state.ml_ic_result = ic_df
-
-                # IC 柱状图
-                ic_col = f"IC_{forward_days[0]}d" if forward_days else "IC_5d"
-                if ic_col in ic_df.columns and ic_df[ic_col].isna().all():
-                    st.warning(
-                        "当前日期之后没有足够的未来行情数据，IC 全为空。"
-                        "请把「分析日期」改到更早的交易日（需留出未来 1/5/20 日的行情）。"
+        if ic_mode == "多期序列(IC_IR)":
+            # 按等间隔 20 个交易日从最新日往前取 n_periods 个 as_of 日期
+            n_periods = st.selectbox(
+                "日期期数", [3, 6, 12], index=1, key="ml_ic_n",
+                format_func=lambda x: f"{x}期（约 {x * 20} 个交易日）",
+            )
+            if st.button("计算 IC 序列", key="ml_ic_series_go", type="primary"):
+                with st.spinner(f"计算多期因子 IC（{n_periods} 个 as_of 日期 × 全市场因子）..."):
+                    as_of = build_as_of_dates(n_periods=n_periods, step=20)
+                    ic_df = compute_factor_ic_series(
+                        as_of_dates=as_of, forward_periods=forward_days,
+                        factor_cols=factor_cols)
+                if ic_df.empty:
+                    st.warning("IC 序列计算失败，数据不足（每个 as_of 日期需 ≥100 只股票）")
+                else:
+                    st.session_state.ml_ic_result = ic_df
+                    _render_ic(ic_df, forward_days)
+                    st.caption(
+                        "多期序列：IC_*/RankIC_* 为各期 IC 的时间序列均值；"
+                        "IC_IR_* = mean_t(IC_t)/std_t(IC_t)（沿时间轴，不再是常数）；"
+                        "IC_win_rate_5d = IC_t>0 占比；n_dates = 实际参与汇总的日期数。"
                     )
-                if ic_col in ic_df.columns:
-                    fig = go.Figure()
-                    # CN 语义：IC>0（因子正向预测）= 红(UP)；IC<0 = 绿(DOWN)
-                    colors = [UP if v > 0 else DOWN
-                              for v in ic_df[ic_col].fillna(0)]
-                    fig.add_trace(go.Bar(
-                        x=ic_df["Factor"], y=ic_df[ic_col],
-                        marker_color=colors,
-                        text=[f"{v:.4f}" for v in ic_df[ic_col]],
-                        textposition="outside",
-                    ))
-                    fig.add_hline(y=0.03, line_dash="dash", line_color=FLAT,
-                                  annotation_text="IC=0.03 阈值")
-                    fig.add_hline(y=-0.03, line_dash="dash", line_color=FLAT)
-                    fig.update_layout(
-                        title=f"因子 IC 柱状图 ({ic_col})",
-                        height=400, margin=dict(l=20, r=20, t=40, b=80),
-                    )
-                    st.plotly_chart(fig, width='stretch')
+        else:
+            if st.button("计算 IC", key="ml_ic_go"):
+                with st.spinner("计算因子 IC（含未来收益查询）..."):
+                    ic_df = compute_factor_ic(df, forward_periods=forward_days, factor_cols=factor_cols)
 
-                st.dataframe(round_df(ic_df), width='stretch', hide_index=True)
-                st.caption("💡 IC_IR > 0.5 = 良好，IC_IR > 1.0 = 优秀")
+                if ic_df.empty:
+                    st.warning("IC 计算失败，数据不足")
+                else:
+                    st.session_state.ml_ic_result = ic_df
+                    _render_ic(ic_df, forward_days)
+                    st.caption(
+                        "💡 单期截面无法计算 IC_IR（需沿时间轴统计），"
+                        "请切到「多期序列」模式查看 IC_IR / 胜率 / n_dates。"
+                    )
 
     # ══════════════════════════════════════════
     # Tab 2: 相关性矩阵
@@ -248,6 +251,35 @@ def render():
                         strat_df = stratified_backtest(
                             ml_df, scores=scores, forward_days=20, n_groups=5)
                     _render_stratified(strat_df, "LightGBM预测")
+
+
+def _render_ic(ic_df: pd.DataFrame, forward_days: list[int]):
+    """渲染因子 IC 柱状图 + 数据表（单期/多期通用，两者都有 IC_{p}d 列）。"""
+    ic_col = f"IC_{forward_days[0]}d" if forward_days else "IC_5d"
+    if ic_col in ic_df.columns and ic_df[ic_col].isna().all():
+        st.warning(
+            "当前日期之后没有足够的未来行情数据，IC 全为空。"
+            "请把「分析日期」改到更早的交易日（需留出未来 1/5/20 日的行情）。"
+        )
+    if ic_col in ic_df.columns:
+        fig = go.Figure()
+        # CN 语义：IC>0（因子正向预测）= 红(UP)；IC<0 = 绿(DOWN)
+        colors = [UP if v > 0 else DOWN for v in ic_df[ic_col].fillna(0)]
+        fig.add_trace(go.Bar(
+            x=ic_df["Factor"], y=ic_df[ic_col],
+            marker_color=colors,
+            text=[f"{v:.4f}" for v in ic_df[ic_col]],
+            textposition="outside",
+        ))
+        fig.add_hline(y=0.03, line_dash="dash", line_color=FLAT,
+                      annotation_text="IC=0.03 阈值")
+        fig.add_hline(y=-0.03, line_dash="dash", line_color=FLAT)
+        fig.update_layout(
+            title=f"因子 IC 柱状图 ({ic_col})",
+            height=400, margin=dict(l=20, r=20, t=40, b=80),
+        )
+        st.plotly_chart(fig, width='stretch')
+    st.dataframe(round_df(ic_df), width='stretch', hide_index=True)
 
 
 def _render_stratified(strat_df: pd.DataFrame, source_name: str):
