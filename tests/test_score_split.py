@@ -1,9 +1,15 @@
-"""值博率拆分评分回归测试：顺势分 / 埋伏分。
+"""值博率拆分评分回归测试：顺势分 / 埋伏分（含行业+市值中性化）。
 
 背景：旧版 compute_upside_score 把「资金追捧(动量)」与「未涨(反转)」两套相反哲学塞进一个混合分，
 且 capital_inflow 用 log10/9*27 固定映射导致饱和、有效区间仅约 34~87、实际是大市值代理。
 本测试覆盖：分布用满量程(不饱和)、权重加总=100、两分反向(相关性/交集)、缺列降级、components 列契约、
-FIN_SCAN_LIMIT 常量、以及 AppTest 走通 tab_screener 顺势榜渲染路径。
+中性化默认开启且确实生效、FIN_SCAN_LIMIT 常量、以及 AppTest 走通 tab_screener 榜单渲染路径。
+
+⚠️ 两个口径要分清（本轮加入中性化后新增的区分）：
+  - ``neutralize=False`` = **原始分**：各档百分位加权和，量程与区分度看它；
+  - ``neutralize=True``（默认）= **中性分**：扣掉行业与市值后的残差百分位重排。
+    它是**相对分**，分布恒为均匀（min≈0 / P50=50 / max≈100），所以「min 接近 0」
+    是排名语义而非「0 分偏差」——原始分的 min 不做这种重排，才用于查偏差。
 
 数据：优先用 data_cache/_combined_cache.csv（离线实时快照）；不存在则 skip，不伪造。
 """
@@ -39,9 +45,10 @@ def _load_cache() -> pd.DataFrame:
 
 # ── 1. 分布用满量程（回应旧版有效区间只有 34~87 / 饱和）──────────────
 def test_distribution_uses_full_range():
+    """**原始分**的有效区间必须铺开，不再像旧版那样 34~87 被压扁。"""
     df = _load_cache()
-    t = compute_trend_score(df)
-    a = compute_ambush_score(df)
+    t = compute_trend_score(df, neutralize=False)
+    a = compute_ambush_score(df, neutralize=False)
     for col, lo, tag in [(t, 65.0, "trend"), (a, 55.0, "ambush")]:
         desc = col.describe(percentiles=[.01, .99])
         p1, p99 = desc["1%"], desc["99%"]
@@ -51,41 +58,60 @@ def test_distribution_uses_full_range():
         assert col.min() >= 0 and col.max() <= 100
 
 
-# ── 2. 权重加总 = 100（函数内 assert 兜底，这里再校验总分=各档之和）──
+def test_neutral_score_covers_full_range():
+    """中性分（默认）必须是残差百分位重排 → 量程铺满且均值居中。"""
+    df = _load_cache()
+    for s, tag in ((compute_trend_score(df), "trend"),
+                   (compute_ambush_score(df), "ambush")):
+        assert s.min() <= 1.0, f"{tag} 中性分最小值 {s.min():.2f} 未触底"
+        assert s.max() >= 99.0, f"{tag} 中性分最大值 {s.max():.2f} 未触顶"
+        assert 45.0 < s.mean() < 55.0, f"{tag} 中性分均值 {s.mean():.1f} 偏离 50"
+
+
+# ── 2. 权重加总 = 100（函数内 assert 兜底，这里再校验各档之和 = _raw）──
 def test_components_sum_to_total():
     df = _load_cache()
     for fn, score in [(compute_trend_score, "trend_score"),
                       (compute_ambush_score, "ambush_score")]:
         comp = fn(df, return_components=True)
-        comp_cols = [c for c in comp.columns if c not in (score, "_missing")]
-        recon = comp[comp_cols].sum(axis=1)
-        err = (recon - comp[score]).abs().max()
+        part_cols = [c for c in comp.columns if c.startswith("s_")]
+        assert part_cols, f"{score} 未暴露各档贡献列（中性化/诊断依赖它）"
+        recon = comp[part_cols].sum(axis=1)
+        err = (recon - comp[f"{score}_raw"]).abs().max()
         assert err <= 0.1, f"{score} 各档加总误差 {err:.3f} 超容差"
+        # 默认中性化时最终分必须与原始分不同，否则说明中性化根本没生效
+        assert not comp[score].equals(comp[f"{score}_raw"]), \
+            f"{score} 中性分与原始分完全相同，中性化未生效"
 
 
 # ── 3. 两分确实反向（corr 不高且 TOP15 交集小）──────────────────────
 def test_scores_are_opposite():
+    """两个口径都不得正相关：原始分严格校验，中性分同样要求反向。"""
     df = _load_cache()
-    t = compute_trend_score(df)
-    a = compute_ambush_score(df)
-    corr = t.corr(a)
-    # 反向性核心：不得高度正相关（>0.6 说明没真拆开）；负值为目标方向
-    assert corr <= 0.6, f"trend/ambush 相关 {corr:.3f} 过高，未真正拆开"
-    tt = set(df.assign(t=t).sort_values("t", ascending=False).head(15)["code"])
-    aa = set(df.assign(a=a).sort_values("a", ascending=False).head(15)["code"])
-    inter = len(tt & aa)
-    assert inter <= 3, f"trend/ambush TOP15 交集 {inter} 过大，未真正拆开"
+    for neutralize in (False, True):
+        t = compute_trend_score(df, neutralize=neutralize)
+        a = compute_ambush_score(df, neutralize=neutralize)
+        corr = t.corr(a)
+        # 反向性核心：不得高度正相关（>0.6 说明没真拆开）；负值为目标方向
+        assert corr <= 0.6, f"[中性化={neutralize}] trend/ambush 相关 {corr:.3f} 过高，未真正拆开"
+        tt = set(df.assign(t=t).sort_values("t", ascending=False).head(15)["code"])
+        aa = set(df.assign(a=a).sort_values("a", ascending=False).head(15)["code"])
+        inter = len(tt & aa)
+        assert inter <= 3, f"[中性化={neutralize}] trend/ambush TOP15 交集 {inter} 过大，未真正拆开"
 
 
-# ── 4. 缺列降级：不抛异常、分数非 0、_missing 标注 ──────────────────
+# ── 4. 缺列降级：不抛异常、原始分非 0、_missing 标注 ────────────────
 def test_missing_column_degrade():
     df = _load_cache().drop(columns=["pe", "pb"])
     # ambush 用 pe/pb；trend 不用，故 trend 不应缺列
     a_comp = compute_ambush_score(df, return_components=True)
     assert "s_pe" in a_comp.columns and "s_pb" in a_comp.columns
-    assert a_comp["_missing"].iloc[0] == "s_pe,s_pb", f"ambush 缺列标注异常: {a_comp['_missing'].iloc[0]}"
-    a = compute_ambush_score(df)
-    assert a.min() > 0, "缺列后 ambush 出现 0 分（隐性偏差）"
+    assert a_comp["_missing"].iloc[0] == "s_pe,s_pb", \
+        f"ambush 缺列标注异常: {a_comp['_missing'].iloc[0]}"
+    # 🔴 偏差检查看**原始分**：缺列档给中性分并把权重归 0 重新归一化 → 不得出现 0 分
+    #    （中性口径 min 接近 0 是百分位重排的排名语义，不是偏差，故不能用它查这个）
+    a_raw = compute_ambush_score(df, neutralize=False)
+    assert a_raw.min() > 0, "缺列后 ambush 原始分出现 0 分（隐性偏差）"
     t_comp = compute_trend_score(df, return_components=True)
     assert t_comp["_missing"].iloc[0] == "", "trend 未用 pe/pb，_missing 应为空"
 
@@ -96,7 +122,10 @@ def test_empty_df_no_crash():
     a = compute_ambush_score(empty)
     assert t.empty and a.empty
     tc = compute_trend_score(empty, return_components=True)
-    assert list(tc.columns) == ["trend_score", "_missing"]
+    assert list(tc.columns) == ["trend_score_raw", "trend_score", "_missing", "_neutralized"]
+    assert tc.empty
+    ac = compute_ambush_score(empty, return_components=True)
+    assert list(ac.columns) == ["ambush_score_raw", "ambush_score", "_missing", "_neutralized"]
 
 
 # ── 5. components 列契约 ───────────────────────────────────────────
@@ -105,9 +134,18 @@ def test_components_column_contract():
     tc = compute_trend_score(df, return_components=True)
     ac = compute_ambush_score(df, return_components=True)
     assert list(tc.columns) == ["s_chg", "s_inflow", "s_net", "s_netpct",
-                                 "s_turn", "s_pos", "trend_score", "_missing"]
+                                 "s_turn", "s_pos", "trend_score_raw", "trend_score",
+                                 "_missing", "_neutralized"]
     assert list(ac.columns) == ["s_chg", "s_turn", "s_pos", "s_pe",
-                                 "s_pb", "s_qual", "ambush_score", "_missing"]
+                                 "s_pb", "s_qual", "ambush_score_raw", "ambush_score",
+                                 "_missing", "_neutralized"]
+
+    # neutralize=False 时最终分必须等于原始分，且 _neutralized 为空
+    t0 = compute_trend_score(df, return_components=True, neutralize=False)
+    assert t0["trend_score"].equals(t0["trend_score_raw"])
+    assert t0["_neutralized"].iloc[0] == ""
+    # 原始分的值不受中性化流程影响（同一份数据两种模式产出的 _raw 应完全一致）
+    assert t0["trend_score"].equals(tc["trend_score_raw"])
 
 
 # ── 6. 兼容别名仍可用（不破坏 data/screener.py 的 smart_screen 旧分支）──
@@ -128,7 +166,7 @@ def test_compute_composite_ranking_runs():
     """compute_composite_ranking 应跑通（不抛异常）、返回含 trend_score 列的 DataFrame。
 
     ⚠️ 依赖数据库 daily_kline。若数据库被其它进程独占（IOException / ConnectionException，
-    常见于其它 worker 已持锁），优雅跳过，避免变成 flaky 失败——不要硬连。
+    常见于另一进程已持锁），优雅跳过，避免变成 flaky 失败——不要硬连。
     注意：统一走 get_connection()，不要自己先开 read_only=True 又调 get_connection()
     （后者固定 read_only=False，会抛 ConnectionException）。
     """
@@ -167,7 +205,7 @@ def test_screener_score_mode_app(monkeypatch, mode):
     at.run()
     assert len(at.exception) == 0, f"[{mode}] AppTest 抛异常: {at.exception}"
 
-    # 渲染证据：至少一张表 + 榜单 subheader + 分数分布 caption
+    # 渲染证据：至少一张表 + 榜单 subheader + 分数分布 caption + 中性化状态 caption
     assert len(at.dataframe) >= 1, f"[{mode}] 榜单未渲染出表格（疑似静默跳过）"
     headers = " ".join(s.value for s in at.subheader)
     expect_name = "顺势榜" if mode == "trend" else "埋伏榜"
@@ -175,4 +213,5 @@ def test_screener_score_mode_app(monkeypatch, mode):
     captions = " ".join(c.value for c in at.caption)
     assert "分布" in captions, f"[{mode}] 未渲染分数分布 caption"
     assert "构成" in captions, f"[{mode}] 未渲染评分构成 caption"
-
+    # 中性化默认开启：页面必须显示「实际生效的中性化项」，防止「以为开了其实没开」
+    assert "中性" in captions, f"[{mode}] 未渲染中性化状态 caption"

@@ -5,6 +5,7 @@
 import numpy as np
 import pandas as pd
 from .database import get_connection, _table_exists, _cached
+from .neutralize import neutralize_score, neutralize_series
 
 # 因子结果缓存 TTL（秒）：各因子只依赖 end_date，结果按日缓存避免每次交互全表重扫。
 _FACTOR_TTL = 1800
@@ -524,7 +525,43 @@ def _assemble_score(comps: dict, WEIGHTS: dict, missing: list,
     return total
 
 
-def compute_trend_score(df: pd.DataFrame, return_components: bool = False) -> pd.Series | pd.DataFrame:
+def _finalize_score(out, df: pd.DataFrame, score_name: str, neutralize: bool,
+                    idx, return_components: bool):
+    """把 ``_assemble_score`` 的输出做最终处理：可选的行业 + 市值中性化。
+
+    返回列契约（``return_components=True``，即返回 DataFrame 时）：
+        s_*                    各档贡献（百分位 × 归一化权重 × 100），可单独取出
+        {score_name}_raw       各档加总 = **未中性化**的原始分（容差 0.1）
+        {score_name}           **最终分**：``neutralize=True`` 时为中性分，否则等同 _raw
+        _missing               因缺列被降级的档名（逗号分隔，无则空串）
+        _neutralized           本次实际生效的中性化项（人话描述；neutralize=False 时为空串）
+
+    ``neutralize=False`` 时不额外计算，``{score_name} == {score_name}_raw``。
+    中性化细节见 ``data/neutralize.py``（OLS 回归掉行业哑变量 + log10(市值)，取残差再
+    按横截面百分位映射回 0-100）。
+    """
+    if not return_components:
+        return neutralize_series(out, df) if neutralize else out
+
+    comp = out
+    comp[f"{score_name}_raw"] = comp[score_name]
+    if neutralize:
+        res = neutralize_score(comp[f"{score_name}_raw"], df)
+        comp[score_name] = res.score
+        neu_note = res.describe()
+    else:
+        neu_note = ""
+    comp["_neutralized"] = neu_note
+
+    # 固定列顺序：各档 → _raw → 最终分 → _missing → _neutralized
+    _meta = {score_name, f"{score_name}_raw", "_missing", "_neutralized"}
+    order = [c for c in comp.columns if c not in _meta]
+    order += [f"{score_name}_raw", score_name, "_missing", "_neutralized"]
+    return comp[order]
+
+
+def compute_trend_score(df: pd.DataFrame, return_components: bool = False,
+                        neutralize: bool = True) -> pd.Series | pd.DataFrame:
     """顺势分（0-100）：奖励「已在走强、资金在追」的标的（实时快照口径）。
 
     与同模块基于历史 K 线的 compute_trend_factor(end_date) 完全无关：本函数接收实时快照
@@ -549,10 +586,20 @@ def compute_trend_score(df: pd.DataFrame, return_components: bool = False) -> pd
     方向约定（顺势 = 单调正向）：涨幅为正且不过热、主力净流入、资金流入强、换手活跃、
     站上/接近高点 → 高分；涨幅 ≥8%（追高过热）封顶折扣，但不像旧版把「涨 2%」当满分。
 
-    return_components=True 返回 DataFrame，列契约（各档可单独取出，供「行业+市值中性化」下一步）：
+    neutralize : bool，默认 True
+        对总分做**行业 + 市值中性化**（用户决策：默认开启）。做法是 OLS 回归掉
+        行业哑变量 + log10(市值) 后取残差，再按横截面百分位映射回 0-100。
+        实测效果：分数与 log10(市值) 的相关从 +0.112 压到 +0.006，
+        行业哑变量对分数的 R² 从 0.104 压到 0.001。
+        df 缺 industry / market_cap 时**如实降级**（该项不生效，写入 ``_neutralized`` 可查），
+        不做伪中性化、也不抛异常。中性化细节见 ``data/neutralize.py``。
+
+    return_components=True 返回 DataFrame，列契约（各档可单独取出，供中性化/诊断用）：
         s_chg, s_inflow, s_net, s_netpct, s_turn, s_pos —— 每列 = 该档百分位 * 归一化权重 * 100
-        trend_score   —— 总分（各档之和，容差 0.1）
-        _missing      —— 字符串，列出因缺列被降级的档名（无则空串 ""）
+        trend_score_raw —— 各档加总 = **未中性化**的原始分（容差 0.1）
+        trend_score     —— **最终分**：neutralize=True 时为中性分，否则等同 _raw
+        _missing        —— 因缺列被降级的档名（逗号分隔，无则空串 ""）
+        _neutralized    —— 本次实际生效的中性化项（人话描述；neutralize=False 时为空串）
     无缺列时归一化权重 = 权重/100，故 s_* = 百分位 * 权重，可还原原始百分位 = s_* / 权重。
 
     容错：df 缺某档源列 → 该档给中性分(不计入)并将权重归 0，剩余档重新归一化；不抛异常、
@@ -628,10 +675,12 @@ def compute_trend_score(df: pd.DataFrame, return_components: bool = False) -> pd
 
     comps = {"s_chg": s_chg, "s_inflow": s_inflow, "s_net": s_net,
              "s_netpct": s_netpct, "s_turn": s_turn, "s_pos": s_pos}
-    return _assemble_score(comps, WEIGHTS, missing, "trend_score", idx, return_components)
+    out = _assemble_score(comps, WEIGHTS, missing, "trend_score", idx, return_components)
+    return _finalize_score(out, df, "trend_score", neutralize, idx, return_components)
 
 
-def compute_ambush_score(df: pd.DataFrame, return_components: bool = False) -> pd.Series | pd.DataFrame:
+def compute_ambush_score(df: pd.DataFrame, return_components: bool = False,
+                         neutralize: bool = True) -> pd.Series | pd.DataFrame:
     """埋伏分（0-100）：奖励「尚未启动、位置低、缩量、便宜」的标的。
 
     与顺势分方向相反且单调：已大涨(≥5%)、换手过热、主力大幅净流出 → 低分。
@@ -648,9 +697,13 @@ def compute_ambush_score(df: pd.DataFrame, return_components: bool = False) -> p
     方向约定（埋伏 = 单调反向）：pct_change 在 -5%~+1% 最佳；price 接近 low；turnover_rate 低；
     pe/pb 低；roe/gross_margin 为正 → 高分。已大涨 / 过热 / 主力净流出 → 低分。
 
-    return_components 列契约同 compute_trend_score：s_chg/s_turn/s_pos/s_pe/s_pb/s_qual 每列 =
-    该档百分位 * 归一化权重 * 100，总分列 ambush_score；_missing 记录缺列档名。各档加总 = ambush_score。
-    缺列降级规则同顺势分（中性、权重归 0、剩余档重新归一化）。
+    neutralize : bool，默认 True —— 含义与效果同 ``compute_trend_score``。
+
+    return_components 列契约同 ``compute_trend_score``：s_chg/s_turn/s_pos/s_pe/s_pb/s_qual
+    每列 = 该档百分位 * 归一化权重 * 100；``ambush_score_raw`` = 各档加总（未中性化）；
+    ``ambush_score`` = 最终分（neutralize=True 时为中性分）；``_missing`` 记录缺列档名，
+    ``_neutralized`` 记录实际生效的中性化项。缺列降级规则同顺势分
+    （中性、权重归 0、剩余档重新归一化）。
     """
     WEIGHTS = {"s_chg": 25, "s_turn": 20, "s_pos": 20, "s_pe": 15, "s_pb": 10, "s_qual": 10}
     assert sum(WEIGHTS.values()) == 100, "ambush 权重必须加总 = 100"
@@ -716,4 +769,5 @@ def compute_ambush_score(df: pd.DataFrame, return_components: bool = False) -> p
 
     comps = {"s_chg": s_chg, "s_turn": s_turn, "s_pos": s_pos,
              "s_pe": s_pe, "s_pb": s_pb, "s_qual": s_qual}
-    return _assemble_score(comps, WEIGHTS, missing, "ambush_score", idx, return_components)
+    out = _assemble_score(comps, WEIGHTS, missing, "ambush_score", idx, return_components)
+    return _finalize_score(out, df, "ambush_score", neutralize, idx, return_components)

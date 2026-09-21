@@ -226,15 +226,32 @@ def _render_score_mode(combined: pd.DataFrame, kind: str):
     if "name" in base.columns:
         base = base[~base["name"].astype(str).str.contains("ST|退")]
 
-    # 全市场计算评分，用于展示当期分数分布（回应旧分「有效区间只有 34~87」）
-    with st.spinner("计算评分..."):
-        base[score_col] = compute_trend_score(base) if is_trend else compute_ambush_score(base)
+    neu_on = st.checkbox(
+        "⚖️ 行业 + 市值中性化（推荐，默认开启）", value=True, key=f"sc_{kind}_neu",
+        help="扣掉「行业平均 + 市值趋势」之后再看个股：避免把「这个行业今天整体强」或"
+             "「大市值天然占优」误当成个股强。取消勾选则改用未中性化的原始分排序。")
 
-    dist = base[score_col].describe(percentiles=[.25, .5, .75, .9])
+    # 一次调用同时拿到原始分与最终分：return_components 额外暴露各档贡献、
+    # *_raw（各档加总）与 _neutralized（本次实际生效的中性化项，防止「以为开了其实没开」）
+    with st.spinner("计算评分..."):
+        comp = (compute_trend_score(base, return_components=True, neutralize=neu_on)
+                if is_trend
+                else compute_ambush_score(base, return_components=True, neutralize=neu_on))
+    base[score_col] = comp[score_col]
+    raw = comp[f"{score_col}_raw"]
+
+    # 分布用**原始分**展示：中性分是残差的百分位重排，分布恒为均匀（P50 必是 50），
+    # 拿它看「区分度」等于什么都没看；原始分才反映这个分本身铺不铺得开。
+    dist = raw.describe(percentiles=[.25, .5, .75, .9])
     st.caption(
-        f"📊 当期全市场{score_label}分布：均值 {base[score_col].mean():.1f} | "
+        f"📊 当期全市场{score_label}原始分分布：均值 {raw.mean():.1f} | "
         f"P25 {dist['25%']:.1f} | P50 {dist['50%']:.1f} | P75 {dist['75%']:.1f} | "
-        f"P90 {dist['90%']:.1f} | 最大 {base[score_col].max():.1f}（满分 100，用满量程）")
+        f"P90 {dist['90%']:.1f} | 最大 {raw.max():.1f}（满分 100，用满量程）")
+    if neu_on:
+        _note = str(comp["_neutralized"].iloc[0]) if "_neutralized" in comp.columns else ""
+        st.caption(
+            f"⚖️ 榜单排序用**中性分**（{_note}）。中性分 = 扣掉行业与市值后的残差分位，"
+            "属相对分（P50 恒为 50）；上方分布展示的是原始分，用于判断该分本身的区分度。")
 
     data = base
     if v_market == "上海":
