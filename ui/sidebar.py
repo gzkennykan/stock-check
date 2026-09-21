@@ -91,6 +91,17 @@ def _data_status() -> None:
     else:
         st.sidebar.caption("数据源: AKShare (新浪/东方财富)")
 
+    # 前复权增量刷新状态（app._startup_qfq_refresh 写入；无缺口时不显示）
+    q = st.session_state.get("_qfq_startup_result", {})
+    q_s = q.get("status")
+    if q_s == "running":
+        st.sidebar.caption(f"🔄 前复权刷新中…（补 {q.get('gap', '')}）")
+    elif q_s == "ok":
+        st.sidebar.caption(
+            f"✅ 前复权已刷新 {q.get('refreshed', 0)} 只 · 补因子 {q.get('added', 0)} 行")
+    elif q_s in ("locked", "error"):
+        st.sidebar.caption(f"⚠️ 前复权刷新未完成: {str(q.get('message', ''))[:50]}")
+
     ff = st.session_state.get("_ff_startup_result", {})
     if ff.get("status") == "ok":
         st.sidebar.caption(f"💰 资金流快照 {ff['date']} · {ff['count']}只")

@@ -120,6 +120,117 @@ def _startup_tdx_sync():
     }
 
 
+def _qfq_gap() -> str | None:
+    """返回「前复权需要补刷」的原因描述；不需要补刷时返回 None。
+
+    为什么要先做这个便宜检查：refresh_qfq 的回看窗口是 30 天，无脑每次启动都
+    跑会把窗口内**所有**除权股重算一遍（实测 286 只 ≈ 60s）。用几个只读主键的
+    MAX 挡住绝大多数「本来就对齐」的启动，只在真需要时才付这个代价。
+
+    两道判据，任一命中即补刷：
+      1) 因子表落后 K 线表 —— 有新交易日没补因子行；
+      2) 水位线落后 K 线表最大日 —— 抓「步骤(a) 补完因子、步骤(b) 重算除权股
+         时被中断」的半成品。
+         🔴 只靠判据 1 会漏掉这种半成品：那时**因子行数已经对齐**了（(a) 用
+         「沿用上一交易日因子」把所有缺行补齐），闸门会误判「无需刷新」，
+         让除权股一直挂在旧锚点上 —— 必须靠水位线才能识别。
+         refresh_qfq 只在**全部**跑完才推进水位线，所以水位线落后 = 上次没跑完。
+    """
+    from data.database import get_connection
+
+    try:
+        row = get_connection().execute(
+            "SELECT (SELECT MAX(trade_date) FROM daily_kline),"
+            "       (SELECT MAX(trade_date) FROM adjust_factor)"
+        ).fetchone()
+    except Exception:
+        return None
+    if not row or row[0] is None:
+        return None
+    kmax_s = str(row[0])
+    fmax = row[1]
+    if fmax is None or str(fmax) < kmax_s:
+        return f"因子表 {fmax} → K线 {kmax_s}"
+
+    try:
+        w = get_connection().execute(
+            "SELECT v FROM qfq_state WHERE k = 'last_refresh'").fetchone()
+        wm = str(w[0]) if w and w[0] else None
+    except Exception:
+        # qfq_state 不存在 → 从未刷新过 → 视为有缺口（让刷新去建表）
+        wm = None
+    if wm is None or wm < kmax_s:
+        return f"上次刷新 {wm or '从未'} → K线 {kmax_s}"
+    return None
+
+
+def _startup_qfq_refresh():
+    """启动时若检测到「因子落后于 K 线」，后台补跑前复权增量刷新。
+
+    🔴 为什么必须有这一步：`_startup_tdx_sync` 只把 TDX 的**原始价**导进
+    daily_kline，而 daily_kline 物化的是**前复权价**。用户通常 16:30 之后才能
+    从券商下载日线（实测 2026-09-21 是 17:25），下载完立刻打开应用就会把新
+    交易日导进来；此时若不做本步，当天发生除权的个股（实测 286 只）整条前复权
+    历史仍挂在**旧锚点**上，要等定时任务跑完才对 —— 这段窗口里看到的除权股
+    历史是错的。
+
+    后台 daemon 线程执行（与 _startup_fund_flow_sync 同一模式），不阻塞首屏。
+    get_connection() 按线程隔离，写线程与 UI 读线程各持一条连接。
+    """
+    import threading
+
+    if "_qfq_startup_done" in st.session_state:
+        return
+    st.session_state._qfq_startup_done = True
+
+    gap = _qfq_gap()
+    if gap is None:
+        return
+
+    st.session_state._qfq_startup_result = {"status": "running", "gap": gap}
+
+    def _do():
+        import time as _t
+
+        from config import get_tdx_vipdoc_path
+        from tools.refresh_qfq import run_incremental
+
+        last_exc = None
+        res = None
+        # 与 _startup_tdx_sync 同一套锁重试预算：定时任务/另一个实例可能正在写库。
+        for attempt in range(len(_LOCK_RETRY_DELAYS) + 1):
+            try:
+                res = run_incremental(get_tdx_vipdoc_path())
+                last_exc = None
+                break
+            except Exception as e:
+                last_exc = e
+                if not _is_lock_error(str(e)):
+                    break
+                if attempt < len(_LOCK_RETRY_DELAYS):
+                    _t.sleep(_LOCK_RETRY_DELAYS[attempt])
+
+        try:
+            if last_exc is not None:
+                st.session_state._qfq_startup_result = {
+                    "status": "locked" if _is_lock_error(str(last_exc)) else "error",
+                    "message": str(last_exc)[:200],
+                    "gap": gap,
+                }
+            else:
+                st.session_state._qfq_startup_result = {
+                    "status": "ok",
+                    "gap": gap,
+                    "added": res.get("added", 0),
+                    "refreshed": res.get("refreshed", 0),
+                }
+        except Exception:
+            # 后台线程可能无会话上下文，吞掉避免打印未捕获 traceback
+            pass
+
+    threading.Thread(target=_do, daemon=True).start()
+
+
 def _startup_fund_flow_sync():
     """
     启动时后台抓取当日全市场资金流快照（同花顺源）。
@@ -148,6 +259,9 @@ def _startup_fund_flow_sync():
 
 
 _startup_tdx_sync()
+# 前复权增量刷新：必须在 _startup_tdx_sync 之后（刚导进来的新交易日会让因子表
+# 落后于 K 线表）。无缺口时零开销；有缺口才在后台线程补刷，不阻塞首屏。
+_startup_qfq_refresh()
 # 资金流同步：后台线程在启动时抓取当日全市场资金流快照（不阻塞启动）。
 # 若接口慢/失败，get_fund_flow_data() 会有自愈同步兜底。
 _startup_fund_flow_sync()

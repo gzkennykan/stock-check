@@ -38,6 +38,10 @@ WATERMARK_KEY = "last_refresh"
 # 重算同一事件是幂等的，多算几次无害。
 LOOKBACK_DAYS = 30
 
+# 默认 vipdoc（券商客户端数据目录）。CLI 与 app.py 启动流程共用同一份字面量，
+# 避免两处各写一遍后悄悄漂移。
+DEFAULT_VIPDOC = r"C:\zd_zxzq_gm\vipdoc"
+
 
 def _load_adj_module():
     """复用 build_adj_factor.py 中的 compute_adj（tools/ 不是包，用 importlib 加载）。"""
@@ -216,61 +220,99 @@ def refresh_symbols(conn, symbols: list[str], baf, vipdoc: Path) -> int:
     return done
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--all", action="store_true", help="忽略水位线，全量刷新")
-    ap.add_argument("--symbols", default="")
-    ap.add_argument("--vipdoc", default=r"C:\zd_zxzq_gm\vipdoc")
-    args = ap.parse_args()
+def run_incremental(vipdoc: str | Path | None = None, *, all_: bool = False,
+                    symbols: list[str] | None = None, dry_run: bool = False,
+                    conn=None) -> dict:
+    """执行一次增量刷新 —— CLI（main）与 app.py 启动流程**共用这一段**。
 
+    逻辑收在这里、而不是让 app.py 自己再拼一遍，是为了保证「命令行跑的」和
+    「应用启动时跑的」永远是同一段代码，不会两处漂移。
+
+    conn 为 None 时自己取连接（get_connection() 是进程级单例，其 close() 是
+    no-op，因此这里关不关都不影响别的线程）；传入则由调用方负责生命周期。
+
+    返回 dict：watermark / window / symbols_n / added / refreshed /
+    dry_run / seconds。
+    """
     from data.database import get_connection, _ensure_tables
 
+    vp = Path(vipdoc) if vipdoc else Path(DEFAULT_VIPDOC)
+    own_conn = conn is None
+    if own_conn:
+        conn = get_connection()
     t0 = time.time()
-    conn = get_connection()
     try:
         _ensure_tables(conn)
         _ensure_state_table(conn)
         wm = _get_watermark(conn)
         print(f"水位线 last_event_date = {wm}")
 
-        if args.symbols:
-            syms = [s.strip() for s in args.symbols.split(",") if s.strip()]
+        if symbols:
+            syms = [s.strip() for s in symbols if s and s.strip()]
+            window = "(显式指定)"
         else:
             today = time.strftime("%Y-%m-%d")
-            if args.all:
+            if all_:
+                window = "(全量)"
                 syms = [r[0] for r in conn.execute(
                     "SELECT DISTINCT symbol FROM daily_kline ORDER BY symbol").fetchall()]
             else:
                 import datetime as _dt
                 since = (_dt.date.fromisoformat(wm)
                          - _dt.timedelta(days=LOOKBACK_DAYS)).isoformat()
+                window = f"ex_date > {since} 且 <= {today}"
                 syms = [r[0] for r in conn.execute(
                     "SELECT DISTINCT e.symbol FROM xdxr_event e "
                     "JOIN daily_kline k ON k.symbol = e.symbol "
                     "WHERE e.category = 1 AND e.ex_date > ? AND e.ex_date <= ? "
                     "ORDER BY e.symbol", [since, today]).fetchall()]
-                print(f"回看窗口：ex_date > {since} 且 <= {today}")
+                print(f"回看窗口：{window}")
         print(f"待刷新股票 {len(syms)} 只" + (f"（示例 {syms[:8]}）" if syms else ""))
 
-        if args.dry_run:
+        if dry_run:
             print("\n[dry-run] 未写库。")
-            return 0
+            return {"watermark": wm, "window": window, "symbols_n": len(syms),
+                    "added": 0, "refreshed": 0, "dry_run": True,
+                    "seconds": time.time() - t0}
 
         # (a) 补因子
         n = append_missing_adj(conn)
         print(f"(a) 补齐因子行 {n:,} 行")
 
         # (b) 重算受影响股票
+        k = 0
         if syms:
             baf = _load_adj_module()
-            k = refresh_symbols(conn, syms, baf, Path(args.vipdoc))
+            k = refresh_symbols(conn, syms, baf, vp)
             print(f"(b) 重算前复权 {k:,} 只")
 
-        _set_watermark(conn, time.strftime("%Y-%m-%d"))
-        print(f"完成，耗时 {time.time()-t0:.0f}s")
+        # 🔴 水位线记「已刷新到哪个**交易日**」，不是日历今天。
+        # 记日历今天会出错：若某次刷新时当日数据还没下载（kmax < 今天），水位线会
+        # 跑到数据前面；之后用户下载了当日数据，kmax == 水位线 → 消费方（如
+        # app.py::_qfq_gap）误判「无需刷新」→ 除权股永远挂在旧锚点上。
+        krow = conn.execute("SELECT MAX(trade_date) FROM daily_kline").fetchone()
+        wm_new = str(krow[0]) if krow and krow[0] else time.strftime("%Y-%m-%d")
+        _set_watermark(conn, wm_new)
+        secs = time.time() - t0
+        print(f"完成，耗时 {secs:.0f}s（水位线 → {wm_new}）")
+        return {"watermark": wm, "window": window, "symbols_n": len(syms),
+                "added": n, "refreshed": k, "dry_run": False, "seconds": secs}
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--all", action="store_true", help="忽略水位线，全量刷新")
+    ap.add_argument("--symbols", default="")
+    ap.add_argument("--vipdoc", default=DEFAULT_VIPDOC)
+    args = ap.parse_args()
+
+    run_incremental(args.vipdoc, all_=args.all,
+                    symbols=args.symbols.split(",") if args.symbols else None,
+                    dry_run=args.dry_run)
     return 0
 
 
