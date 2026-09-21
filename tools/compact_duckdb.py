@@ -53,24 +53,38 @@ def main() -> int:
                                       100.0 * (old_sz - new_sz) / old_sz))
     print("耗时  %.0fs" % (time.time() - t0))
 
-    # 校验：表数 + 关键表行数 + 抽样数值
+    # 校验：表数 + 关键表行数（与源库**动态比对**）+ 抽样数值。
+    # 🔴 原先此处硬编码 `n != 6_106_596`，库一增长就必然判「行数不符」而拒绝替换
+    # （2026-09-21 已涨到 6,111,805 行）→ 改为源/新逐表比对，不再依赖魔数。
+    src = duckdb.connect(DB.as_posix(), read_only=True)
     con = duckdb.connect(new.as_posix())
     ok = True
     tables = [r[0] for r in con.execute(
         "SELECT table_name FROM duckdb_tables() WHERE NOT internal").fetchall()]
     print("\n表数 %d" % len(tables))
-    for t in ("daily_kline", "adjust_factor", "xdxr_event", "xdxr_calibration"):
-        n = con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-        print("  %-18s %12s 行" % (t, f"{n:,}"))
-        if t == "daily_kline" and n != 6_106_596:
+    # qfq_state 存着前复权刷新水位线：丢了会让应用每次启动都白跑一次全量重算
+    for t in ("daily_kline", "adjust_factor", "xdxr_event", "xdxr_calibration",
+              "qfq_state"):
+        n_src = src.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+        n_dst = con.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+        flag = "OK" if n_src == n_dst else "✗ 行数不一致"
+        print("  %-18s 源 %12s / 新 %12s  %s" % (t, f"{n_src:,}", f"{n_dst:,}", flag))
+        if n_src != n_dst:
             ok = False
-            print("    ✗ 行数不符")
     for sym in ("000001", "600519", "300908"):
-        r = con.execute(
+        a = src.execute(
             "SELECT trade_date, round(close,4) FROM daily_kline "
             "WHERE trim(symbol)=? ORDER BY trade_date DESC LIMIT 1", [sym]).fetchone()
-        print("  %s 最新: %s  close=%s" % (sym, r[0], r[1]))
+        b = con.execute(
+            "SELECT trade_date, round(close,4) FROM daily_kline "
+            "WHERE trim(symbol)=? ORDER BY trade_date DESC LIMIT 1", [sym]).fetchone()
+        same = a == b
+        print("  %s 源 %s/%s  新 %s/%s  %s" % (sym, a[0], a[1], b[0], b[1],
+                                              "OK" if same else "✗ 不一致"))
+        if not same:
+            ok = False
     con.close()
+    src.close()
 
     if not ok:
         print("\n校验未通过，已保留原库，新库路径:", new)
