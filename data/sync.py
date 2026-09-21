@@ -6,6 +6,14 @@
   python -m data.sync -n 5               # 同步最近 5 个交易日
   python -m data.sync -s 600036,000001   # 只同步指定股票
   python -m data.sync --since 2026-06-01 # 从指定日期起同步
+  python -m data.sync --skip-closed      # 周六/周日直接跳过（计划任务用）
+
+取数基准（2026-09-21 修复）：
+  默认与 `-n N` 路径以「该股库内最新日」为基准，而不是「今天 - N 天」的日历窗口。
+  原实现用日历窗口，导致周末/节假日把最近 N 天的旧数据整批取回，再逐字覆写
+  库里已存在（本地 gbbq 前复权）的行，并把 source 从 tdx 改成 akshare —— 实测
+  已污染 09-15~09-18 四个交易日。改用「库内最新日」后这些日期天然落在
+  `> base` 之外（空集、不写），并顺带获得自愈能力：某只股票落后多日时会一次补齐。
 """
 import pandas as pd
 import time
@@ -43,6 +51,17 @@ def _get_latest_date_for_symbol(symbol: str) -> str | None:
         return str(r[0]) if r and r[0] else None
     finally:
         conn.close()
+
+
+def is_closed_day(dt: datetime = None) -> bool:
+    """粗判「非交易日」：**只排周六/周日，不含节假日**。
+
+    全库目前没有节假日历（`ak.tool_trade_date_hist_sina` 未落表），所以节假日
+    会返回 False（被当成交易日）。此时 akshare 步骤仍会执行，但因取数基准改用
+    「该股库内最新日」而天然空集 —— 只浪费网络，不会写入任何数据。
+    """
+    dt = dt or datetime.now()
+    return dt.weekday() >= 5
 
 
 def _fetch_latest_from_akshare(symbol: str, since_date: str) -> pd.DataFrame | None:
@@ -89,8 +108,8 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
 
     参数：
         symbols:    股票代码列表，None=全部在库股票
-        n_days:     同步最近 N 个交易日
-        since_date: 从指定日期起同步（覆盖 n_days）
+        n_days:     同步最近 N 个交易日（现仅作「库内无该股数据」时的回退基准）
+        since_date: 从指定日期起同步（覆盖 n_days；显式给出时原样作为取数基准）
         progress_cb: 可选回调 fn(current, total, symbol, status)
 
     返回：
@@ -149,8 +168,15 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
                     progress_cb(i + 1, total, sym, "skip")
                 continue
 
+            # 取数基准（🔴 日历无关）：
+            #   显式 since_date → 尊重用户指定的起点（手工回填语义）；
+            #   否则用「该股库内最新日」，而不是「今天 - N 天」的日历窗口。
+            # 日历窗口会让周末/节假日把最近 N 天已存在的行整批取回并覆写，
+            # 详见模块 docstring「取数基准」。latest 为 None（库内无该股）时回退 cutoff。
+            base = since_date if since_date else (latest or cutoff)
+
             # 从 AKShare 拉取
-            df = _fetch_latest_from_akshare(sym, cutoff)
+            df = _fetch_latest_from_akshare(sym, base)
             if df is None or df.empty:
                 result["skipped"] += 1
                 if progress_cb:
@@ -237,6 +263,8 @@ def _main():
                         help="数据源（默认 akshare）")
     parser.add_argument("--tdx-path", type=str, default=None,
                         help="通达信 vipdoc 路径（仅 --source=tdx 时有效）")
+    parser.add_argument("--skip-closed", action="store_true",
+                        help="周六/周日直接跳过 akshare 步骤（计划任务用；默认关闭）")
     parser.add_argument("--backfill-qfq", action="store_true",
                         help="一次性前复权回填：拉取复权因子，本地合成前复权覆盖 daily_kline")
     parser.add_argument("--qfq-symbols", type=str, default=None,
@@ -277,6 +305,12 @@ def _main():
             print(f"错误 ({len(result['errors'])}):")
             for e in result["errors"][:5]:
                 print(f"  {e}")
+    elif args.skip_closed and is_closed_day():
+        # 非交易日（周末）不会有新 K 线，而 akshare 步骤要为 ~5,200 只各发一次
+        # HTTP 请求（纯浪费，且易被数据源限流）。--skip-closed 默认关闭，
+        # 只有计划任务路径（sync_daily.bat）会传。
+        print(f"⏸ 今天 {datetime.now():%Y-%m-%d} 是周末（非交易日），"
+              f"按 --skip-closed 跳过 akshare 步骤。")
     else:
         result = sync_daily(
             symbols, n_days=args.days, since_date=args.since,

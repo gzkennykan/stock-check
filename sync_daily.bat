@@ -1,7 +1,7 @@
 @echo off
 REM ============================================
 REM  Daily data sync for WinnerK
-REM  Usage: double-click, or Windows Task Scheduler (daily 15:30)
+REM  Usage: double-click, or Windows Task Scheduler (daily 18:00)
 REM
 REM  ENCODING: this file is deliberately GBK + CRLF.
 REM    cmd.exe decodes a .bat using the CONSOLE codepage, and a "chcp 65001"
@@ -91,8 +91,9 @@ REM     全量导入会用原始价覆盖整条复权历史。全库重灌必须走：
 REM     tools\rebuild_kline_from_tdx.py -^> build_adj_factor.py -^> materialize_qfq.py
 %PY% -m data.sync --source tdx 2>&1
 
-REM (2) 券商端没有新数据时，用 AKShare 在线补最近 3 天
-%PY% -m data.sync --source akshare -n 3 2>&1
+REM (2) 券商端没有新数据时，用 AKShare 在线补；取数基准=库内最新日（日历无关，周末自然空集）
+REM     --skip-closed：周六/周日直接跳过，省掉 5000+ 只的空转 HTTP 请求
+%PY% -m data.sync --source akshare -n 3 --skip-closed 2>&1
 
 REM (3) 前复权增量刷新 —— 必须在 (1)(2) 之后
 REM     daily_kline 存的是前复权价，而前复权以「最新」为锚：某只股票一旦发生
