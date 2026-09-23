@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 
 from .database import (
     get_connection, _table_exists, load_ml_factor_cache, save_ml_factor_cache,
+    get_latest_trading_date,
 )
 
 
@@ -335,7 +336,7 @@ def compute_factor_ic(
 # ══════════════════════════════════════════════════════════
 
 def build_as_of_dates(n_periods: int = 6, step: int = 20,
-                      end_date: str = None) -> list[str]:
+                      end_date: str = None, skip_recent: int = 0) -> list[str]:
     """
     从 end_date（默认库内最新交易日）往前，按 step 个交易日的等间隔取 n_periods 个
     as_of 日期，供 compute_factor_ic_series 做多期 IC 汇总。
@@ -344,6 +345,9 @@ def build_as_of_dates(n_periods: int = 6, step: int = 20,
         n_periods: 取多少个 as_of 日期（如 3/6/12）
         step:      相邻 as_of 日期间隔的交易日数（默认 20）
         end_date:  终点日期，None=最新交易日
+        skip_recent: 在步进之前，先丢弃最新的 skip_recent 个交易日。
+                     若需要 T+N 前向收益，应传入 skip_recent >= N，否则最新的那些
+                     as_of 日期将因缺少后续 N 个交易日的数据而对该期限静默无贡献。
 
     返回:
         list[str]，按升序排列的 'YYYY-MM-DD'；不足 n_periods 个时返回实际能取到的数量。
@@ -362,8 +366,9 @@ def build_as_of_dates(n_periods: int = 6, step: int = 20,
         ).df()["trade_date"].tolist()
         if not dates:
             return []
-        # dates 降序（最新在前），每隔 step 取一个，最多取 n_periods 个
-        chosen = dates[::step][:n_periods]
+        # dates 降序（最新在前）；先丢弃最新的 skip_recent 个，再按 step 步进取 n_periods 个
+        pool = dates[skip_recent:]
+        chosen = pool[::step][:n_periods]
         chosen = chosen[::-1]  # 转升序
         return [str(d)[:10] for d in chosen]
     finally:

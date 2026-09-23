@@ -88,7 +88,10 @@ def render():
             )
             if st.button("计算 IC 序列", key="ml_ic_series_go", type="primary"):
                 with st.spinner(f"计算多期因子 IC（{n_periods} 个 as_of 日期 × 全市场因子）..."):
-                    as_of = build_as_of_dates(n_periods=n_periods, step=20)
+                    # skip_recent=最长前向周期：先丢弃最新若干交易日再步进，
+                    # 否则最新 as_of 日期缺少未来行情、对最长周期结构性饿死。
+                    max_p = max(forward_days) if forward_days else 0
+                    as_of = build_as_of_dates(n_periods=n_periods, step=20, skip_recent=max_p)
                     ic_df = compute_factor_ic_series(
                         as_of_dates=as_of, forward_periods=forward_days,
                         factor_cols=factor_cols)

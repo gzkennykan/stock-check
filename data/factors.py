@@ -10,6 +10,22 @@ from .neutralize import neutralize_score, neutralize_series
 # 因子结果缓存 TTL（秒）：各因子只依赖 end_date，结果按日缓存避免每次交互全表重扫。
 _FACTOR_TTL = 1800
 
+# 综合分「子分」注册表：key = compute_composite_ranking 的 weights 键，value = 输出列名
+COMPOSITE_SUBSCORES = {
+    "momentum":   "mom_score",
+    "volatility": "vol_score",
+    "volume":     "vol_score_raw",
+    "trend":      "trend_score",
+    "drawdown":   "dd_score",
+}
+# 当前手拍的默认权重（唯一真相源）
+COMPOSITE_DEFAULT_WEIGHTS = {
+    "momentum": 0.30, "volatility": 0.15, "volume": 0.20,
+    "trend": 0.20, "drawdown": 0.15,
+}
+# 显著性的 t 统计量阈值（|t| >= MIN_SIGNIF_T 才算统计显著）；不要硬编码 2，统一引用本常量。
+MIN_SIGNIF_T = 2.0
+
 
 def _cached_factor(name: str, end_date: str, fn):
     """按日期缓存单个因子结果（5 个因子只依赖 end_date，权重影响的是下游线性合并）。"""
@@ -274,13 +290,7 @@ def compute_composite_ranking(
             return pd.DataFrame()
 
     if weights is None:
-        weights = {
-            "momentum": 0.30,
-            "volatility": 0.15,
-            "volume": 0.20,
-            "trend": 0.20,
-            "drawdown": 0.15,
-        }
+        weights = dict(COMPOSITE_DEFAULT_WEIGHTS)
 
     # 各因子只依赖 end_date，按日缓存（改权重不会触发重扫，只做 ~5200 行加权合并）
     mom = _cached_factor("momentum", end_date, lambda: compute_momentum(end_date))
@@ -362,6 +372,319 @@ def compute_composite_ranking(
     ]
     out_cols = [c for c in out_cols if c in merged.columns]
     return merged[out_cols].reset_index(drop=True)
+
+
+def compute_composite_ic_series(
+    as_of_dates: list[str],
+    forward_periods: tuple = (1, 5, 20),
+    min_cross_section: int = 100,
+) -> pd.DataFrame:
+    """
+    综合分「子分」多周期 IC 时间序列 —— 验证「综合分到底有没有用、哪个子分在扛信号」的真正入口。
+
+    流程（as_of_dates 升序）：
+      1) 对每个 as_of 日期调一次 compute_composite_ranking(end_date=d)，point-in-time 拿到该日的
+         5 个子分（mom_score / vol_score / vol_score_raw / trend_score / dd_score）与 composite；
+         若 cr 为空或 len(cr) < min_cross_section，则整日跳过，不计入 n_dates。
+      2) 对每个前向周期 p，用「一条 SQL + LEAD 窗口」取该日期之后第 p 个交易日的收盘价，
+         前向收益 = close[D+p]/close[D] - 1（起点为 as_of 当日收盘价，非 D+1，与 compute_factor_ic_series
+         保持一致的口径）；daily_kline 存的是前复权(qfq)价，这里正是想要的前复权口径。
+      3) 对每个目标（5 个子分列 + composite），逐日期算横截面 Pearson IC 与 Spearman RankIC；
+         仅当该 (目标, 期) 的有效样本 mask.sum() >= min_cross_section 且非恒数列（nunique>=2）才计入。
+      4) 沿时间轴汇总：mean IC、mean RankIC、IC_IR = mean_t/std_t（std 用 ddof=1，n>=2 才有）、
+         IC_win_rate = IC_t>0 的占比、n_dates = 该目标在 win_period 上实际参与汇总的日期数。
+
+    注意（与既有 compute_factor_ic_series 的对齐）：n_dates 单列报告的是
+    win_period（forward_periods 中含 5 则取 5，否则取首个周期）的日期计数，
+    因为 DataFrame 不能有重复列名，而「每目标/每期」的 IC 计数天然不同（最新日期的 p=20 往往没有
+    未来数据，只贡献给更短的周期）。若要逐期日期计数，请改用 IC_{p}d 等序列的列组合自行判断。
+
+    返回:
+        DataFrame，一个目标一行（顺序：COMPOSITE_SUBSCORES 声明的 5 个子分，最后 composite），列含：
+          因子, 列名,
+          IC_{p}d, RankIC_{p}d, IC_IR_{p}d, IC_win_rate_{p}d  (每期一组, p in forward_periods)
+          n_dates   (win_period 的日期计数)
+        `因子` = 注册表 key（momentum/volatility/volume/trend/drawdown）或 "composite"；
+        `列名` = 对应输出列名（composite 行则为 "composite"）。
+        若无任何日期存活，返回 EMPTY DataFrame。
+    """
+    if not as_of_dates:
+        return pd.DataFrame()
+
+    periods = list(forward_periods)
+    sub_targets = list(COMPOSITE_SUBSCORES.items())  # [(key, col), ...] 保持注册表顺序
+    targets = sub_targets + [("composite", "composite")]
+
+    # 聚合容器：accum[(target_key, period)] = {"ic": [...], "ric": [...]}
+    accum = {(key, p): {"ic": [], "ric": []} for key, _ in targets for p in periods}
+
+    conn = get_connection(read_only=True)
+    try:
+        for d in as_of_dates:
+            cr = compute_composite_ranking(end_date=d)
+            if cr is None or cr.empty or len(cr) < min_cross_section:
+                continue  # 整日样本不足，直接跳过整日，不计入 n_dates
+
+            # 每个 (date, period) 一条 LEAD SQL，复用 ml_factors 已验证的模式
+            fwd_map: dict = {}
+            for p in periods:
+                r = conn.execute(f"""
+                    WITH base AS (
+                        SELECT symbol, trade_date, close,
+                            LEAD(close, {int(p)}) OVER (
+                                PARTITION BY symbol ORDER BY trade_date
+                            ) AS fwd_close
+                        FROM daily_kline
+                        WHERE trade_date >= ?
+                    )
+                    SELECT symbol, close, fwd_close
+                    FROM base
+                    WHERE trade_date = ?
+                """, [d, d]).df()
+                if r.empty:
+                    fwd_map[p] = pd.Series(np.nan, index=cr["symbol"].values)
+                else:
+                    r["fwd_ret"] = (r["fwd_close"] / r["close"] - 1) * 100
+                    fwd_map[p] = r.set_index("symbol")["fwd_ret"]
+
+            sym_idx = cr["symbol"].values
+            for key, col in targets:
+                if col not in cr.columns:
+                    continue
+                vals = pd.to_numeric(cr[col], errors="coerce").reset_index(drop=True)
+                for p in periods:
+                    fwd = fwd_map[p].reindex(sym_idx).reset_index(drop=True)
+                    mask = vals.notna() & fwd.notna()
+                    if mask.sum() < min_cross_section:
+                        continue  # 该 (目标, 期) 本日不计入（含最新日期 p 尚无未来数据的情况）
+                    if vals[mask].nunique() < 2:
+                        continue  # 常数/零方差列：corr 为 NaN，会污染均值
+                    ic = vals[mask].corr(fwd[mask])
+                    ric = vals[mask].rank().corr(fwd[mask].rank())
+                    if pd.isna(ic) or pd.isna(ric):
+                        continue
+                    accum[(key, p)]["ic"].append(float(ic))
+                    accum[(key, p)]["ric"].append(float(ric))
+    finally:
+        conn.close()
+
+    if not any(accum[(key, p)]["ic"] for key, _ in targets for p in periods):
+        return pd.DataFrame()
+
+    # 2) 沿时间轴汇总
+    win_period = 5 if 5 in periods else periods[0]
+    rows = []
+    for key, col in targets:
+        row = {"因子": key, "列名": col}
+        for p in periods:
+            ic_list = accum[(key, p)]["ic"]
+            ric_list = accum[(key, p)]["ric"]
+            n = len(ic_list)
+            row[f"IC_{p}d"] = round(float(np.mean(ic_list)), 4) if n >= 1 else None
+            row[f"RankIC_{p}d"] = round(float(np.mean(ric_list)), 4) if n >= 1 else None
+            if n >= 2:
+                mean_t = float(np.mean(ic_list))
+                std_t = float(np.std(ic_list, ddof=1))
+                row[f"IC_IR_{p}d"] = round(mean_t / std_t, 4) if std_t > 0 else None
+            else:
+                row[f"IC_IR_{p}d"] = None
+            row[f"IC_win_rate_{p}d"] = (
+                round(float(np.mean([1 if v > 0 else 0 for v in ic_list])), 4)
+                if n >= 1 else None
+            )
+            # 以下为「显著性」附加列（不影响既有列）
+            row[f"IC_std_{p}d"] = (
+                round(float(np.std(ic_list, ddof=1)), 4) if n >= 2 else None
+            )
+            row[f"IC_median_{p}d"] = (
+                round(float(np.median(ic_list)), 4) if n >= 1 else None
+            )
+            if n >= 2:
+                std_t = float(np.std(ic_list, ddof=1))
+                row[f"IC_t_{p}d"] = (
+                    round(float(np.mean(ic_list) / std_t * np.sqrt(n)), 4)
+                    if std_t > 0 else None
+                )
+            else:
+                row[f"IC_t_{p}d"] = None
+            row[f"n_dates_{p}d"] = n
+        row["n_dates"] = len(accum[(key, win_period)]["ic"])
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def suggest_weights_from_ic(
+    ic_df: pd.DataFrame,
+    period: int = 5,
+    metric: str = "IC_IR",
+    cap: float = 0.5,
+    min_dates: int = 3,
+) -> pd.DataFrame:
+    """
+    把 compute_composite_ic_series 测出的 IC 证据，转成「可辩护」的权重建议；并用显著性门限
+    (MIN_SIGNIF_T) 显式区分「噪声」与「真信号」，避免在小样本上过拟合。
+
+    纯函数，不碰数据库。流程：
+      - 取值列 = f"{metric}_{period}d"；若该列不在 ic_df 中 → 抛 ValueError（列出可用列）。
+      - t 统计量：优先取 `IC_t_{period}d` 列；若该列缺失，由 `IC_IR_{period}d * sqrt(max(n_dates,1))`
+        推导；两者皆不可用则 t=NaN，且**绝不**声称显著。
+      - 只看 5 个子分行（排除 composite 行）。逐行分类（样本不足 优先于一切）：
+          样本不足      当 n_dates < min_dates 或 指标值 NaN；
+          正向(显著)    指标值 > 0 且 |t| >= MIN_SIGNIF_T；
+          正向(不显著)  指标值 > 0 且 |t| <  MIN_SIGNIF_T；
+          反向(显著)    指标值 <= 0 且 |t| >= MIN_SIGNIF_T；
+          反向(不显著)  指标值 <= 0 且 |t| <  MIN_SIGNIF_T。
+      - `建议权重`（保持原 IC 加权口径，与显著性无关）：仅把「正向」指标值归一化到和 1.0，
+        非正向行记 0；再施加 cap（先 clip 再整体 renormalize 一次，仍超上限则写在 说明 里）。
+        这是「如果你非要拟合这 7 个噪声点」会得到的数，不主张据此行动。
+      - `稳健建议权重`（要据此行动的数），确定性规则：
+          sig_pos = 方向==正向(显著) 的行；sig_neg = 方向==反向(显著) 的行。
+          若两者皆无（无任何显著证据）：稳健建议权重_i = 当前权重_i，归一化到和 1.0
+            —— 维持现状，不凭无证据重定权；每行 说明 写明证据不足以据此重定权。
+          若至少一个存在：证据系数 k_i =
+             正向(显著) -> |t_i| / MIN_SIGNIF_T   (>=1，越显著放大越多)
+             反向(显著) -> 0.0                     (显著为负则剔除该子分权重)
+             其余(不显著/样本不足) -> 1.0          (维持现状权重)
+          然后 w_i = 当前权重_i * k_i，归一化到和 1.0。
+          退化情形（全部为反向(显著)，分母=0）：同样维持现状并说明。
+        两支都从「当前权重」派生，故未获证据支撑的子分永远不会被噪声悄悄重定权。
+      - `显著性` ∈ {显著(|t|>=2), 不显著(|t|<2), 样本不足}；`t统计量` = t（4 位小数）。
+      - 小样本警示：n_dates < 20 时，每行 说明 追加「仅 N 期样本，…IC 不显著/样本偏少，不足以据此重定权」。
+      - `等权参考` = 1/5，作为高噪声时的稳健基线对照。
+
+    返回:
+        DataFrame，一个子分一行，列序：
+        子分, 列名, {metric}_{period}d, 方向, 显著性, t统计量, 建议权重, 稳健建议权重,
+        等权参考, 当前权重, 差值(建议-当前), 说明, 差值(稳健-当前)
+        `当前权重` 来自 COMPOSITE_DEFAULT_WEIGHTS。
+    """
+    value_col = f"{metric}_{period}d"
+    if value_col not in ic_df.columns:
+        avail = [c for c in ic_df.columns]
+        raise ValueError(f"ic_df 缺少必需的列 {value_col!r}；可用列：{avail}")
+
+    t_col = f"IC_t_{period}d"
+    ir_col = f"IC_IR_{period}d"
+
+    sub_keys = list(COMPOSITE_SUBSCORES.keys())
+    rows_src = ic_df[ic_df["因子"].isin(sub_keys)]
+    out_cols = [
+        "子分", "列名", value_col, "方向", "显著性", "t统计量",
+        "建议权重", "稳健建议权重", "等权参考", "当前权重",
+        "差值(建议-当前)", "说明", "差值(稳健-当前)",
+    ]
+    if rows_src.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    eq = 1.0 / len(sub_keys)
+    recs = []
+    for _, r in rows_src.iterrows():
+        key = r["因子"]
+        col = r["列名"]
+        val = r[value_col]
+        nd = r.get("n_dates", 0)
+        cur = float(COMPOSITE_DEFAULT_WEIGHTS[key])
+
+        # t 统计量：优先 IC_t 列，否则由 IC_IR*sqrt(n) 推导；都不可用则 NaN（绝不显著）
+        t = np.nan
+        if t_col in ic_df.columns and not pd.isna(r.get(t_col)):
+            t = float(r[t_col])
+        elif ir_col in ic_df.columns and not pd.isna(r.get(ir_col)):
+            t = float(r[ir_col]) * np.sqrt(max(float(nd), 1.0))
+
+        insufficient = (pd.isna(nd) or float(nd) < min_dates) or pd.isna(val)
+        rec = {
+            "子分": key, "列名": col,
+            value_col: (None if pd.isna(val) else float(val)),
+            "当前权重": cur, "等权参考": eq,
+            "_val": None, "_t": t, "_nd": float(nd), "建议权重": 0.0,
+        }
+        if insufficient:
+            rec["方向"] = "样本不足"
+            rec["显著性"] = "样本不足"
+            if (not pd.isna(nd)) and float(nd) < min_dates:
+                rec["说明"] = f"仅 {int(nd)} 期样本，结论不可靠"
+            else:
+                rec["说明"] = "指标缺失（NaN），无法评估"
+        elif float(val) > 0:
+            if (not pd.isna(t)) and abs(t) >= MIN_SIGNIF_T:
+                rec["方向"] = "正向(显著)"; rec["显著性"] = "显著(|t|>=2)"
+            else:
+                rec["方向"] = "正向(不显著)"; rec["显著性"] = "不显著(|t|<2)"
+            rec["_val"] = float(val)
+            rec["说明"] = ""
+        else:
+            if (not pd.isna(t)) and abs(t) >= MIN_SIGNIF_T:
+                rec["方向"] = "反向(显著)"; rec["显著性"] = "显著(|t|>=2)"
+            else:
+                rec["方向"] = "反向(不显著)"; rec["显著性"] = "不显著(|t|<2)"
+            rec["说明"] = f"{metric} 为负（方向无效），当前正向加权方向存疑，考虑取反或剔除"
+        recs.append(rec)
+
+    # 建议权重（naive IC 加权，保持原逻辑，与显著性无关）
+    positives = [r for r in recs if r["_val"] is not None]
+    if positives:
+        total = sum(r["_val"] for r in positives)
+        for r in positives:
+            r["_raw_w"] = r["_val"] / total  # 和为 1.0
+        for r in positives:
+            r["_clipped_w"] = min(r["_raw_w"], cap)
+        s = sum(r["_clipped_w"] for r in positives)
+        for r in positives:
+            w = r["_clipped_w"] / s
+            r["建议权重"] = w
+            if w > cap + 1e-12:
+                r["说明"] = f"被 cap={cap} 截断（仍超上限）"
+            else:
+                r["说明"] = "正向有效，按证据加权"
+            r["差值(建议-当前)"] = round(w - r["当前权重"], 6)
+
+    # 稳健建议权重（显著性驱动）
+    sig_pos = [r for r in recs if r["方向"] == "正向(显著)"]
+    sig_neg = [r for r in recs if r["方向"] == "反向(显著)"]
+    if not sig_pos and not sig_neg:
+        norm = sum(r["当前权重"] for r in recs)
+        for r in recs:
+            r["稳健建议权重"] = r["当前权重"] / norm
+            if "证据不足" not in r["说明"]:
+                r["说明"] = "证据不足：无可靠正向信号，无法给出权重建议"
+    else:
+        for r in recs:
+            if r["方向"] == "正向(显著)":
+                k = abs(r["_t"]) / MIN_SIGNIF_T  # >= 1
+            elif r["方向"] == "反向(显著)":
+                k = 0.0
+            else:
+                k = 1.0
+            r["_k"] = k
+        s = sum(r["当前权重"] * r["_k"] for r in recs)
+        if s <= 1e-15:  # 全部反向(显著) 等退化：无处可加权，维持现状
+            norm = sum(r["当前权重"] for r in recs)
+            for r in recs:
+                r["稳健建议权重"] = r["当前权重"] / norm
+                if "证据不足" not in r["说明"]:
+                    r["说明"] = "证据不足：全部子分显著为负，无法据此正向重定权"
+        else:
+            for r in recs:
+                r["稳健建议权重"] = (r["当前权重"] * r["_k"]) / s
+
+    # 终态：t统计量、差值列、小样本警示
+    for r in recs:
+        r["t统计量"] = (round(float(r["_t"]), 4) if not pd.isna(r["_t"]) else None)
+        r["差值(建议-当前)"] = round(r["建议权重"] - r["当前权重"], 6)
+        r["差值(稳健-当前)"] = round(r["稳健建议权重"] - r["当前权重"], 6)
+        nd = r["_nd"]
+        if nd < 20:
+            if (not pd.isna(r["_t"])) and abs(r["_t"]) >= MIN_SIGNIF_T:
+                caveat = f"仅 {int(nd)} 期样本（<20），|t|={abs(r['_t']):.2f}>=2 但样本偏少，结论仍偏弱"
+            else:
+                caveat = f"仅 {int(nd)} 期样本，|t|={abs(r['_t']):.2f}<{MIN_SIGNIF_T:.0f}，IC 不显著，不足以据此重定权"
+            if "期样本" not in r["说明"]:
+                r["说明"] = (r["说明"] + "；" if r["说明"] else "") + caveat
+
+    out = pd.DataFrame([{k: r.get(k) for k in out_cols} for r in recs])
+    return out
 
 
 def compute_upside_score(df: pd.DataFrame) -> pd.Series:
