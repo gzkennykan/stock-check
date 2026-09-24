@@ -100,8 +100,9 @@ def render():
 
     r2c1, r2c2, r2c3, r2c4, r2c5 = st.columns(5)
     with r2c1:
-        sharpe = metrics.get("sharpe", 0)
-        st.metric("Sharpe 比率", f"{sharpe:.2f}", help=">1=良好, >2=优秀, >3=极佳")
+        sharpe = metrics.get("sharpe")
+        st.metric("Sharpe 比率", f"{sharpe:.2f}" if sharpe is not None else "N/A",
+                  help=">1=良好, >2=优秀, >3=极佳")
     with r2c2:
         calmar = metrics.get("calmar", 0)
         st.metric("Calmar 比率", f"{calmar:.2f}", help="年化收益÷最大回撤，越高越好")

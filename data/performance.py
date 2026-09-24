@@ -13,6 +13,9 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 
+from config import RISK_FREE_RATE
+from analysis.metrics import compute_sharpe, rolling_sharpe_series
+
 
 # ══════════════════════════════════════════════════════════
 # 从 backtrader Cerebro 提取数据
@@ -117,7 +120,7 @@ def compute_metrics(
     daily_returns: pd.Series = None,
     trades: list = None,
     benchmark_returns: pd.Series = None,
-    risk_free_rate: float = 0.03,
+    risk_free_rate: float = RISK_FREE_RATE,
 ) -> dict:
     """
     从权益曲线和交易记录计算全套绩效指标。
@@ -177,7 +180,8 @@ def compute_metrics(
     # ── 风险调整收益 ──
     daily_rf = risk_free_rate / 252
     excess_mean = daily_returns.mean() - daily_rf
-    sharpe = excess_mean / daily_returns.std() * np.sqrt(252) if daily_returns.std() > 0 else 0
+    sharpe = compute_sharpe(daily_returns.values, rf=risk_free_rate, ddof=1)
+    sharpe = sharpe if sharpe is not None else 0
     calmar = cagr / abs(max_dd) if max_dd != 0 else 0
     sortino = excess_mean / (downside_std / np.sqrt(252)) if downside_std > 0 else 0
 
@@ -218,8 +222,10 @@ def compute_metrics(
         avg_bars = sum(bars_list) / len(bars_list) if bars_list else 0
 
     # ── 月度正收益比例 ──
-    monthly = _compute_monthly_returns(equity)
-    n_months_positive = int((monthly["return"] > 0).sum()) if not monthly.empty else 0
+    # 用扁平日度序列统计（透视表 _compute_monthly_returns 也是由它派生，二者同源不漂移）。
+    # 旧写法 monthly["return"] 会 KeyError：透视表列名是 'N月'/'年度收益%'，无 'return'。
+    mrs = _monthly_return_series(equity)
+    n_months_positive = int((mrs > 0).sum())
 
     return {
         "total_return": round(total_return * 100, 2),
@@ -246,16 +252,36 @@ def compute_metrics(
     }
 
 
-def _compute_monthly_returns(equity: pd.Series) -> pd.DataFrame:
-    """计算月度收益表"""
+def _monthly_return_series(equity: pd.Series) -> pd.Series:
+    """各月末收益（%）；首月无前值故被丢弃。
+
+    与 ``_compute_monthly_returns`` 的透视表**同源**——透视表亦由本函数派生，
+    保证「透视表」与「统计类用途（如正收益月数）」永不漂移。
+
+    返回：index=月末 Timestamp、values=当月收益率(%) 的 Series；
+          数据不足（<2 个有效月末）时返回空 float Series。
+    """
     if len(equity) < 2:
-        return pd.DataFrame()
+        return pd.Series(dtype=float)
 
     monthly = equity.resample("ME").last().dropna()
     if len(monthly) < 2:
+        return pd.Series(dtype=float)
+
+    return monthly.pct_change().dropna() * 100
+
+
+def _compute_monthly_returns(equity: pd.Series) -> pd.DataFrame:
+    """计算月度收益表（year × month 透视表）。
+
+    ⚠️ 返回形状/列名契约（``tabs/tab_performance.py`` 月度热力图依赖，勿改）：
+        列 = ['N月' ... , '年度收益%']（**无 'return' 列**）；缺失月份填 '—'；
+        无可统计月份时返回空 DataFrame。
+    """
+    monthly_ret = _monthly_return_series(equity)
+    if monthly_ret.empty:
         return pd.DataFrame()
 
-    monthly_ret = monthly.pct_change().dropna() * 100
     months = []
     for dt, ret in monthly_ret.items():
         months.append({
@@ -294,7 +320,8 @@ def compute_rolling_metrics(
 
     rolling_ret = daily.rolling(window).mean() * 252
     rolling_vol = daily.rolling(window).std() * np.sqrt(252)
-    rolling_sharpe = rolling_ret / rolling_vol
+    # 滚动夏普与总夏普同口径（扣 rf, ddof=1），逐窗调公共入口
+    rolling_sharpe = rolling_sharpe_series(daily, window=window, rf=RISK_FREE_RATE, ddof=1)
 
     cummax = equity.rolling(window).max()
     rolling_dd = (equity - cummax) / cummax

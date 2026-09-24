@@ -6,7 +6,8 @@ import pandas as pd
 from dataclasses import dataclass
 
 from .engine import run_backtest
-from config import INITIAL_CASH
+from analysis.metrics import compute_sharpe
+from config import INITIAL_CASH, RISK_FREE_RATE
 
 
 @dataclass
@@ -190,8 +191,8 @@ def run_portfolio_backtest(
     sharpe = None
     annual_vol = 0.0
     if len(daily_rets) > 1 and daily_rets.std() > 0:
-        sharpe = float(daily_rets.mean() / daily_rets.std() * np.sqrt(252))
-        annual_vol = float(daily_rets.std() * np.sqrt(252))
+        sharpe = compute_sharpe(daily_rets.values, rf=RISK_FREE_RATE, ddof=1)
+        annual_vol = float(daily_rets.std() * np.sqrt(252))   # 仍 ddof=1，未被牵连
 
     # 最大回撤
     rolling_max = combined_equity.cummax()

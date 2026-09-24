@@ -5,7 +5,8 @@ import backtrader as bt
 import pandas as pd
 from datetime import datetime
 
-from config import INITIAL_CASH
+from config import INITIAL_CASH, RISK_FREE_RATE
+from analysis.metrics import compute_sharpe
 from .broker import set_a_share_broker
 
 
@@ -26,8 +27,8 @@ class CerebroBuilder:
         self.cerebro.addstrategy(strategy_cls, **params)
 
     def add_analyzers(self) -> None:
-        self.cerebro.addanalyzer(bt.analyzers.SharpeRatio, _name="sharpe",
-                                 timeframe=bt.TimeFrame.Days, annualize=True)
+        # 夏普比率不再用 bt.analyzers.SharpeRatio（口径与本库不统一）；
+        # 改由公共函数 compute_sharpe 从 TimeReturn 日收益序列统一计算。
         self.cerebro.addanalyzer(bt.analyzers.DrawDown, _name="drawdown")
         self.cerebro.addanalyzer(bt.analyzers.TradeAnalyzer, _name="trades")
         self.cerebro.addanalyzer(bt.analyzers.TimeReturn, _name="returns",
@@ -36,6 +37,24 @@ class CerebroBuilder:
     def build(self) -> bt.Cerebro:
         self.add_analyzers()
         return self.cerebro
+
+
+def _strategy_returns(strat) -> list[float]:
+    """从策略的 TimeReturn 分析器提取纯净日收益序列（list[float]）。
+
+    ``TimeReturn.get_analysis()`` 返回 ``AutoOrderedDict``（``OrderedDict`` 子类），
+    其 ``values()`` 即逐日收益；取不到时返回空列表，绝不抛异常。
+    """
+    rets = _safe_analyzer(strat, "returns") or {}
+    try:
+        return [float(v) for v in rets.values()]
+    except Exception:
+        return []
+
+
+def _strategy_sharpe(strat) -> float | None:
+    """用公共入口计算策略夏普（单一口径，替代已停用的 backtrader 分析器）。"""
+    return compute_sharpe(_strategy_returns(strat), rf=RISK_FREE_RATE, ddof=1)
 
 
 def run_backtest(strategy_cls, df: pd.DataFrame, strategy_params: dict | None = None,
@@ -76,7 +95,7 @@ def run_backtest(strategy_cls, df: pd.DataFrame, strategy_params: dict | None = 
         "start_value": start_val,
         "end_value": end_val,
         "total_return": (end_val / start_val) - 1,
-        "sharpe": _safe_analyzer(strat, "sharpe", "sharperatio"),
+        "sharpe": _strategy_sharpe(strat),
         "drawdown": _safe_analyzer(strat, "drawdown"),
         "trades": _safe_analyzer(strat, "trades"),
         "returns": _safe_analyzer(strat, "returns"),

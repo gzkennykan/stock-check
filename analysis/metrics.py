@@ -5,6 +5,61 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from config import RISK_FREE_RATE, TRADING_DAYS_PER_YEAR
+
+# 零波动判据容差。⚠️ 绝不能用 ``sd == 0`` 判零波动：``np.std`` 对等值序列因浮点
+# 累加误差会得到 ~1e-18（如 [0.01]*10 → sd≈1.8e-18），判据被击穿 → 除以近零数 →
+# 天文数字夏普（[0.01]*10 曾返回 8.58e16）。日频收益的 sd 量级在 1e-3~1e-1，
+# 1e-12 远低于任何真实波动率，不会误杀真实数据。
+_ZERO_VOL_TOL = 1e-12
+
+
+def compute_sharpe(returns, rf: float | None = None,
+                   periods: int | None = None, ddof: int = 1) -> float | None:
+    """夏普比率单一入口。rf 年化→日按算术折算；ddof 默认 1（样本）。
+
+    口径（全库唯一）::
+
+        SR = ( mean(r) − rf/periods ) / std(r, ddof=ddof) × sqrt(periods)
+
+    参数:
+        returns: 日收益序列（list / np.ndarray / pd.Series 均可）。
+        rf: 年化无风险利率；None -> ``config.RISK_FREE_RATE``。
+        periods: 年化周期数（交易日数）；None -> ``config.TRADING_DAYS_PER_YEAR``。
+        ddof: 标准差自由度；默认 1（样本标准差）。
+
+    返回:
+        夏普比率；样本不足（<2）或零波动时返回 ``None``（由消费方显示 N/A）。
+    """
+    rf = RISK_FREE_RATE if rf is None else rf
+    periods = TRADING_DAYS_PER_YEAR if periods is None else periods
+    arr = np.asarray(returns, dtype=float)
+    arr = arr[~np.isnan(arr)]
+    if arr.size < 2:
+        return None
+    sd = arr.std(ddof=ddof)
+    # 用容差而非 ``sd == 0``（见 _ZERO_VOL_TOL 说明：浮点噪声会击穿 == 判据）
+    if not np.isfinite(sd) or sd < _ZERO_VOL_TOL:
+        return None
+    return float((arr.mean() - rf / periods) / sd * np.sqrt(periods))
+
+
+def rolling_sharpe_series(returns, window: int = 60,
+                          rf: float | None = None, ddof: int = 1):
+    """滚动夏普：逐窗调 compute_sharpe，保证与总夏普同口径。
+
+    参数:
+        returns: 日收益 ``pd.Series``（带 DatetimeIndex）。
+        window: 滚动窗口长度（交易日）。
+        rf: 年化无风险利率；None -> ``config.RISK_FREE_RATE``。
+        ddof: 标准差自由度；默认 1。
+
+    返回:
+        与原索引对齐的滚动夏普 ``pd.Series``（窗口内样本不足或零波动时为 NaN）。
+    """
+    return returns.rolling(window).apply(
+        lambda w: compute_sharpe(w, rf=rf, ddof=ddof), raw=True)
+
 
 @dataclass
 class MetricsResult:
@@ -58,15 +113,12 @@ def compute_metrics(returns: list[float] | None,
     else:
         annual_ret = total_return
 
-    # 夏普比率
+    # 夏普比率（统一走公共入口 compute_sharpe，默认口径 rf=config.RISK_FREE_RATE, ddof=1）
     daily_returns = None
     if returns and len(returns) > 1:
         arr = np.array(returns)
-        if arr.std() != 0:
-            sharpe = float(arr.mean() / arr.std() * np.sqrt(252))
-        else:
-            sharpe = None
         daily_returns = arr
+        sharpe = compute_sharpe(arr, ddof=1)
     else:
         sharpe = None
 
@@ -77,8 +129,10 @@ def compute_metrics(returns: list[float] | None,
         max_dd, max_dd_duration = 0.0, 0
 
     # 年化波动率
+    # ddof=1（样本标准差）：与 data/performance.py(:159 pandas .std 默认 1)、
+    # backtest/portfolio.py 对齐，避免同一策略在 Tab1 与绩效页屏幕末位不一致。
     if daily_returns is not None and len(daily_returns) > 1:
-        annual_vol = float(daily_returns.std() * np.sqrt(252))
+        annual_vol = float(daily_returns.std(ddof=1) * np.sqrt(252))
     else:
         annual_vol = 0.0
 

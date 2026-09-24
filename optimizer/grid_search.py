@@ -4,7 +4,9 @@
 import backtrader as bt
 import pandas as pd
 
-from backtest.engine import CerebroBuilder
+from backtest.engine import CerebroBuilder, _strategy_returns
+from analysis.metrics import compute_sharpe
+from config import RISK_FREE_RATE
 
 
 def grid_search(strategy_cls, df: pd.DataFrame, param_grid: dict[str, list]) -> pd.DataFrame:
@@ -107,9 +109,13 @@ def optuna_search(strategy_cls, df: pd.DataFrame, param_ranges: dict,
 
 
 def _get_sharpe(strat):
-    """从策略实例获取夏普比率"""
+    """从策略实例获取夏普比率（走 backtest.engine 公共口径）。
+
+    刻意不 import ``backtest_utils`` —— 后者顶部 import streamlit，
+    会把 UI 依赖拖进纯 CLI 优化路径。异常时返回 ``None``（保持原兜底行为）。
+    """
     try:
-        return strat.analyzers.sharpe.get_analysis().get("sharperatio")
+        return compute_sharpe(_strategy_returns(strat), rf=RISK_FREE_RATE, ddof=1)
     except Exception:
         return None
 

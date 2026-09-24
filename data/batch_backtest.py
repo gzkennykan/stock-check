@@ -49,11 +49,8 @@ def run_sector_backtest(
             end_val = result.get("end_value", start_val)
             total_ret = (end_val / start_val - 1) if start_val > 0 else 0
 
-            # 提取夏普和回撤
-            try:
-                sharpe = strat.analyzers.sharpe.get_analysis().get("sharperatio") or 0
-            except Exception:
-                sharpe = 0
+            # 夏普直接用引擎统一值（run_backtest 已走公共口径），不再直读 analyzer
+            sharpe = result.get("sharpe") or 0
 
             try:
                 dd_info = strat.analyzers.drawdown.get_analysis().get("max", {})

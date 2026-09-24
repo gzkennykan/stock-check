@@ -6,10 +6,10 @@ import inspect
 import streamlit as st
 import pandas as pd
 from data.fetcher import fetch_data, fetch_benchmark
-from backtest.engine import run_backtest
-from analysis.metrics import compute_metrics, compute_benchmark_metrics
+from backtest.engine import run_backtest, _strategy_returns
+from analysis.metrics import compute_metrics, compute_benchmark_metrics, compute_sharpe
 from config import (INITIAL_CASH, DEFAULT_BENCHMARK, COST_PROFILES, DEFAULT_COST_PROFILE,
-                    BENCHMARK_INDEXES)
+                    BENCHMARK_INDEXES, RISK_FREE_RATE)
 from ui.theme import WARN
 
 
@@ -339,10 +339,8 @@ def optuna_objective(trial, strategy_cls, df, param_configs: list[dict], target:
     start_val = 1000000.0
     total_ret = (end_val / start_val) - 1
 
-    try:
-        sharpe = strat.analyzers.sharpe.get_analysis().get("sharperatio") or 0
-    except Exception:
-        sharpe = 0
+    # 夏普走公共入口（单一口径），替代已停用的 backtrader SharpeRatio 分析器
+    sharpe = compute_sharpe(_strategy_returns(strat), rf=RISK_FREE_RATE, ddof=1) or 0
 
     try:
         dd = strat.analyzers.drawdown.get_analysis().get("max", {}).get("drawdown", 0)
