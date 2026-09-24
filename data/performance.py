@@ -14,7 +14,11 @@ import pandas as pd
 from datetime import datetime
 
 from config import RISK_FREE_RATE
-from analysis.metrics import compute_sharpe, rolling_sharpe_series
+from analysis.metrics import (
+    compute_information_ratio,
+    compute_sharpe,
+    rolling_sharpe_series,
+)
 
 
 # ══════════════════════════════════════════════════════════
@@ -185,13 +189,14 @@ def compute_metrics(
     calmar = cagr / abs(max_dd) if max_dd != 0 else 0
     sortino = excess_mean / (downside_std / np.sqrt(252)) if downside_std > 0 else 0
 
-    # 信息比率
+    # 信息比率（统一走公共入口 compute_information_ratio）。
+    # ⚠️ 旧实现只校验 len() 相等，然后**按位置相减、从不核对日期**：把基准 index 整体挪
+    # 一年（长度不变、与策略日期完全不相交）仍会算出数值而非 None。新入口按 index 对齐
+    # → 无交集 → 有效样本不足 → (None, None)，该缺陷随之消失。
+    # 输出契约保持不变：取不到 → information_ratio = None。
     information_ratio = None
-    if benchmark_returns is not None and len(benchmark_returns) == len(daily_returns):
-        diff = daily_returns.values - benchmark_returns.values
-        ir_mean = diff.mean()
-        ir_std = diff.std()
-        information_ratio = ir_mean / ir_std * np.sqrt(252) if ir_std > 0 else 0
+    if benchmark_returns is not None:
+        information_ratio, _ = compute_information_ratio(daily_returns, benchmark_returns)
 
     # ── 交易统计 ──
     total_trades = len(trades) if trades else 0

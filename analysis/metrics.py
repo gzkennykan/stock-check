@@ -61,6 +61,71 @@ def rolling_sharpe_series(returns, window: int = 60,
         lambda w: compute_sharpe(w, rf=rf, ddof=ddof), raw=True)
 
 
+def compute_information_ratio(strategy_returns, benchmark_returns,
+                              periods: int | None = None,
+                              ddof: int = 1) -> tuple[float | None, float | None]:
+    """信息比率 + 跟踪误差单一入口。口径见 GIPS 现行标准（全库唯一）。
+
+    口径::
+
+        active  = r_p − r_b                        （按 index 对齐后）
+        TE      = std(active, ddof=ddof) × sqrt(periods)
+        IR      = mean(active) × periods / TE
+
+    等价写法 ``IR = mean(active) / std(active, ddof=ddof) × sqrt(periods)``。
+    分子是**算术**年化超额（**不是** CAGR 差）：GIPS 现行标准已用 **算术**均值差
+    取代旧的**几何**均值差（NBIM《GIPS 合规手册》Information Ratio 脚注 1）。
+    本指标与无风险利率 ``rf`` 无关——超额仅相对基准，不再扣 rf。
+
+    参数:
+        strategy_returns: 策略日收益（``list`` / ``np.ndarray`` / ``pd.Series``）。
+        benchmark_returns: 基准日收益（同上）。两个入参若**均为** ``pd.Series``，
+            按 ``index.intersection`` 对齐后配对（可消除「等长但日期不相交」的误算）；
+            否则退化为按位置配对，此时**要求等长**，不等长直接返回 ``(None, None)``。
+        periods: 年化周期数（交易日数）；None -> ``config.TRADING_DAYS_PER_YEAR``。
+        ddof: 标准差自由度；默认 1（样本标准差，GIPS 用 n−1）。
+
+    返回:
+        ``(信息比率, 跟踪误差)``。以下情形返回 ``(None, None)``（由消费方显示 N/A）：
+        无法对齐、**任一侧 index 非唯一（含重复）**、有效样本不足（<2）、``TE`` 非有限
+        或 < ``_ZERO_VOL_TOL``（零波动）。返回值**不取整**。
+
+        关于重复 index：日收益序列按定义应「一日一值」，index 唯一。若任一侧 index 非唯一，
+        ``.loc`` 的配对语义多义（同一日期会被展开成多行），两侧重复次数不对称时更会直接
+        抛 ``ValueError``。此处选择**拒绝而非猜测**：直接返回 ``(None, None)``，而非用
+        ``drop_duplicates()`` 静默丢数据（后者比返回 None 更糟）。
+    """
+    periods = TRADING_DAYS_PER_YEAR if periods is None else periods
+
+    # ① 按 index 对齐优先：两个 Series 取交集，消除「仅比长度、按位置相减」的误算
+    if isinstance(strategy_returns, pd.Series) and isinstance(benchmark_returns, pd.Series):
+        # 重复 index 下 .loc 配对多义（不对称时还会抛 ValueError）→ 拒绝，返回 None
+        if not strategy_returns.index.is_unique or not benchmark_returns.index.is_unique:
+            return None, None
+        common = strategy_returns.index.intersection(benchmark_returns.index)
+        rp = strategy_returns.loc[common].to_numpy(dtype=float)
+        rb = benchmark_returns.loc[common].to_numpy(dtype=float)
+    else:
+        # ② 非 Series 退化为按位置配对，但必须等长
+        rp = np.asarray(strategy_returns, dtype=float)
+        rb = np.asarray(benchmark_returns, dtype=float)
+        if rp.size != rb.size:
+            return None, None
+
+    active = rp - rb
+    active = active[~np.isnan(active)]
+    if active.size < 2:
+        return None, None
+
+    te = float(active.std(ddof=ddof) * np.sqrt(periods))
+    # 用容差而非 ``te == 0``（见 _ZERO_VOL_TOL 说明：浮点噪声会击穿 == 判据）
+    if not np.isfinite(te) or te < _ZERO_VOL_TOL:
+        return None, None
+
+    ir = float(active.mean() * periods / te)
+    return ir, te
+
+
 @dataclass
 class MetricsResult:
     total_return: float
@@ -228,13 +293,10 @@ def compute_benchmark_metrics(
 
     alpha = strat_annual - beta * bm_annual
 
-    excess_rets = strat_rets - bm_rets
-    tracking_error = float(excess_rets.std() * np.sqrt(252)) if len(excess_rets) > 1 else None
-
-    information_ratio = None
-    if tracking_error and tracking_error > 0:
-        excess_annual = strat_annual - bm_annual
-        information_ratio = excess_annual / tracking_error
+    # 信息比率 + 跟踪误差：统一走公共入口 compute_information_ratio。
+    # 分子为**算术**年化超额（GIPS 现行标准），不再是旧的 (CAGR_p − CAGR_b)。
+    # 下方 strat_rets / bm_rets 已按 common 索引对齐，故直接传入即可。
+    information_ratio, tracking_error = compute_information_ratio(strat_rets, bm_rets)
 
     return BenchmarkResult(
         benchmark_return=bm_total,
