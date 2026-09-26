@@ -1,0 +1,10 @@
+{
+  "_doc": "WA-2 真实仓库 ground-truth（**数据文件，非 .py**）。自检测试从此文件读取必须命中的死符号，禁止把符号名写成 .py 里的完整字符串字面量 —— 否则会被 WA-2 的『字符串启发式』判定为『可能被动态引用』而自证伪。见 docs/wiring_audit_design_2026-09-25.md §4『字符串启发式自证伪』。",
+  "definitely_dead_must_include": [
+    {"file": "data/screener.py", "symbol": "screen_stocks"},
+    {"file": "data/screener.py", "symbol": "get_top_capital_inflow"},
+    {"file": "data/screener.py", "symbol": "get_top_capital_outflow"},
+    {"file": "data/performance.py", "symbol": "extract_from_cerebro"}
+  ],
+  "definitely_dead_count_range": {"min_exclusive": 0, "max_inclusive": 200}
+}
