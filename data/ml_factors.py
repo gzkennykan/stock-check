@@ -12,7 +12,7 @@ ML 因子研究模块：因子检验 + 机器学习排序模型
 """
 import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from config import TRADING_DAYS_PER_YEAR
 from .database import (

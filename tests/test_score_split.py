@@ -21,7 +21,6 @@ os.chdir(_ROOT)
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-import numpy as np
 import pandas as pd
 import pytest
 

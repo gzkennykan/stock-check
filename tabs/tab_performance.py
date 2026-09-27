@@ -2,7 +2,6 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from datetime import datetime
 
 from data.performance import (
     compute_metrics, compute_rolling_metrics, compute_trade_distribution,

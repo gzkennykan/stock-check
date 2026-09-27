@@ -1,7 +1,6 @@
 """Tab ML: 🧠 ML因子研究 — 因子IC分析 + LightGBM排序 + 分层回测"""
 import streamlit as st
 import pandas as pd
-import numpy as np
 
 from data.ml_factors import (
     compute_all_factors, compute_factor_ic, compute_factor_ic_series,

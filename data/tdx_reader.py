@@ -23,7 +23,6 @@ import struct
 import tempfile
 import pandas as pd
 from pathlib import Path
-from datetime import datetime
 
 # TDX 日线单条记录: 8个字段 × 4字节 = 32字节
 TDX_DAY_FORMAT = "<IIIIIfII"
@@ -227,8 +226,7 @@ def import_vipdoc_to_db(vipdoc_root: str | Path,
     返回:
         {"imported": 行数, "stocks": [...], "errors": [...]}
     """
-    from .database import insert_kline, is_target_stock
-    from .fetcher import _detect_source
+    from .database import is_target_stock
 
     # 这里需要用绝对导入避免循环问题
     import importlib

@@ -13,7 +13,7 @@ import threading
 import time
 from datetime import datetime, date
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable
 
 import requests
 

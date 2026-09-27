@@ -10,12 +10,11 @@ ui/sidebar.py — 全局侧边栏控制区。
 import re
 
 import streamlit as st
-import pandas as pd
 from datetime import date
 
 import config
 
-from .theme import UP, DOWN, MUTED, BG_APP, ACCENT
+from .theme import BG_APP, ACCENT
 
 # 导航项容器 key 前缀。Streamlit 会把 st.container(key=K) 渲染成 class="st-key-K"，
 # 这是官方支持的 CSS 挂载点（真机 DOM 已确认），比 st-emotion-cache-* 哈希类名可靠。

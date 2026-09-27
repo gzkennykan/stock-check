@@ -3,7 +3,7 @@
 """
 import pandas as pd
 import numpy as np
-from .database import get_connection, _table_exists, get_latest_trading_date
+from .database import get_connection, _table_exists
 
 
 def compute_market_breadth_history(end_date: str, lookback_days: int = 500) -> pd.DataFrame:

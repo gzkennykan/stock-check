@@ -2,14 +2,12 @@
 import streamlit as st
 import pandas as pd
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime
 from data.database import (
-    get_db_stats, get_stocks_in_db, get_kline, search_kline,
-    insert_kline, insert_kline_batch, upsert_stock_info,
-    delete_kline, delete_non_target_stocks, get_board_stats,
-    get_connection, today_or_latest_trading_day, backfill_qfq,
+    get_db_stats, get_stocks_in_db, delete_kline, delete_non_target_stocks, get_board_stats,
+    get_connection, today_or_latest_trading_day,
 )
-from data.fetcher import fetch_data, _detect_source
+from data.fetcher import fetch_data
 from data.import_csv import _find_kline_csvs, import_csv_to_db
 from data.tdx_reader import (
     scan_vipdoc, import_vipdoc_to_db_incremental,

@@ -13,7 +13,6 @@
    另有 Lead 实测的「改回字面量 → 变红 → 还原」流程，见 M1 交付报告。
 """
 import ast
-import os
 import sys
 from pathlib import Path
 

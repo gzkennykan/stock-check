@@ -1,7 +1,6 @@
 """Tab 16: 高级分析 — 多因子排名 + 行业轮动 + 相关性 + 批量回测 + 量化信号 + 资金流向 + 个股诊断"""
 import streamlit as st
 import pandas as pd
-import numpy as np
 from datetime import datetime
 
 from data.database import get_latest_trading_date, get_stocks_in_db, get_stock_name_map, today_or_latest_trading_day
@@ -9,9 +8,9 @@ from utils import round_df
 from data.factors import compute_composite_ranking
 from data.correlation import (
     compute_full_correlation_matrix, find_low_correlation_pairs,
-    find_hedge_pairs, compute_stock_distances, cluster_by_correlation,
+    find_hedge_pairs, cluster_by_correlation,
 )
-from data.batch_backtest import run_sector_backtest, run_industry_backtest
+from data.batch_backtest import run_industry_backtest
 from data.signals import (
     compute_market_breadth_history, detect_market_extremes,
     backtest_factor_returns,
@@ -853,7 +852,6 @@ def _render_stock_diagnosis():
 
     from data.technicals import compute_full_analysis
     from data.fund_flow import get_fund_flow_summary, get_individual_fund_flow
-    from data.database import get_fund_flow_latest_date
 
     col_a, col_b = st.columns([2, 3])
     with col_a:
@@ -1135,7 +1133,6 @@ def _render_stock_diagnosis():
     st.markdown("### 📋 基本面快照")
 
     try:
-        from data.fetcher import _fetch_akshare_sina
         import akshare as ak
         fin_df = ak.stock_financial_abstract_ths(symbol=code, indicator="按报告期")
         if fin_df is not None and not fin_df.empty:

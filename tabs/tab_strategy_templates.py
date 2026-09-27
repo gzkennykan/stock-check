@@ -1,7 +1,6 @@
 """Tab 策略模板 — 自定义选股规则模板 + 历史信号验证"""
 import streamlit as st
 import pandas as pd
-from datetime import datetime
 
 from data.strategy_templates import (
     TEMPLATES, get_template, backtest_template,
@@ -9,7 +8,7 @@ from data.strategy_templates import (
 )
 from data.database import get_signal_records
 from utils import round_df
-from ui.components import conclusion_card, metric_cn
+from ui.components import conclusion_card
 
 
 def _render_params(tmpl: dict) -> dict:

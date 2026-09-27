@@ -3,10 +3,9 @@ import streamlit as st
 import pandas as pd
 from data.fetcher import fetch_data, fetch_benchmark
 from backtest.portfolio import run_portfolio_backtest
-from visualization.plotly_charts import plot_equity_drawdown
 from backtest_utils import display_metric_cards, display_benchmark_metrics, get_cost_params
-from analysis.metrics import compute_metrics, compute_benchmark_metrics
-from config import INITIAL_CASH, DEFAULT_COST_PROFILE, DEFAULT_START, DEFAULT_END
+from analysis.metrics import compute_benchmark_metrics
+from config import DEFAULT_COST_PROFILE, DEFAULT_START, DEFAULT_END
 from ui.theme import INFO, FLAT, CORR_RYG, rgba
 
 import plotly.graph_objects as go

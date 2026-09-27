@@ -11,7 +11,6 @@
 """
 import numpy as np
 import pandas as pd
-from datetime import datetime
 
 from config import RISK_FREE_RATE, TRADING_DAYS_PER_YEAR
 from analysis.metrics import (

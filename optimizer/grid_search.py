@@ -1,7 +1,6 @@
 """
 参数优化：backtrader 内置网格搜索 + optuna 贝叶斯优化
 """
-import backtrader as bt
 import pandas as pd
 
 from backtest.engine import CerebroBuilder, _strategy_returns

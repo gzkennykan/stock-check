@@ -1,12 +1,10 @@
 """Tab 13: 财务分析 — 基本面指标查询 & 业绩预告"""
 import streamlit as st
-import pandas as pd
 from data.fundamental import fetch_financial_indicators, fetch_performance_forecast
 from utils import fmt_yuan, round_df
 from ui.theme import INFO, BORDER, rgba
 
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
 
 def _plot_financial_radar(data: dict) -> go.Figure:

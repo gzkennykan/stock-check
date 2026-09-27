@@ -5,7 +5,7 @@
 import pandas as pd
 from datetime import datetime
 from pathlib import Path
-from utils import retry, get_cache_ttl
+from utils import retry
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _ZT_CACHE_FILE = _CACHE_DIR / "_zt_pool_cache.csv"

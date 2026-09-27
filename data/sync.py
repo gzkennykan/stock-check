@@ -17,9 +17,7 @@
 """
 import pandas as pd
 import time
-from pathlib import Path
 from datetime import datetime, timedelta
-from config import DATA_DIR
 
 # 批量写阈值：逐只 insert_kline → 每 N 只一次 insert_kline_batch（写路径收敛）。
 _WRITE_BATCH_SIZE = 1000

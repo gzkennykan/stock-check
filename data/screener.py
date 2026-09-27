@@ -1,12 +1,11 @@
 """
 A股选股筛选器：从 Sina 源获取全市场行情，按条件过滤
 """
-import re
 import numpy as np
 import pandas as pd
 from datetime import datetime
 from pathlib import Path
-from utils import get_cache_ttl, retry, retry_call
+from utils import get_cache_ttl
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _CACHE_FILE = _CACHE_DIR / "_screener_cache.csv"

@@ -6,7 +6,6 @@ ui/components.py — 语义化 Streamlit 组件。
 """
 import sys
 
-import pandas as pd
 import streamlit as st
 
 from .theme import (

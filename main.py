@@ -9,7 +9,6 @@ WinnerK股票查询系统 — 命令行入口
 """
 import argparse
 import sys
-from datetime import datetime
 
 from config import DEFAULT_START, DEFAULT_END, INITIAL_CASH
 from data.fetcher import fetch_data

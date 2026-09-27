@@ -3,7 +3,7 @@
 """
 import numpy as np
 import pandas as pd
-from .database import get_connection, _table_exists, get_latest_trading_date
+from .database import get_connection, _table_exists
 
 
 def compute_full_correlation_matrix(

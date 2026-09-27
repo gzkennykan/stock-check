@@ -2,10 +2,8 @@
 批量回测：对板块/行业全部成分股并行回测，横向对比策略表现
 """
 import pandas as pd
-import numpy as np
-from pathlib import Path
-from .database import get_kline, get_latest_trading_date
-from .industry_db import get_industry_list_from_db, get_industry_stocks_from_db
+from .database import get_kline
+from .industry_db import get_industry_stocks_from_db
 
 
 def run_sector_backtest(

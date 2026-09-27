@@ -9,12 +9,9 @@
 
 数据源: 东方财富个股公告 API (np-anotice-stock.eastmoney.com)
 """
-import re
 from datetime import datetime, timedelta, date
-from collections import Counter
 
 import pandas as pd
-import numpy as np
 
 
 # ── 中文情绪词典 ──

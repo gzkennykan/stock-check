@@ -1,6 +1,5 @@
 """Tab 3: 参数优化 — Optuna 网格搜索，支持全部8个策略"""
 import streamlit as st
-import pandas as pd
 from backtest_utils import load_data, optuna_objective, get_stock_name
 from utils import round_df
 from visualization.plotly_charts import plot_optimization_history

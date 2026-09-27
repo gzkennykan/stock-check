@@ -3,10 +3,9 @@
 数据源: 上交所/深交所 (AKShare)
 """
 import pandas as pd
-import numpy as np
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from utils import retry, get_cache_ttl
+from utils import retry
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _MARGIN_SSE_CACHE = _CACHE_DIR / "_margin_sse_cache.csv"

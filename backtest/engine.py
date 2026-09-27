@@ -3,7 +3,6 @@
 """
 import backtrader as bt
 import pandas as pd
-from datetime import datetime
 
 from config import INITIAL_CASH, RISK_FREE_RATE
 from analysis.metrics import compute_sharpe

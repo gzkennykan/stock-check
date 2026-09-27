@@ -8,7 +8,6 @@ DuckDB 本地数据库：存储股票历史日线数据 & 基本信息，支持�
 """
 import time as _time
 import pandas as pd
-from pathlib import Path
 from datetime import datetime
 from config import DB_PATH, BENCHMARK_INDEXES
 
@@ -24,7 +23,6 @@ duckdb.DuckDBPyRelation.df = _safe_df
 # ────────────────────────── 连接管理 ──────────────────────────
 
 import atexit
-import sys as _sys
 import threading as _threading
 
 # DuckDB 连接非线程安全：主线程(Streamlit 页面)与后台线程(资金流/调度)若共用一条

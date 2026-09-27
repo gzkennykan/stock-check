@@ -9,7 +9,7 @@
 import pandas as pd
 from pathlib import Path
 from config import DATA_DIR
-from .database import insert_kline, insert_kline_batch, upsert_stock_info, get_stocks_in_db
+from .database import insert_kline, insert_kline_batch, get_stocks_in_db
 from .fetcher import _detect_source
 
 # 批量写阈值：逐只 insert_kline → 每 N 只一次 insert_kline_batch（写路径收敛）。

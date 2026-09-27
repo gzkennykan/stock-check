@@ -5,8 +5,7 @@ import pandas as pd
 import requests
 from datetime import datetime
 from pathlib import Path
-from bs4 import BeautifulSoup
-from utils import get_cache_ttl, retry
+from utils import retry
 
 _LHB_CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _LHB_SEAT_DIR = _LHB_CACHE_DIR / "lhb_seats"
@@ -19,8 +18,6 @@ def _lhb_daily_cache_path(date: str) -> Path:
 
 def _cleanup_old_lhb_caches(keep_days: int = 7):
     """清理超过 keep_days 天的旧龙虎榜缓存文件"""
-    import glob
-    import os
     import time
     cutoff = time.time() - keep_days * 86400
     for f in _LHB_CACHE_DIR.glob("_lhb_daily_*.csv"):

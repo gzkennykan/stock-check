@@ -1,7 +1,6 @@
 """Tab ⭐ 自选股 — 盯盘面板，实时行情 + 盈亏追踪"""
 import streamlit as st
 import pandas as pd
-import numpy as np
 from datetime import datetime
 
 from data.database import (

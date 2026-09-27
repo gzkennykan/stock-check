@@ -5,7 +5,6 @@
 import time
 import random
 import pandas as pd
-from datetime import datetime
 from pathlib import Path
 from utils import retry, resilient_get, resilient_session
 

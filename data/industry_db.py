@@ -2,7 +2,7 @@
 行业板块数据分析模块 — 基于 DuckDB 的 DB 驱动行业轮动分析
 """
 import pandas as pd
-from .database import get_connection, _table_exists, upsert_stock_info
+from .database import get_connection, _table_exists
 
 
 def populate_stock_industry() -> dict:

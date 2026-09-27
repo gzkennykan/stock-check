@@ -4,7 +4,6 @@ Plotly 交互图表：资金曲线、回撤、K线、多策略对比、优化历
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import pandas as pd
-import numpy as np
 
 from ui.theme import INFO, WARN, UP, DOWN, CATEGORICAL, FLAT, rgba
 

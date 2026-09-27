@@ -7,10 +7,8 @@
 
 优势: 离线可用，不依赖东方财富（已被封），历史越长分析越有价值。
 """
-import numpy as np
 import pandas as pd
 from datetime import datetime
-from pathlib import Path
 
 from utils import retry
 from data.database import (

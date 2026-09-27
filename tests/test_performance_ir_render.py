@@ -11,7 +11,6 @@
 🔴 不只断言「没抛异常」：本仓点名 ``len(at.exception)==0`` 是橡胶图章。故显式要求页面**真的渲染出
    metric**，并对「信息比率」卡的 value 做正/反断言。
 """
-import os
 import sys
 from pathlib import Path
 

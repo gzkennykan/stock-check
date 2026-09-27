@@ -1,7 +1,6 @@
 """Tab 选股工作流 — 8 步闭环选股 SOP"""
 import streamlit as st
 import pandas as pd
-from datetime import datetime
 
 from data.zt_pool import get_zt_pool, get_zt_summary
 from data.screener import get_fund_flow_data, get_stock_list
@@ -11,9 +10,9 @@ from data.candlestick import (
 )
 from data.patterns import run_all_patterns
 from data.factors import compute_composite_ranking
-from data.industry_db import compute_industry_momentum, get_industry_list_from_db
+from data.industry_db import compute_industry_momentum
 from data.database import get_stock_name_map
-from utils import fmt_yuan, parse_cn_money, round_df
+from utils import fmt_yuan, round_df
 from ui.components import badge, diagnosis_section, conclusion_card, stepper, resolve_page
 
 
@@ -695,7 +694,6 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
     from data.technicals import compute_full_analysis, compute_multitimeframe
     from data.fund_flow import get_fund_flow_summary
     from data.fundamental import fetch_financial_indicators
-    from data.database import get_stock_name_map
 
     if not silent:
         progress = st.progress(0, "正在执行4维度深度诊断...")
