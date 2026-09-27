@@ -4,6 +4,7 @@
 """
 import numpy as np
 import pandas as pd
+from config import TRADING_DAYS_PER_YEAR
 from .database import get_connection, _table_exists, _cached
 from .neutralize import neutralize_score, neutralize_series
 
@@ -90,7 +91,9 @@ def compute_volatility(end_date: str, window: int = 20) -> pd.DataFrame:
         base = pd.to_datetime(end_date) - pd.Timedelta(days=60)
         base = base.strftime("%Y-%m-%d")
 
-        df = conn.execute("""
+        # SQRT({TRADING_DAYS_PER_YEAR})：值来自 config 的 int 常量（**非用户输入**），
+        # f-string 拼接无注入风险；保留字面量 252 会与 config 漂移。
+        df = conn.execute(f"""
             WITH rets AS (
                 SELECT symbol, trade_date,
                     (close - LAG(close, 1) OVER (PARTITION BY symbol ORDER BY trade_date))
@@ -98,7 +101,7 @@ def compute_volatility(end_date: str, window: int = 20) -> pd.DataFrame:
                 FROM daily_kline
                 WHERE trade_date >= ?
             )
-            SELECT symbol, ROUND(STDDEV_SAMP(daily_ret) * SQRT(252) * 100, 2) as vol_20d
+            SELECT symbol, ROUND(STDDEV_SAMP(daily_ret) * SQRT({TRADING_DAYS_PER_YEAR}) * 100, 2) as vol_20d
             FROM rets
             WHERE trade_date <= ?
             GROUP BY symbol

@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta
 
+from config import TRADING_DAYS_PER_YEAR
 from .database import (
     get_connection, _table_exists, load_ml_factor_cache, save_ml_factor_cache,
     get_latest_trading_date,
@@ -156,6 +157,8 @@ def _compute_all_factors_sql(end_date: str) -> pd.DataFrame:
         #    交易日收益（20 个日收益 → 21 个收盘价）的滚动 std。样本不足（<15 个非
         #    空日收益）时 vol_20d = NULL，不产生垃圾值。
         base2 = (pd.to_datetime(end_date) - timedelta(days=100)).strftime("%Y-%m-%d")
+        # SQRT({TRADING_DAYS_PER_YEAR})：值来自 config 的 int 常量（**非用户输入**），
+        # f-string 拼接无注入风险；保留字面量 252 会与 config 漂移。
         vol_df = conn.execute(f"""
             WITH r AS (
                 SELECT symbol, trade_date,
@@ -175,7 +178,7 @@ def _compute_all_factors_sql(end_date: str) -> pd.DataFrame:
             )
             SELECT symbol,
                 CASE WHEN n_ret >= 15
-                     THEN ROUND(sd * SQRT(252) * 100, 4)
+                     THEN ROUND(sd * SQRT({TRADING_DAYS_PER_YEAR}) * 100, 4)
                      ELSE NULL END AS vol_20d
             FROM r2
             WHERE trade_date = ?

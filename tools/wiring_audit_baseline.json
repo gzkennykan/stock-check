@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-09-26T15:49:16",
-  "count": 64,
+  "generated_at": "2026-09-27T11:36:44",
+  "count": 48,
   "keys": [
     "WA-1:financial_data",
     "WA-1:industry_spot",
@@ -43,28 +43,12 @@
     "WA-3:data/fetcher.py:fetch_data:source",
     "WA-3:data/industry_db.py:compute_industry_momentum:periods",
     "WA-3:data/market_regime.py:detect_regime:end_date",
-    "WA-3:data/performance.py:compute_metrics:benchmark_returns",
     "WA-3:data/screener.py:smart_screen:hot_money_min",
     "WA-3:data/screener.py:smart_screen:main_capital_max",
     "WA-3:data/screener.py:smart_screen:mktcap_max",
     "WA-3:data/screener.py:smart_screen:turnover_min",
     "WA-3:tools/refresh_qfq.py:run_incremental:conn",
     "WA-3:visualization/plotly_charts.py:plot_horizontal_bars:colors",
-    "WA-3:visualization/plotly_charts.py:plot_horizontal_bars:height",
-    "WA-5:analysis/metrics.py:200:252",
-    "WA-5:backtest/portfolio.py:186:252",
-    "WA-5:backtest/portfolio.py:195:252",
-    "WA-5:data/factors.py:93:252",
-    "WA-5:data/market_regime.py:37:252",
-    "WA-5:data/market_regime.py:61:252",
-    "WA-5:data/ml_factors.py:159:252",
-    "WA-5:data/performance.py:154:252",
-    "WA-5:data/performance.py:163:252",
-    "WA-5:data/performance.py:165:252",
-    "WA-5:data/performance.py:185:252",
-    "WA-5:data/performance.py:190:252",
-    "WA-5:data/performance.py:326:252",
-    "WA-5:data/performance.py:327:252",
-    "WA-5:data/technicals.py:88:252"
+    "WA-3:visualization/plotly_charts.py:plot_horizontal_bars:height"
   ]
 }

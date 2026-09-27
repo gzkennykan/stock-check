@@ -377,6 +377,23 @@ def test_not_run_rendering_not_zero():
     assert "0 处" not in out and "TRADING_DAYS_PER_YEAR=None" not in out
 
 
+def _first_call_lineno(path: Path, func_name: str) -> int | None:
+    """AST 定位 ``path`` 中名为 ``func_name`` 的调用表达式的首个行号（**抗行号漂移**）。
+
+    写死行号（如 ``("tabs/tab_performance.py", 65)``）一旦源码行数变动就会误报失败、把
+    排查引向错误方向，故此处动态求取真实调用点。
+    """
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = (f.id if isinstance(f, ast.Name)
+                    else f.attr if isinstance(f, ast.Attribute) else None)
+            if name == func_name:
+                return node.lineno
+    return None
+
+
 def test_wa3_flagship_call_sites():
     """真实仓库旗舰案例（**条件式**断言）。
 
@@ -404,14 +421,30 @@ def test_wa3_flagship_call_sites():
     report = _repo_report(("WA-3",))
     by_key = {f["key"]: f for f in report["WA-3"]["findings"]}
     flagship = "WA-3:data/performance.py:compute_metrics:benchmark_returns"
-    assert flagship in by_key
+    if flagship not in by_key:
+        # M1 交付 A：绩效页信息比率卡接通基准后，**live 调用点** ``tabs/tab_performance.py``
+        # 现在显式传 ``benchmark_returns`` → 该形参不再「恒缺省」 → 旗舰案例按设计消失。
+        # （注意：本轮修复走的是「补齐 live 调用点」，并**未**复活 data/performance.py 的候选
+        # 死函数；故上面的 WA-2 skip 分支不会触发，这里必须再兜一层。）这是预期内演进，非回归：
+        # F1 / import-resolution 机制的**常驻锚点**见 test_f1_synthetic_anchor /
+        # test_import_resolution_is_load_bearing。
+        pytest.skip(
+            "真实仓库旗舰案例已按设计消失：tabs/tab_performance.py 的 live 调用点现已提供 "
+            "benchmark_returns（M1 交付 A：绩效页 IR 卡接通基准），不再是『恒缺省形参』。")
     finding = by_key[flagship]
     assert finding["level"] == "definitely"
     sites = {(s["file"], s["line"]) for s in finding["call_sites"]}
-    assert ("tabs/tab_performance.py", 65) in sites
-    # 不得把 analysis.metrics.compute_metrics 的调用点混进来
-    assert ("main.py", 140) not in sites
-    assert ("tabs/tab2_compare.py", 80) not in sites
+    # 动态定位 live 调用点行号（**不写死行号**：写死会随 tab_performance.py 行号漂移而误报失败）
+    perf_rel = "tabs/tab_performance.py"
+    perf_line = _first_call_lineno(ROOT / perf_rel, "compute_metrics")
+    assert perf_line is not None, f"{perf_rel} 未找到 compute_metrics 调用表达式"
+    assert (perf_rel, perf_line) in sites, (
+        f"旗舰 live 调用点应为 {perf_rel}:{perf_line}，实际 sites={sorted(sites)}")
+    # 不得把 analysis.metrics.compute_metrics 的调用点混进来。
+    # 退化为**文件级**断言（抗行号漂移）：这两个文件不得出现在 sites 的文件集合里。
+    site_files = {f for f, _ in sites}
+    assert "main.py" not in site_files
+    assert "tabs/tab2_compare.py" not in site_files
 
 
 def test_wa3_no_regression_known_cases():

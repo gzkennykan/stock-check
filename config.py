@@ -32,6 +32,10 @@ DEFAULT_BENCHMARK = "000300"    # 默认基准 (沪深300)
 RISK_FREE_RATE = 0.03
 TRADING_DAYS_PER_YEAR = 252
 
+# 年化年限下限：至少按 1 个交易日计，防止 days==0 或极短区间导致幂次爆炸。
+# 语义与 TRADING_DAYS_PER_YEAR（年化周期数）不同，故独立命名、勿混用。
+MIN_YEARS_FLOOR = 1 / TRADING_DAYS_PER_YEAR
+
 # 基准指数注册表：code -> (新浪市场限定符号, 中文名)
 # ⚠️ 指数必须用**市场限定形式** sh000300 / sh000905，绝不用裸 6 位——
 # 裸 6 位会与 daily_kline 个股主键冲突（如 000905 = 厦门港务，000300 易被当上证指数）。

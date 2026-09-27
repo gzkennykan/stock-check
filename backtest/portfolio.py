@@ -7,7 +7,8 @@ from dataclasses import dataclass
 
 from .engine import run_backtest
 from analysis.metrics import compute_sharpe
-from config import INITIAL_CASH, RISK_FREE_RATE
+from config import (INITIAL_CASH, RISK_FREE_RATE, TRADING_DAYS_PER_YEAR,
+                    MIN_YEARS_FLOOR)
 
 
 @dataclass
@@ -183,7 +184,9 @@ def run_portfolio_backtest(
     total_ret = end_val / start_val - 1
 
     days = (dates[-1] - dates[0]).days
-    years = max(days / 365.0, 1 / 252)
+    # 365.0 = 日历天/年（自然日跨度分母）；下限 MIN_YEARS_FLOOR（= 1 个交易日折年，
+    # 语义见 config，与年化周期数 TRADING_DAYS_PER_YEAR 不同），二者并存不悖。
+    years = max(days / 365.0, MIN_YEARS_FLOOR)
     annual_ret = (1 + total_ret) ** (1.0 / years) - 1
 
     # 日收益率
@@ -192,7 +195,7 @@ def run_portfolio_backtest(
     annual_vol = 0.0
     if len(daily_rets) > 1 and daily_rets.std() > 0:
         sharpe = compute_sharpe(daily_rets.values, rf=RISK_FREE_RATE, ddof=1)
-        annual_vol = float(daily_rets.std() * np.sqrt(252))   # 仍 ddof=1，未被牵连
+        annual_vol = float(daily_rets.std() * np.sqrt(TRADING_DAYS_PER_YEAR))   # 仍 ddof=1，未被牵连
 
     # 最大回撤
     rolling_max = combined_equity.cummax()

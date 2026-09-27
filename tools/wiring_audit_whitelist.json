@@ -11,16 +11,5 @@
   ],
   "never_passed_allow": [],
   "adoption_exempt": [],
-  "magic_constant_allow": [
-    {
-      "key": "WA-5:analysis/metrics.py:176:252",
-      "reason": "'至少一个交易日'下限守卫，语义非年化，不可替换为 TRADING_DAYS_PER_YEAR",
-      "since": "2026-09-25"
-    },
-    {
-      "key": "WA-5:analysis/metrics.py:287:252",
-      "reason": "同上，年限下限守卫，语义非年化",
-      "since": "2026-09-25"
-    }
-  ]
+  "magic_constant_allow": []
 }

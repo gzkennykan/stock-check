@@ -15,6 +15,46 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 
+def _resolve_benchmark_returns(
+    bt_result: dict | None, source_is_csv: bool
+) -> tuple[pd.Series | None, str | None]:
+    """解析本次绩效分析可用的**基准日收益序列**（信息比率 IR 的必需输入）。
+
+    纯函数、不依赖 streamlit，便于单测。
+
+    参数:
+        bt_result: 上次回测写入 ``session_state["_last_backtest_result"]`` 的 dict
+            （可能为 ``None``，或为不含 ``bm_equity`` 的旧格式）。
+        source_is_csv: 当前数据来源是否为「本地上传的 CSV」。
+
+    返回:
+        ``(benchmark_returns, unavailable_reason)``。``reason`` **仅在** ``returns``
+        为 ``None`` 时给出，供 UI 显式提示（禁止静默 N/A）。
+
+    分支（按优先级）:
+        1. ``source_is_csv`` → 上传 CSV 不含基准序列；
+        2. ``bt_result`` 为空 → 尚未运行回测；
+        3. 旧格式（无 ``bm_equity`` 键）→ 提示重跑回测；
+        4. ``bm_equity`` 非 ``pd.Series`` / 长度 < 2 / index 非唯一 → 用回测携带的
+           ``benchmark_error`` 说明原因，缺省为通用文案；
+        5. 正常 → ``bm_equity.pct_change().dropna()``（index 与策略权益交易日对齐）。
+    """
+    if source_is_csv:
+        return None, "本地上传的 CSV 不含基准序列"
+    if not bt_result:
+        return None, "尚未运行回测"
+    if "bm_equity" not in bt_result:
+        return None, "旧版回测结果不含基准序列，请在「单策略回测」Tab 重新运行一次"
+
+    bm_equity = bt_result.get("bm_equity")
+    if (not isinstance(bm_equity, pd.Series)
+            or len(bm_equity) < 2
+            or not bm_equity.index.is_unique):
+        return None, bt_result.get("benchmark_error") or "本次回测未取得基准数据"
+
+    return bm_equity.pct_change().dropna(), None
+
+
 def render():
     st.title("📊 绩效分析")
     st.caption("专业回测绩效报告 — Sharpe/Calmar/最大回撤/月度热力图/交易分布")
@@ -32,6 +72,8 @@ def render():
 
     equity = None
     trades_data = None
+    bt_result = None
+    source_is_csv = "最近" not in data_source
 
     if "最近" in data_source:
         # 从 session_state 获取上次回测结果
@@ -60,9 +102,19 @@ def render():
     if equity is None or len(equity) < 5:
         return
 
+    # ── 基准日收益（信息比率 IR 的必需输入；取不到时记录原因，禁止静默 N/A）──
+    benchmark_returns, bm_unavailable_reason = _resolve_benchmark_returns(
+        bt_result, source_is_csv)
+
+    # 基准展示名：优先中文名（benchmark_name），回退到基准代码（benchmark）。
+    # 两者的消费者 = 下方 IR 卡 help 与「不可用」caption（消除「建了没铺」）。
+    bm_label = ((bt_result or {}).get("benchmark_name")
+                or (bt_result or {}).get("benchmark"))
+
     # ── 核心指标计算 ──
     daily_returns = equity.pct_change().dropna()
-    metrics = compute_metrics(equity, daily_returns, trades_data or [])
+    metrics = compute_metrics(equity, daily_returns, trades_data or [],
+                              benchmark_returns=benchmark_returns)
 
     # 最长连赢/连亏（按日收益）
     def _max_streak(rets):
@@ -111,8 +163,10 @@ def render():
         st.metric("Sortino 比率", f"{sortino:.2f}", help="仅惩罚下行波动")
     with r2c4:
         ir = metrics.get("information_ratio")
+        ir_help = (f"超额收益÷跟踪误差（基准：{bm_label}）"
+                   if bm_label else "超额收益÷跟踪误差")
         st.metric("信息比率", f"{ir:.2f}" if ir is not None else "N/A",
-                  help="超额收益÷跟踪误差")
+                  help=ir_help)
     with r2c5:
         st.metric("VaR(95%)", f"{metrics.get('var_95', 0):.2f}%",
                   help="95%置信度下日最大亏损")
@@ -141,6 +195,13 @@ def render():
         st.metric("回测年数", f"{metrics.get('n_years', 0)}")
     with r4c5:
         st.metric("回测天数", f"{metrics.get('n_days', 0)}")
+
+    # 信息比率不可用时**显式**说明原因（禁止静默 N/A）；有基准则一并标注
+    if metrics.get("information_ratio") is None and bm_unavailable_reason:
+        if bm_label:
+            st.caption(f"ℹ️ 信息比率不可用（基准：{bm_label}）：{bm_unavailable_reason}")
+        else:
+            st.caption(f"ℹ️ 信息比率不可用：{bm_unavailable_reason}")
 
     st.divider()
 

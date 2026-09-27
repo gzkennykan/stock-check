@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from config import RISK_FREE_RATE, TRADING_DAYS_PER_YEAR
+from config import RISK_FREE_RATE, TRADING_DAYS_PER_YEAR, MIN_YEARS_FLOOR
 
 # 零波动判据容差。⚠️ 绝不能用 ``sd == 0`` 判零波动：``np.std`` 对等值序列因浮点
 # 累加误差会得到 ~1e-18（如 [0.01]*10 → sd≈1.8e-18），判据被击穿 → 除以近零数 →
@@ -173,7 +173,10 @@ def compute_metrics(returns: list[float] | None,
     # 年化收益率
     if equity_curve is not None and len(equity_curve) > 1:
         days = (equity_curve.index[-1] - equity_curve.index[0]).days
-        years = max(days / 365.0, 1 / 252)
+        # 分母 365.0 = 日历天/年（days 是自然日跨度）；常数 252 是**年化周期数**
+        # （config.TRADING_DAYS_PER_YEAR）。二者语义不同、并存不悖：下限走
+        # MIN_YEARS_FLOOR（= 1 个交易日折年），不是年化周期数。
+        years = max(days / 365.0, MIN_YEARS_FLOOR)
         annual_ret = (1 + total_return) ** (1.0 / years) - 1
     else:
         annual_ret = total_return
@@ -197,7 +200,7 @@ def compute_metrics(returns: list[float] | None,
     # ddof=1（样本标准差）：与 data/performance.py(:159 pandas .std 默认 1)、
     # backtest/portfolio.py 对齐，避免同一策略在 Tab1 与绩效页屏幕末位不一致。
     if daily_returns is not None and len(daily_returns) > 1:
-        annual_vol = float(daily_returns.std(ddof=1) * np.sqrt(252))
+        annual_vol = float(daily_returns.std(ddof=1) * np.sqrt(TRADING_DAYS_PER_YEAR))
     else:
         annual_vol = 0.0
 
@@ -284,7 +287,9 @@ def compute_benchmark_metrics(
     beta = cov_matrix[0, 1] / cov_matrix[1, 1] if cov_matrix[1, 1] > 0 else 1.0
 
     days = (common[-1] - common[0]).days
-    years = max(days / 365.0, 1 / 252)
+    # 365.0 = 日历天/年（自然日跨度分母）；下限 MIN_YEARS_FLOOR（= 1 个交易日折年，
+    # 语义见 config，非年化周期数），二者语义不同、并存不悖。
+    years = max(days / 365.0, MIN_YEARS_FLOOR)
 
     strat_total = eq_aligned.iloc[-1] / eq_aligned.iloc[0] - 1
     bm_total = bm_equity.iloc[-1] / bm_equity.iloc[0] - 1

@@ -13,6 +13,7 @@
 import pandas as pd
 import numpy as np
 
+from config import TRADING_DAYS_PER_YEAR
 from data.database import get_kline, get_latest_trading_date
 
 # 模块级缓存：回测前 set_regime_series()，策略 size() 里 get_position_for() 读取
@@ -34,7 +35,7 @@ def compute_regime_series(end_date: str = None, lookback_days: int = 600,
     close = k["close"]
     ma20 = close.rolling(20).mean()
     ma60 = close.rolling(60).mean()
-    vol = close.pct_change().rolling(20).std() * np.sqrt(252)  # 20日年化波动率
+    vol = close.pct_change().rolling(20).std() * np.sqrt(TRADING_DAYS_PER_YEAR)  # 20日年化波动率
 
     pos = pd.Series(0.6, index=close.index, dtype=float)      # 默认震荡
     pos[(close > ma20) & (ma20 > ma60)] = 1.0                  # 牛市
@@ -58,7 +59,7 @@ def detect_regime(end_date: str = None, benchmark: str = "000300") -> dict:
     latest_close = float(close.iloc[-1])
     ma20 = float(close.rolling(20).mean().iloc[-1])
     ma60 = float(close.rolling(60).mean().iloc[-1])
-    vol = float(close.pct_change().rolling(20).std().iloc[-1] * np.sqrt(252))
+    vol = float(close.pct_change().rolling(20).std().iloc[-1] * np.sqrt(TRADING_DAYS_PER_YEAR))
     pos = float(series.iloc[-1])
 
     if latest_close > ma20 > ma60:

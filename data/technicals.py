@@ -5,6 +5,7 @@
 """
 import numpy as np
 import pandas as pd
+from config import TRADING_DAYS_PER_YEAR
 from data.database import get_connection
 
 
@@ -85,7 +86,7 @@ def get_annualized_volatility(df: pd.DataFrame, days: int = 60) -> float:
     if len(df) < days:
         return np.nan
     returns = df["close"].pct_change().iloc[-days:]
-    return float(returns.std() * np.sqrt(252))
+    return float(returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR))
 
 
 def get_price_levels(df: pd.DataFrame, days: int = 20) -> dict:

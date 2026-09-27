@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from datetime import datetime
 
-from config import RISK_FREE_RATE
+from config import RISK_FREE_RATE, TRADING_DAYS_PER_YEAR
 from analysis.metrics import (
     compute_information_ratio,
     compute_sharpe,
@@ -151,7 +151,7 @@ def compute_metrics(
 
     # 交易日数
     n_days = len(daily_returns)
-    n_years = n_days / 252
+    n_years = n_days / TRADING_DAYS_PER_YEAR
 
     # ── 收益 ──
     initial = equity.iloc[0]
@@ -160,9 +160,9 @@ def compute_metrics(
     cagr = (final / initial) ** (1 / n_years) - 1 if n_years > 0 and initial > 0 else 0
 
     # ── 风险 ──
-    volatility = daily_returns.std() * np.sqrt(252) if len(daily_returns) > 1 else 0
+    volatility = daily_returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR) if len(daily_returns) > 1 else 0
     downside = daily_returns[daily_returns < 0]
-    downside_std = downside.std() * np.sqrt(252) if len(downside) > 1 else 0
+    downside_std = downside.std() * np.sqrt(TRADING_DAYS_PER_YEAR) if len(downside) > 1 else 0
     var_95 = np.percentile(daily_returns, 5) if len(daily_returns) > 0 else 0
 
     # 最大回撤
@@ -182,12 +182,12 @@ def compute_metrics(
             current_duration = 0
 
     # ── 风险调整收益 ──
-    daily_rf = risk_free_rate / 252
+    daily_rf = risk_free_rate / TRADING_DAYS_PER_YEAR
     excess_mean = daily_returns.mean() - daily_rf
     sharpe = compute_sharpe(daily_returns.values, rf=risk_free_rate, ddof=1)
     sharpe = sharpe if sharpe is not None else 0
     calmar = cagr / abs(max_dd) if max_dd != 0 else 0
-    sortino = excess_mean / (downside_std / np.sqrt(252)) if downside_std > 0 else 0
+    sortino = excess_mean / (downside_std / np.sqrt(TRADING_DAYS_PER_YEAR)) if downside_std > 0 else 0
 
     # 信息比率（统一走公共入口 compute_information_ratio）。
     # ⚠️ 旧实现只校验 len() 相等，然后**按位置相减、从不核对日期**：把基准 index 整体挪
@@ -323,8 +323,8 @@ def compute_rolling_metrics(
     if len(daily) < window:
         return {}
 
-    rolling_ret = daily.rolling(window).mean() * 252
-    rolling_vol = daily.rolling(window).std() * np.sqrt(252)
+    rolling_ret = daily.rolling(window).mean() * TRADING_DAYS_PER_YEAR
+    rolling_vol = daily.rolling(window).std() * np.sqrt(TRADING_DAYS_PER_YEAR)
     # 滚动夏普与总夏普同口径（扣 rf, ddof=1），逐窗调公共入口
     rolling_sharpe = rolling_sharpe_series(daily, window=window, rf=RISK_FREE_RATE, ddof=1)
 

@@ -48,12 +48,19 @@ def render():
                 st.session_state["backtest_data"] = data
                 # 同步到绩效分析 Tab
                 if data.get("equity") is not None:
+                    bm_metrics = data.get("benchmark_metrics")
                     st.session_state["_last_backtest_result"] = {
                         "equity_curve": data["equity"],
                         "trades": data.get("result", {}).get("trades", []),
                         "symbol": symbol,
                         "strategy": strategy_name,
                         "date_range": f"{start_s} ~ {end_s}",
+                        # 基准序列与元信息：供绩效页计算信息比率（IR）用，避免再查库
+                        "bm_equity": data.get("bm_equity"),
+                        "benchmark": bm_code,
+                        "benchmark_name": (bm_metrics.benchmark_name
+                                           if bm_metrics is not None else None),
+                        "benchmark_error": data.get("benchmark_error"),
                     }
                 _store_backtest_meta(symbol, strategy_name, params, start_date, end_date)
                 st.success(f"回测完成 — {symbol} ({start_s} ~ {end_s})")

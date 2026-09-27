@@ -264,12 +264,12 @@ def display_benchmark_metrics(bm, error: str | None = None):
     with c3:
         st.metric("Beta", f"{bm.beta:.2f}")
     with c4:
-        ir_str = f"{bm.information_ratio:.2f}" if bm.information_ratio else "N/A"
+        ir_str = f"{bm.information_ratio:.2f}" if bm.information_ratio is not None else "N/A"
         st.metric("信息比率", ir_str)
 
     c5, c6, c7, c8 = st.columns(4)
     with c5:
-        te_str = f"{bm.tracking_error:.2%}" if bm.tracking_error else "N/A"
+        te_str = f"{bm.tracking_error:.2%}" if bm.tracking_error is not None else "N/A"
         st.metric("跟踪误差", te_str)
     with c6:
         st.metric("基准累计收益", f"{bm.benchmark_return:.2%}")
