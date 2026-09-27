@@ -1,14 +1,7 @@
 {
   "_doc": "接线完整性审计（M0）白名单。每条目**强制**含非空 reason；缺 reason 的条目会让审计以 rc=2 退出。分组：expected_empty_tables(WA-1) / dead_function_allow(WA-2) / never_passed_allow(WA-3) / adoption_exempt(WA-4) / magic_constant_allow(WA-5)。命中的 key 不出现在告警面（console 以『(白名单)』列示）。",
   "expected_empty_tables": [],
-  "dead_function_allow": [
-    {
-      "key": "WA-2:data/screener.py:screen_stocks",
-      "reason": "保留至 smart_screen 稳定后删除（设计稿示例条目）",
-      "owner": "data",
-      "since": "2026-09-25"
-    }
-  ],
+  "dead_function_allow": [],
   "never_passed_allow": [],
   "adoption_exempt": [],
   "magic_constant_allow": []

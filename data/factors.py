@@ -78,7 +78,7 @@ def compute_momentum(end_date: str) -> pd.DataFrame:
 
 def compute_volatility(end_date: str, window: int = 20) -> pd.DataFrame:
     """
-    计算全市场波动率因子（滚动 std × 年化 √252）。
+    计算全市场波动率因子（滚动 std × 年化 √TRADING_DAYS_PER_YEAR；该常量来自 config）。
 
     返回:
         DataFrame: symbol, vol_20d (年化波动率 %), vol_rank_score (0-100)

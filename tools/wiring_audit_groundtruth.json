@@ -1,10 +1,10 @@
 {
-  "_doc": "WA-2 真实仓库 ground-truth（**数据文件，非 .py**）。自检测试从此文件读取必须命中的死符号，禁止把符号名写成 .py 里的完整字符串字面量 —— 否则会被 WA-2 的『字符串启发式』判定为『可能被动态引用』而自证伪。见 docs/wiring_audit_design_2026-09-25.md §4『字符串启发式自证伪』。",
+  "_doc": "WA-2 真实仓库 ground-truth（**数据文件，非 .py**）。自检测试从此文件读取必须命中的死符号，禁止把符号名写成 .py 里的完整字符串字面量 —— 否则会被 WA-2 的『字符串启发式』判定为『可能被动态引用』而自证伪。见 docs/wiring_audit_design_2026-09-25.md §4『字符串启发式自证伪』。🔴 删除其中任一锚点符号时（如 M5 死代码清理），必须同步更新本文件并替换**等价**锚点（tests/test_wiring_audit_selfcheck.py::test_groundtruth_definitely_dead 会失败并提示），**禁止把列表删空** —— 空列表会让该测试退化成空循环、使 WA-2 的牙齿静默失效。",
   "definitely_dead_must_include": [
-    {"file": "data/screener.py", "symbol": "screen_stocks"},
-    {"file": "data/screener.py", "symbol": "get_top_capital_inflow"},
-    {"file": "data/screener.py", "symbol": "get_top_capital_outflow"},
-    {"file": "data/performance.py", "symbol": "extract_from_cerebro"}
+    {"file": "backtest/limit.py", "symbol": "limit_down_price"},
+    {"file": "data/candlestick.py", "symbol": "scan_bullish_ta"},
+    {"file": "data/correlation.py", "symbol": "compute_stock_distances"},
+    {"file": "utils.py", "symbol": "retry_call"}
   ],
   "definitely_dead_count_range": {"min_exclusive": 0, "max_inclusive": 200}
 }

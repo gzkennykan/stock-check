@@ -287,71 +287,6 @@ def get_industry_list() -> list[str]:
         return []
 
 
-def screen_stocks(df: pd.DataFrame,
-                  price_min: float | None = None,
-                  price_max: float | None = None,
-                  pct_min: float | None = None,
-                  pct_max: float | None = None,
-                  vol_min: float | None = None,
-                  vol_max: float | None = None,
-                  turnover_min: float | None = None,
-                  turnover_max: float | None = None,
-                  keyword: str = "",
-                  market: str = "全部",
-                  industries: list[str] | None = None) -> pd.DataFrame:
-    """按多个条件筛选股票"""
-    result = df.copy()
-
-    if market == "上海":
-        result = result[result["code"].str.startswith("6")]
-    elif market == "深圳":
-        result = result[result["code"].str.startswith(("0", "3"))]
-    elif market == "北交所":
-        result = result[result["code"].str.startswith(("8", "4", "9"))]
-
-    if industries:
-        try:
-            mapping = _load_industry_mapping()
-            allowed = set()
-            for code, ind_list in mapping.items():
-                if any(ind in industries for ind in ind_list):
-                    allowed.add(code)
-            if allowed:
-                # 行情数据代码带 sh/sz/bj 前缀，行业映射为纯6位代码，需要统一
-                result = result[
-                    result["code"].str.replace(r"^(sh|sz|bj)", "", regex=True).isin(allowed)
-                ]
-        except Exception:
-            pass
-
-    if price_min is not None:
-        result = result[result["price"] >= price_min]
-    if price_max is not None:
-        result = result[result["price"] <= price_max]
-
-    if pct_min is not None:
-        result = result[result["pct_change"] >= pct_min]
-    if pct_max is not None:
-        result = result[result["pct_change"] <= pct_max]
-
-    if vol_min is not None:
-        result = result[result["volume"] >= vol_min]
-    if vol_max is not None:
-        result = result[result["volume"] <= vol_max]
-
-    if turnover_min is not None:
-        result = result[result["turnover"] >= turnover_min]
-    if turnover_max is not None:
-        result = result[result["turnover"] <= turnover_max]
-
-    if keyword:
-        kw = keyword.lower()
-        mask = result["code"].str.contains(kw) | result["name"].str.lower().str.contains(kw)
-        result = result[mask]
-
-    return result.reset_index(drop=True)
-
-
 # ════════════════ 资金流向 & 成交额排行 ════════════════
 
 import time as _time
@@ -475,20 +410,6 @@ def get_fund_flow_data(force_refresh: bool = False) -> pd.DataFrame:
 
     finally:
         conn.close()
-
-
-def get_top_capital_inflow(n: int = 50) -> pd.DataFrame:
-    """资金净流入最多的 N 只个股"""
-    df = get_fund_flow_data()
-    top = df.nlargest(n, "main_capital")
-    return top[["code", "name", "price", "pct_change", "main_capital"]].reset_index(drop=True)
-
-
-def get_top_capital_outflow(n: int = 50) -> pd.DataFrame:
-    """资金净流出最多的 N 只个股"""
-    df = get_fund_flow_data()
-    top = df.nsmallest(n, "main_capital")
-    return top[["code", "name", "price", "pct_change", "main_capital"]].reset_index(drop=True)
 
 
 def get_top_turnover(n: int = 50) -> pd.DataFrame:

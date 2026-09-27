@@ -330,6 +330,10 @@ def test_groundtruth_definitely_dead():
     gt = _load_groundtruth()
     report = _repo_report(("WA-2",))
     keys = {f["key"] for f in report["WA-2"]["findings"]}
+    # 🔴 防静默清空：锚点列表被删空 → 下面的循环退化成空操作、WA-2 的牙齿静默失效。
+    assert len(gt["definitely_dead_must_include"]) >= 3, (
+        "ground-truth 锚点被清空/过少：该测试会退化成空操作，"
+        "必须保持真实仓库上的检出锚点（见 wiring_audit_groundtruth.json 的 _doc）")
     for item in gt["definitely_dead_must_include"]:
         # ⚠️ 断言信息里**不得内联符号名**：本文件任何字符串字面量若含该名字，会被 WA-2 的
         # 字符串启发式判为「可能被动态引用」而把符号降级出 definitely-dead → 断言自毁。
