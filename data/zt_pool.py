@@ -61,6 +61,7 @@ def _fetch_zt_pool(date: str) -> pd.DataFrame:
         "炸板次数": "break_count",
         "所属行业": "industry",
         "成交额": "turnover",
+        "连板数": "consecutive_days",  # stock_zt_pool_em 的连板数（逐列实测）
     }
 
     for cn_name, en_name in col_map.items():
@@ -81,6 +82,11 @@ def _fetch_zt_pool(date: str) -> pd.DataFrame:
 
     if "break_count" in df.columns:
         df["break_count"] = pd.to_numeric(df["break_count"], errors="coerce").fillna(0).astype(int)
+
+    # 连板数（上游 stock_zt_pool_em 的「连板数」列）→ consecutive_days
+    if "consecutive_days" in df.columns:
+        df["consecutive_days"] = pd.to_numeric(
+            df["consecutive_days"], errors="coerce").fillna(1).astype(int)
 
     if "turnover" in df.columns:
         df["turnover"] = pd.to_numeric(df["turnover"], errors="coerce")
@@ -209,6 +215,7 @@ def _fetch_zt_previous(date: str) -> pd.DataFrame:
         ("涨跌幅", "pct_change"), ("最新价", "price"),
         ("昨涨停价", "prev_zt_price"), ("所属行业", "industry"),
         ("换手率", "turnover_rate"),
+        ("昨日连板数", "consecutive_days"),   # stock_zt_pool_previous_em 的连板数（逐列实测）
     ]:
         if cn_name in raw.columns:
             df[en_name] = raw[cn_name]
@@ -216,6 +223,10 @@ def _fetch_zt_previous(date: str) -> pd.DataFrame:
     for col in ["pct_change", "price", "turnover_rate"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    if "consecutive_days" in df.columns:
+        df["consecutive_days"] = pd.to_numeric(
+            df["consecutive_days"], errors="coerce").fillna(1).astype(int)
 
     return df
 
