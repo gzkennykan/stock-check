@@ -58,9 +58,6 @@ _EXCLUDED_DIR_PARTS = frozenset({
     ".mypy_cache", ".ruff_cache", ".pytest_cache", ".tox", ".eggs",
 })
 
-# 兼容 3.11+ 的 except* 语法。
-_TRY_NODES = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
-
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # 真正的 noqa 标记形如 ``# noqa`` / ``#noqa`` / ``# noqa: F401``；
 # 必须紧跟 ``#``，以免把普通注释里出现的「noqa」字样误当豁免（否则会漏检）。
@@ -117,29 +114,54 @@ def _bound_names(node) -> list[str] | None:
 
 
 def _collect_imports(tree: ast.AST) -> list[tuple[ast.AST, bool]]:
-    """收集所有 import 节点，附「是否处于 ImportError-探测 try 体内」标记。"""
+    """收集所有 import 节点，附「是否处于 ImportError-探测 try 体内」标记。
+
+    [M5-C 修复] 旧版用「只判 node 的子节点」的递归 ``_walk``：调用方以**语句本身**
+    为 ``node`` 传入（如 try 体逐语句遍历）时，``ast.iter_child_nodes(Import)`` 只产出
+    ``alias``，于是「try / else / finally 体内的**直接语句** import」**从未被采集**——
+    既造成漏报盲区，也使「依赖探测」豁免对最常见形态（``try: import x except ImportError:``）
+    形同未实现。现改为带**作用域计数**的 ``NodeVisitor``，凡词法上位于捕获 ImportError 的
+    ``try`` 体内的 import 一律计数 > 0（含嵌套）；``else`` / ``finally`` / handler 体
+    一律不加计数（非探测语义）。
+    """
     found: list[tuple[ast.AST, bool]] = []
 
-    def _walk(node: ast.AST, in_import_try: bool) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, _TRY_NODES):
-                body_flagged = in_import_try or any(
-                    _handler_catches_import_error(h) for h in child.handlers
-                )
-                for stmt in child.body:                  # try 体 → 继承/新增豁免
-                    _walk(stmt, body_flagged)
-                for h in child.handlers:                 # except 体 → 不新增豁免
-                    _walk(h, in_import_try)
-                for stmt in getattr(child, "orelse", []):    # else 体 → 不新增
-                    _walk(stmt, in_import_try)
-                for stmt in getattr(child, "finalbody", []):  # finally 体 → 不新增
-                    _walk(stmt, in_import_try)
-                continue
-            if isinstance(child, (ast.Import, ast.ImportFrom)):
-                found.append((child, in_import_try))
-            _walk(child, in_import_try)
+    class _ImportCollector(ast.NodeVisitor):
+        """作用域计数 visitor：进入「探测 try 体」计数 +1，离开 -1。"""
 
-    _walk(tree, False)
+        def __init__(self) -> None:
+            self.in_import_try = 0
+
+        def _visit_try(self, node) -> None:
+            flagged = bool(node.handlers) and any(
+                _handler_catches_import_error(h) for h in node.handlers
+            )
+            if flagged:
+                self.in_import_try += 1
+            for stmt in node.body:                    # try 体 → 计数 +1（若探测）
+                self.visit(stmt)
+            if flagged:
+                self.in_import_try -= 1
+            for h in node.handlers:                   # except 体 → 不加计数（不传染）
+                self.visit(h)
+            for stmt in getattr(node, "orelse", []):      # else 体 → 不加计数
+                self.visit(stmt)
+            for stmt in getattr(node, "finalbody", []):   # finally 体 → 不加计数
+                self.visit(stmt)
+
+        def visit_Try(self, node) -> None:            # ast.NodeVisitor 约定的驼峰入口
+            self._visit_try(node)
+
+        def visit_Import(self, node) -> None:
+            found.append((node, self.in_import_try > 0))
+
+        def visit_ImportFrom(self, node) -> None:
+            found.append((node, self.in_import_try > 0))
+
+    if hasattr(ast, "TryStar"):                       # 兼容 ``except*``（3.11+）
+        _ImportCollector.visit_TryStar = _ImportCollector._visit_try
+
+    _ImportCollector().visit(tree)
     return found
 
 
@@ -316,14 +338,50 @@ def test_noqa_requires_hash_marker(tmp_path):
     assert find_unused_imports(marker) == []        # ``#noqa``（无空格）也应放行
 
 
-def test_exemption_import_probe_try_is_load_bearing(tmp_path):
-    """try/except ImportError 豁免必须真实生效：移出 try 后同一 import 被检出。"""
-    inside = _write(tmp_path, "probe_in.py",
-                    "try:\n    import talib\n    _HAS = True\nexcept ImportError:\n    _HAS = False\n")
-    assert find_unused_imports(inside) == []          # 在探测 try 内 → 放行
+def test_import_probe_try_exemption_discriminates(tmp_path):
+    """try/except ImportError 豁免必须**承重且精确**：只有捕获 ImportError 的 try 体豁免。
 
+    判别性用例（关键，防橡皮图章）：**非** ImportError 处理器 / ``else`` 体 /
+    ``finally`` 体 / handler 体内 的未使用 import **必须被抓到**——否则删掉豁免逻辑
+    本测试照样全绿，又沦为"无法失败"的橡皮图章（M5-C 修复的正是此类缺陷）。
+    """
+    cases = [
+        # ── 捕获 ImportError 家族 → 豁免（try 体内直接 import） ──
+        ("try 体 + except ImportError",
+         "try:\n    import talib\nexcept ImportError:\n    pass\n", []),
+        ("try 体 + except ModuleNotFoundError",
+         "try:\n    import talib\nexcept ModuleNotFoundError:\n    pass\n", []),
+        ("try 体 + except (ValueError, ImportError)",
+         "try:\n    import talib\nexcept (ValueError, ImportError):\n    pass\n", []),
+        # ── 判别性：不吞 ImportError 的处理器 → 不得豁免 ──
+        ("try 体 + except ValueError（不可能吞 ImportError）",
+         "try:\n    import talib\nexcept ValueError:\n    pass\n", ["talib:2"]),
+        ("try 体 + except Exception（不可能吞 ImportError）",
+         "try:\n    import talib\nexcept Exception:\n    pass\n", ["talib:2"]),
+        # ── 判别性：else 体直接 import → 非探测语义，不得豁免 ──
+        ("else 体直接 import",
+         "try:\n    import os\nexcept ImportError:\n    pass\nelse:\n    import shutil\n",
+         ["shutil:6"]),
+        # ── 判别性：finally 体直接 import → 不得豁免（且无 handler 时 try 体也不豁免） ──
+        ("finally 体直接 import",
+         "try:\n    import os\nfinally:\n    import shutil\n", ["os:2", "shutil:4"]),
+        # ── try 体内**嵌套** import（如 if 内）仍应豁免 ──
+        ("try 体内 if 嵌套 import（仍豁免）",
+         "try:\n    if True:\n        import talib\nexcept ImportError:\n    pass\n", []),
+        # ── 判别性：豁免不传染给 handler 体 ──
+        ("except 处理器体内未使用 import（豁免不传染）",
+         "try:\n    import os\nexcept ImportError:\n    import talib\n", ["talib:4"]),
+    ]
+    for idx, (label, body, expected) in enumerate(cases):
+        target = _write(tmp_path, f"case_{idx}.py", body)
+        got = find_unused_imports(target)
+        assert got == expected, f"[{label}] 期望 {expected}，实得 {got}\n源码:\n{body}"
+
+
+def test_import_probe_try_exemption_outside_try(tmp_path):
+    """移出 try 后同一 import 必须被检出（补充覆盖：非 try 顶层的裸 import）。"""
     outside = _write(tmp_path, "probe_out.py", "import talib\n")
-    assert find_unused_imports(outside) == ["talib:1"]  # 移出 try → 抓到
+    assert find_unused_imports(outside) == ["talib:1"]
 
 
 def test_future_import_is_exempt(tmp_path):
