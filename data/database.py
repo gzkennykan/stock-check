@@ -1999,6 +1999,38 @@ def _explicit_insert(conn, table: str, df: pd.DataFrame,
     return len(df)
 
 
+def _upsert_by_key(conn, table: str, df: pd.DataFrame,
+                   notnull_cols: tuple[str, ...], conflict_col: str) -> int:
+    """按 ``conflict_col`` upsert：**只覆盖本次 df 提供的列**，未提供的列保留原值。
+
+    用于「多个上游源先后写同一批键」的场景（如 ``industry_spot`` 的 summary 源 +
+    fund_flow 源）。整体 ``DELETE``+``INSERT`` 会让后写者清空先写者独有列；upsert 只更新
+    本次带来的列，从而两源互补。``conflict_col`` 必须建有 PRIMARY KEY / UNIQUE 约束。
+    """
+    table_cols = [d[0] for d in conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
+    insert_cols = [c for c in df.columns if c in table_cols]
+    missing = [c for c in notnull_cols if c not in insert_cols]
+    if missing:
+        raise ValueError(f"{table}: 写入列缺少 NOT NULL 列 {missing}；可写列={insert_cols}")
+    for c in notnull_cols:
+        if df[c].isna().any():
+            raise ValueError(f"{table}: NOT NULL 列 {c} 含空值，拒绝写入")
+    if conflict_col not in insert_cols:
+        raise ValueError(f"{table}: 冲突列 {conflict_col} 不在写入列内（可写列={insert_cols}）")
+    col_list = ", ".join(insert_cols)
+    set_cols = [c for c in insert_cols if c != conflict_col]
+    on_conflict = (f"DO UPDATE SET {', '.join(f'{c} = EXCLUDED.{c}' for c in set_cols)}"
+                   if set_cols else "DO NOTHING")
+    sql = (f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM write_df "
+           f"ON CONFLICT ({conflict_col}) {on_conflict}")
+    conn.register("write_df", df)
+    try:
+        conn.execute(sql)
+    finally:
+        conn.unregister("write_df")
+    return len(df)
+
+
 # ── 行业实时行情上游列名映射（两套真实数据源，逐列实测）──
 _INDUSTRY_SPOT_COL_MAP: dict[str, str] = {
     # ak.stock_board_industry_summary_ths()
@@ -2045,11 +2077,15 @@ _FINANCIAL_COL_MAP: dict[str, str] = {
 # ── 行业板块实时行情 ──
 
 def insert_industry_spot(df: pd.DataFrame, snapshot_date: str) -> int:
-    """将行业实时行情写入 DB（先删当日快照再写）。
+    """将行业实时行情写入 DB（按 ``name`` upsert，两源互补不互相覆盖）。
 
     上游两套真实列名（逐列实测）：
-      * ``ak.stock_board_industry_summary_ths()``：板块/涨跌幅/总成交额/净流入/上涨家数/下跌家数
-      * ``ak.stock_fund_flow_industry(symbol="即时")``：行业/行业-涨跌幅/净额
+      * ``ak.stock_board_industry_summary_ths()``（90 行）：板块/涨跌幅/总成交额/净流入/上涨家数/下跌家数
+      * ``ak.stock_fund_flow_industry(symbol="即时")``（90 行）：行业/行业-涨跌幅/净额
+
+    两源行业名集合实测**完全一致**（90∩90，无并集扩张），二者先后写同一批 name。
+    故用 ``ON CONFLICT(name) DO UPDATE`` 只覆盖本次 df 提供的列：summary 源的
+    turnover/up_count/down_count 不会被随后的 fund_flow 源清空（反之 fund_flow 亦然）。
     """
     conn = get_connection(read_only=False)
     try:
@@ -2062,8 +2098,10 @@ def insert_industry_spot(df: pd.DataFrame, snapshot_date: str) -> int:
         df["snapshot_date"] = snapshot_date
         df = df[[c for c in ("name", "pct_change", "fund_flow", "turnover",
                              "up_count", "down_count", "snapshot_date") if c in df.columns]]
-        conn.execute("DELETE FROM industry_spot WHERE snapshot_date = ?", [snapshot_date])
-        return _explicit_insert(conn, "industry_spot", df, ("name", "snapshot_date"))
+        df = df.drop_duplicates(subset="name", keep="last")
+        _assert_key_not_null(df, ("name",), "insert_industry_spot")
+        return _upsert_by_key(conn, "industry_spot", df,
+                              ("name", "snapshot_date"), "name")
     finally:
         conn.close()
 
