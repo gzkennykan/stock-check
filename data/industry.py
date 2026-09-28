@@ -1,9 +1,12 @@
 """
 行业板块数据模块：行业分类、行业指数、板块热度分析、资金流向
 """
+import logging
 import pandas as pd
 from pathlib import Path
 from utils import retry
+
+logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 
@@ -17,8 +20,8 @@ def fetch_industry_list() -> list[str]:
             names = industries["industry_name"].tolist()
             if names:
                 return sorted(names)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("读取行业成分股缓存失败，回退 API: %s", e)
     # DB 无数据：从 API 获取
     import akshare as ak
     try:
@@ -85,8 +88,8 @@ def fetch_industry_spot() -> pd.DataFrame:
         if not df.empty:
             try:
                 insert_industry_spot(df, today)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("写入 industry_spot（summary）失败: %s", e)
         return df
     except Exception as e:
         # 3) API 失败 → 退回 DB 缓存（即使不是今天）
@@ -116,8 +119,8 @@ def fetch_industry_fund_flow() -> pd.DataFrame:
         if not df.empty:
             try:
                 insert_industry_spot(df, today)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("写入 industry_spot（fund_flow）失败: %s", e)
         return df
     except Exception as e:
         if latest:
@@ -134,8 +137,8 @@ def _get_industry_code(industry_name: str) -> str | None:
             match = df[df["name"] == industry_name]
             if not match.empty:
                 return str(match.iloc[0]["code"])
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("获取行业代码失败 %s: %s", industry_name, e)
     return None
 
 
@@ -243,8 +246,8 @@ def fetch_industry_stocks(industry_name: str) -> pd.DataFrame:
                 records.append(rec)
         if records:
             insert_industry_stocks(industry_name, records)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("写入 industry_stocks 失败 %s: %s", industry_name, e)
 
     return df
 

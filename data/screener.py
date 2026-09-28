@@ -1,11 +1,14 @@
 """
 A股选股筛选器：从 Sina 源获取全市场行情，按条件过滤
 """
+import logging
 import numpy as np
 import pandas as pd
 from datetime import datetime
 from pathlib import Path
 from utils import get_cache_ttl
+
+logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _CACHE_FILE = _CACHE_DIR / "_screener_cache.csv"
@@ -322,8 +325,8 @@ def get_fund_flow_data(force_refresh: bool = False) -> pd.DataFrame:
         try:
             from data.fund_flow import sync_fund_flow_snapshot
             sync_fund_flow_snapshot(force=False)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("资金流自愈同步失败（将回退缓存读取）: %s", e)
         # 同步可能写入/更新了数据，清掉 TTL 缓存，重新读取
         invalidate_cache()
         trade_date = get_common_trading_date()  # 同步后再查一次
@@ -592,8 +595,8 @@ def _fetch_profitability_data(force_refresh: bool = False) -> pd.DataFrame:
     # 写入 DB（CSV 保留向后兼容）
     try:
         insert_stock_profitability(df)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("写入 stock_profitability 失败: %s", e)
 
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
     df.to_csv(_PROFIT_CACHE_FILE, index=False)

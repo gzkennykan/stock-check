@@ -2,8 +2,11 @@
 财务数据模块：基本面指标获取（ROE、营收增速、毛利率、负债率等）
 数据源: 新浪财经 stock_financial_abstract（覆盖银行/非银全行业）
 """
+import logging
 import pandas as pd
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 
@@ -69,6 +72,11 @@ def _parse_sina_abstract(df: pd.DataFrame, symbol: str) -> dict | None:
             if key in result:
                 result[key] = float(result[key])
 
+        # 报告期（financial_data.report_period 为 NOT NULL）：
+        # 取最新一个报告期列（YYYYMMDD）→ "YYYY-MM-DD"，否则写库会因缺列被拒。
+        latest_dc = max(date_cols)
+        result["report_period"] = f"{latest_dc[:4]}-{latest_dc[4:6]}-{latest_dc[6:]}"
+
         return result
     except Exception:
         return None
@@ -101,8 +109,8 @@ def fetch_financial_indicators(symbol: str) -> dict | None:
         try:
             db_df = pd.DataFrame([result])
             insert_financial_data(db_df)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("写入 financial_data 失败 symbol=%s: %s", symbol, e)
 
         # 股票名称
         try:
@@ -111,8 +119,8 @@ def fetch_financial_indicators(symbol: str) -> dict | None:
             match = stocks[stocks["code"] == symbol]
             if not match.empty:
                 result["name"] = str(match.iloc[0]["name"])
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("补充股票名称失败 symbol=%s: %s", symbol, e)
 
         return result
     except Exception:

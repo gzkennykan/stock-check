@@ -1,11 +1,14 @@
 """
 龙虎榜数据模块：新浪源（无墙）+ 个股席位明细抓取
 """
+import logging
 import pandas as pd
 import requests
 from datetime import datetime
 from pathlib import Path
 from utils import retry
+
+logger = logging.getLogger(__name__)
 
 _LHB_CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _LHB_SEAT_DIR = _LHB_CACHE_DIR / "lhb_seats"
@@ -24,8 +27,8 @@ def _cleanup_old_lhb_caches(keep_days: int = 7):
         try:
             if f.stat().st_mtime < cutoff:
                 f.unlink()
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("清理旧龙虎榜缓存失败 %s: %s", f, e)
 
 
 def _lhb_type(symbol: str) -> str:
@@ -49,7 +52,10 @@ def _fetch_lhb_daily_sina(date: str) -> pd.DataFrame:
     try:
         raw = ak.stock_lhb_detail_daily_sina(date=date)
     except Exception as e:
-        raise RuntimeError(f"AKShare 龙虎榜接口调用失败: {e}")
+        # akshare 内部会因上游偶发缺列（如 '股票代码'）抛 KeyError——间歇性脏数据，
+        # 不应让整批龙虎榜同步失败：记日志并跳过该日（返回空表），由上层 DB 缓存兜底。
+        logger.warning("龙虎榜接口调用失败，跳过该日 date=%s: %r", date, e)
+        return pd.DataFrame()
 
     if raw is None or raw.empty:
         return pd.DataFrame()
@@ -238,7 +244,7 @@ def get_lhb_daily(date: str | None = None, force_refresh: bool = False) -> pd.Da
     # 3) 写入 DB
     try:
         insert_lhb_daily(merged)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("写入 lhb_daily 失败 date=%s: %s", date, e)
 
     return merged

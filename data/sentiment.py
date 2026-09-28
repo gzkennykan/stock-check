@@ -11,7 +11,11 @@
 """
 from datetime import datetime, timedelta, date
 
+import logging
+
 import pandas as pd
+
+logger = logging.getLogger(__name__)
 
 
 # ── 中文情绪词典 ──
@@ -104,8 +108,8 @@ def fetch_stock_news(symbol: str, max_pages: int = 3) -> pd.DataFrame:
         cached = get_stock_news_db(symbol, n_days=db_cache_days)
         if not cached.empty:
             return _normalize_cached_news(cached)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("读取 stock_news 缓存失败 symbol=%s: %s", symbol, e)
 
     # 2) 直接调用东方财富个股公告 API
     try:
@@ -139,8 +143,8 @@ def fetch_stock_news(symbol: str, max_pages: int = 3) -> pd.DataFrame:
         if "pub_time" in db_df.columns:
             db_df["pub_date"] = pd.to_datetime(db_df["pub_time"], errors="coerce").dt.date
         insert_stock_news(db_df[["symbol", "pub_date", "title", "sentiment_score"]])
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("写入 stock_news 失败 symbol=%s: %s", symbol, e)
 
     return df
 

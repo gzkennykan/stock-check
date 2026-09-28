@@ -2,10 +2,13 @@
 涨停板数据模块：东方财富涨停板池 + 强势股 + 炸板监控
 数据源: 东方财富 (AKShare)
 """
+import logging
 import pandas as pd
 from datetime import datetime
 from pathlib import Path
 from utils import retry
+
+logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _ZT_CACHE_FILE = _CACHE_DIR / "_zt_pool_cache.csv"
@@ -236,8 +239,8 @@ def get_zt_pool(date: str | None = None, force_refresh: bool = False) -> pd.Data
         df["date"] = date
         try:
             insert_zt_pool(df, date, "zt")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("写入 zt_pool_daily(zt) 失败 date=%s: %s", date, e)
     return df
 
 
@@ -255,8 +258,8 @@ def get_zt_strong(force_refresh: bool = False) -> pd.DataFrame:
     if not df.empty:
         try:
             insert_zt_pool(df, date, "strong")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("写入 zt_pool_daily(strong) 失败 date=%s: %s", date, e)
     return df
 
 
@@ -274,8 +277,8 @@ def get_zt_broken(force_refresh: bool = False) -> pd.DataFrame:
     if not df.empty:
         try:
             insert_zt_pool(df, date, "broken")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("写入 zt_pool_daily(broken) 失败 date=%s: %s", date, e)
     return df
 
 
@@ -296,8 +299,8 @@ def get_zt_previous(date: str | None = None, force_refresh: bool = False) -> pd.
         df["query_date"] = date
         try:
             insert_zt_pool(df, date, "previous")
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("写入 zt_pool_daily(previous) 失败 date=%s: %s", date, e)
     return df
 
 
