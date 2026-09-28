@@ -1,12 +1,11 @@
 {
-  "generated_at": "2026-09-27T22:21:47",
-  "count": 45,
+  "generated_at": "2026-09-28T16:58:39",
+  "count": 44,
   "keys": [
     "WA-1:financial_data",
     "WA-1:industry_spot",
     "WA-1:industry_stocks",
     "WA-1:lhb_daily",
-    "WA-1:margin_data",
     "WA-1:stock_news",
     "WA-1:stock_profitability",
     "WA-1:zt_pool_daily",
