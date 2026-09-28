@@ -1911,36 +1911,159 @@ def compute_correlation(symbols: list[str], start: str, end: str) -> pd.DataFram
 # 数据策略统一：新增表的 CRUD 函数
 # ══════════════════════════════════════════════════════════════════
 
+# ── M5-D 第二批：写库正确性基础设施 ──
+#
+# 故障背景（2026-09-28 实测）：industry_spot / industry_stocks / financial_data /
+# zt_pool_daily / lhb_daily / stock_profitability / stock_news 七张表长期 0 行。
+# 根因**不是**「上游没数据」，而是 insert_* 两类写库缺陷被调用方 `except: pass` 吞掉：
+#   ① 按位置写入 `INSERT INTO <t> SELECT * FROM write_df`：只要 write_df 的列数/顺序
+#      与建表 DDL 不一致（少列 / 多列 / 换名），DuckDB 抛 BinderException；
+#   ② 上游用 `code` / `date` / `profit_growth` 等**非标准列名**，导致 NOT NULL 列
+#      （symbol / trade_date / report_period…）缺席 → ConstraintException。
+# 对策：统一走「显式列名 INSERT」+「NOT NULL 列强校验」，并在写入前把上游键列
+# 归一为标准名（symbol / name）。
+
+# 上游「代码 / 名称」类列名 → 表标准列名（逐列实测确定，勿臆造）。
+_KEY_COL_ALIASES: dict[str, str] = {
+    "code": "symbol",
+    "代码": "symbol",
+    "股票代码": "symbol",
+    "stock_code": "symbol",
+    "ts_code": "symbol",
+    "名称": "name",
+    "股票简称": "name",
+    "stock_name": "name",
+}
+
+
+def _rename_to_standard_keys(df: pd.DataFrame) -> pd.DataFrame:
+    """把上游「代码/名称」类列重命名为标准 ``symbol`` / ``name``。
+
+    仅在目标列尚不存在时重命名，且一个目标列只取首个命中的别名，避免覆盖调用方
+    已提供的标准列。无匹配时原样返回（不做多余拷贝）。
+    """
+    rename: dict[str, str] = {}
+    for src, dst in _KEY_COL_ALIASES.items():
+        if src in df.columns and dst not in df.columns and dst not in rename.values():
+            rename[src] = dst
+    return df.rename(columns=rename) if rename else df
+
+
+def _assert_key_not_null(df: pd.DataFrame, cols: tuple[str, ...], where: str) -> None:
+    """校验必需键列存在且非空；否则抛显式异常（不让非法数据抵达 DuckDB）。"""
+    missing = [c for c in cols if c not in df.columns]
+    if missing:
+        raise ValueError(f"{where}: 缺少必需列 {missing}（现有列={list(df.columns)}）")
+    for c in cols:
+        if df[c].isna().any():
+            raise ValueError(f"{where}: 必需列 {c} 含空值，拒绝写入")
+
+
+def _to_iso_date(value) -> str:
+    """把 ``'YYYYMMDD'`` / ``'YYYY-MM-DD'`` / ``date`` / ``datetime`` 归一为 ISO ``'YYYY-MM-DD'``。
+
+    DuckDB 的 DATE 列与 ``'20260928'`` 这类非 ISO 字符串直接比较会被拒
+    （``ConversionException: expected format is (YYYY-MM-DD)``），读/删前必须归一。
+    """
+    return pd.to_datetime(str(value)).strftime("%Y-%m-%d")
+
+
+def _explicit_insert(conn, table: str, df: pd.DataFrame,
+                     notnull_cols: tuple[str, ...]) -> int:
+    """把 ``df`` 按**显式列名**写入 ``table``（消除「按位置 INSERT」的列序耦合）。
+
+    * ``insert_cols`` = ``df`` 的列 ∩ ``table`` 的真实列（从 DDL 实时读取）；
+    * 强校验 ``notnull_cols`` 必须全部落在 ``insert_cols`` 内且不含空值，否则**提前
+      raise**（不让非法数据抵达 DuckDB 再抛 ConstraintException）；
+    * ``updated_at`` 等有默认值的列不写，由 ``DEFAULT CURRENT_TIMESTAMP`` 填充。
+
+    返回写入行数。
+    """
+    table_cols = [d[0] for d in conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
+    insert_cols = [c for c in df.columns if c in table_cols]
+    missing = [c for c in notnull_cols if c not in insert_cols]
+    if missing:
+        raise ValueError(
+            f"{table}: 写入列缺少 NOT NULL 列 {missing}；"
+            f"可写列={insert_cols}，表列={table_cols}"
+        )
+    for c in notnull_cols:
+        if df[c].isna().any():
+            raise ValueError(f"{table}: NOT NULL 列 {c} 含空值，拒绝写入")
+    col_list = ", ".join(insert_cols)
+    conn.register("write_df", df)
+    try:
+        conn.execute(f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM write_df")
+    finally:
+        conn.unregister("write_df")
+    return len(df)
+
+
+# ── 行业实时行情上游列名映射（两套真实数据源，逐列实测）──
+_INDUSTRY_SPOT_COL_MAP: dict[str, str] = {
+    # ak.stock_board_industry_summary_ths()
+    "板块": "name",
+    "涨跌幅": "pct_change",
+    "净流入": "fund_flow",
+    "总成交额": "turnover",
+    "上涨家数": "up_count",
+    "下跌家数": "down_count",
+    # ak.stock_fund_flow_industry(symbol="即时")
+    "行业": "name",
+    "行业-涨跌幅": "pct_change",
+    "净额": "fund_flow",
+    # 已标准列（幂等；防上游改回英文列名时被丢）
+    "name": "name",
+    "pct_change": "pct_change",
+    "fund_flow": "fund_flow",
+    "turnover": "turnover",
+    "up_count": "up_count",
+    "down_count": "down_count",
+}
+
+# ── 财务指标上游列名 → financial_data 表列（逐列实测）──
+_FINANCIAL_COL_MAP: dict[str, str] = {
+    "symbol": "symbol",
+    "report_period": "report_period",
+    "roe": "roe",
+    "roa": "roa",
+    "gross_margin": "gross_margin",
+    "net_margin": "net_margin",
+    "revenue_yoy": "revenue_yoy",
+    "profit_yoy": "profit_yoy",
+    "debt_ratio": "debt_ratio",
+    "eps": "eps",
+    "bps": "bps",
+    "current_ratio": "current_ratio",
+    "quick_ratio": "quick_ratio",
+    "total_revenue": "revenue",      # 上游「营业总收入」→ 表 revenue
+    "total_assets": "total_assets",
+    "net_profit": "net_profit",
+}
+
+
 # ── 行业板块实时行情 ──
 
 def insert_industry_spot(df: pd.DataFrame, snapshot_date: str) -> int:
-    """将行业实时行情写入 DB（upsert 语义）"""
+    """将行业实时行情写入 DB（先删当日快照再写）。
+
+    上游两套真实列名（逐列实测）：
+      * ``ak.stock_board_industry_summary_ths()``：板块/涨跌幅/总成交额/净流入/上涨家数/下跌家数
+      * ``ak.stock_fund_flow_industry(symbol="即时")``：行业/行业-涨跌幅/净额
+    """
     conn = get_connection(read_only=False)
     try:
         _ensure_tables(conn)
         df = df.copy()
+        df = df.rename(
+            columns={k: v for k, v in _INDUSTRY_SPOT_COL_MAP.items() if k in df.columns}
+        )
+        df = df.loc[:, ~df.columns.duplicated()]
         df["snapshot_date"] = snapshot_date
-        cols = {}
-        for c in df.columns:
-            if "名称" in str(c) or "name" in str(c).lower():
-                cols[c] = "name"
-            elif "涨跌幅" in str(c) or "pct" in str(c).lower():
-                cols[c] = "pct_change"
-            elif "资金" in str(c) or "flow" in str(c).lower():
-                cols[c] = "fund_flow"
-            elif "成交额" in str(c) or "turnover" in str(c).lower():
-                cols[c] = "turnover"
-        df = df.rename(columns=cols)
-        needed = ["name", "snapshot_date"]
-        for c in ["pct_change", "fund_flow", "turnover"]:
-            if c in df.columns:
-                needed.append(c)
-        df = df[[c for c in needed if c in df.columns]]
+        df = df[[c for c in ("name", "pct_change", "fund_flow", "turnover",
+                             "up_count", "down_count", "snapshot_date") if c in df.columns]]
         conn.execute("DELETE FROM industry_spot WHERE snapshot_date = ?", [snapshot_date])
-        conn.register("write_df", df)
-        conn.execute("INSERT INTO industry_spot SELECT * FROM write_df")
-        conn.unregister("write_df")
-        return len(df)
+        return _explicit_insert(conn, "industry_spot", df, ("name", "snapshot_date"))
     finally:
         conn.close()
 
@@ -1978,27 +2101,24 @@ def get_industry_spot_latest_date() -> str | None:
 # ── 行业成分股 ──
 
 def insert_industry_stocks(industry_name: str, stocks: list[dict]) -> int:
-    """写入某行业成分股列表到 DB"""
+    """写入某行业成分股列表到 DB（先删同行业再写）。
+
+    上游 records 键为 ``code`` / ``name``（见 ``industry.fetch_industry_stocks``）。
+    """
     conn = get_connection(read_only=False)
     try:
         _ensure_tables(conn)
         df = pd.DataFrame(stocks)
         if df.empty:
             return 0
+        df = _rename_to_standard_keys(df)          # code → symbol
         df["industry_name"] = industry_name
-        if "code" in df.columns and "symbol" not in df.columns:
-            df["symbol"] = df["code"].astype(str).str.strip()
-        if "name" in df.columns and "stock_name" not in df.columns:
+        if "stock_name" not in df.columns and "name" in df.columns:
             df["stock_name"] = df["name"].astype(str)
-        cols = ["industry_name", "symbol"]
-        if "stock_name" in df.columns:
-            cols.append("stock_name")
-        df = df[[c for c in cols if c in df.columns]]
+        df = df[[c for c in ("industry_name", "symbol", "stock_name") if c in df.columns]]
+        _assert_key_not_null(df, ("industry_name", "symbol"), "insert_industry_stocks")
         conn.execute("DELETE FROM industry_stocks WHERE industry_name = ?", [industry_name])
-        conn.register("write_df", df)
-        conn.execute("INSERT INTO industry_stocks SELECT * FROM write_df")
-        conn.unregister("write_df")
-        return len(df)
+        return _explicit_insert(conn, "industry_stocks", df, ("industry_name", "symbol"))
     finally:
         conn.close()
 
@@ -2038,36 +2158,34 @@ def is_industry_stocks_cached(industry_name: str) -> bool:
 # ── 财务指标 ──
 
 def insert_financial_data(df: pd.DataFrame) -> int:
-    """写入财务指标到 DB（按 symbol + report_period 去重追加）"""
+    """写入财务指标到 DB（按 symbol + report_period 去重追加）。
+
+    上游列名逐列实测映射见 ``_FINANCIAL_COL_MAP``（含 ``total_revenue`` → ``revenue``）。
+    ``report_period`` 为 NOT NULL，由 ``fundamental._parse_sina_abstract`` 补齐。
+    """
     conn = get_connection(read_only=False)
     try:
         _ensure_tables(conn)
         if df.empty:
             return 0
-        rename = {}
-        for c in df.columns:
-            cn = str(c).lower().replace(" ", "_")
-            for std in ["symbol", "report_period", "roe", "roa", "gross_margin",
-                         "net_margin", "revenue_yoy", "profit_yoy", "debt_ratio",
-                         "eps", "bps", "current_ratio", "quick_ratio",
-                         "total_assets", "revenue", "net_profit"]:
-                if cn == std or cn.replace("_", "") == std.replace("_", ""):
-                    rename[c] = std
-                    break
-        df = df.rename(columns=rename)
+        df = df.rename(
+            columns={k: v for k, v in _FINANCIAL_COL_MAP.items() if k in df.columns}
+        )
+        df = df.loc[:, ~df.columns.duplicated()]
+        _assert_key_not_null(df, ("symbol", "report_period"), "insert_financial_data")
         df["symbol"] = df["symbol"].astype(str).str.strip()
-        existing = set(conn.execute("SELECT symbol, report_period FROM financial_data").fetchall())
+        # 两侧 report_period 归一到 str（DB 为 VARCHAR）：避免 pandas 3.x 合并键异构类型报错。
+        df["report_period"] = df["report_period"].astype(str)
+        existing = conn.execute("SELECT symbol, report_period FROM financial_data").fetchall()
         if existing:
             keys = pd.DataFrame(existing, columns=["symbol", "report_period"])
             keys["symbol"] = keys["symbol"].astype(str)
+            keys["report_period"] = keys["report_period"].astype(str)
             df = df.merge(keys, on=["symbol", "report_period"], how="left", indicator=True)
             df = df[df["_merge"] == "left_only"].drop(columns=["_merge"])
         if df.empty:
             return 0
-        conn.register("write_df", df)
-        conn.execute("INSERT INTO financial_data SELECT * FROM write_df")
-        conn.unregister("write_df")
-        return len(df)
+        return _explicit_insert(conn, "financial_data", df, ("symbol", "report_period"))
     finally:
         conn.close()
 
@@ -2109,24 +2227,29 @@ def get_latest_financial(symbol: str) -> dict | None:
 # ── 涨停板池 ──
 
 def insert_zt_pool(df: pd.DataFrame, trade_date: str, pool_type: str) -> int:
-    """写入涨停板池数据（先删当天同类型再插入）"""
+    """写入涨停板池数据（先删当天同类型再插入）。
+
+    上游 ``_fetch_zt_pool`` / ``_fetch_zt_strong`` / ``_fetch_zt_broken`` /
+    ``_fetch_zt_previous`` 产出的是 ``code`` 列（**非** ``symbol``），必须归一为标准列名，
+    否则 NOT NULL 的 ``symbol`` 缺席 → 写入静默失败（本批修复目标之一）。
+    """
     conn = get_connection(read_only=False)
     try:
         _ensure_tables(conn)
         if df.empty:
             return 0
         df = df.copy()
-        df["trade_date"] = pd.to_datetime(trade_date).date()
+        df = _rename_to_standard_keys(df)          # code → symbol
+        _assert_key_not_null(df, ("symbol",), "insert_zt_pool")
+        # 归一为 datetime.date：DELETE 与写入都必须与 DATE 列同型，否则
+        # `trade_date = '20260928'` 会抛 ConversionException（同删同插的第 2 次调用即炸）。
+        td = pd.to_datetime(trade_date).date()
+        df["trade_date"] = td
         df["pool_type"] = pool_type
         conn.execute("DELETE FROM zt_pool_daily WHERE trade_date = ? AND pool_type = ?",
-                      [trade_date, pool_type])
-        conn.register("write_df", df)
-        cols = conn.execute("SELECT * FROM zt_pool_daily LIMIT 0").description
-        existing_cols = [d[0] for d in cols]
-        insert_cols = [c for c in df.columns if c in existing_cols]
-        conn.execute(f"INSERT INTO zt_pool_daily ({', '.join(insert_cols)}) SELECT {', '.join(insert_cols)} FROM write_df")
-        conn.unregister("write_df")
-        return len(df)
+                      [td, pool_type])
+        return _explicit_insert(conn, "zt_pool_daily", df,
+                                ("symbol", "trade_date", "pool_type"))
     finally:
         conn.close()
 
@@ -2142,6 +2265,9 @@ def get_zt_pool_db(trade_date: str = None, pool_type: str = None) -> pd.DataFram
             if r is None or r[0] is None:
                 return pd.DataFrame()
             trade_date = str(r[0])
+        else:
+            # 归一为 ISO：DATE 列与 'YYYYMMDD' 直接比较会被 DuckDB 拒（ConversionException）。
+            trade_date = _to_iso_date(trade_date)
         if pool_type:
             return conn.execute(
                 "SELECT * FROM zt_pool_daily WHERE trade_date = ? AND pool_type = ? ORDER BY pct_change DESC",
@@ -2158,24 +2284,35 @@ def get_zt_pool_db(trade_date: str = None, pool_type: str = None) -> pd.DataFram
 # ── 龙虎榜 ──
 
 def insert_lhb_daily(df: pd.DataFrame) -> int:
-    """写入龙虎榜日数据（去重追加）"""
+    """写入龙虎榜日数据（去重追加）。
+
+    上游 merged 产出 ``code`` / ``date`` 列（**非** ``symbol`` / ``trade_date``），
+    见 ``lhb.get_lhb_daily``。
+    """
     conn = get_connection(read_only=False)
     try:
         _ensure_tables(conn)
         if df.empty:
             return 0
-        existing = set(conn.execute("SELECT symbol, trade_date FROM lhb_daily").fetchall())
+        df = df.copy()
+        df = _rename_to_standard_keys(df)          # code → symbol
+        if "trade_date" not in df.columns and "date" in df.columns:
+            df["trade_date"] = df["date"]
+        _assert_key_not_null(df, ("symbol", "trade_date"), "insert_lhb_daily")
+        df["symbol"] = df["symbol"].astype(str).str.strip()
+        # 归一到 datetime64：DB 侧 DATE → datetime.date，直接与 datetime64 合并会抛
+        # ValueError（pandas 3.x 禁止 datetime64↔object 合并键）→ 二次调用写库失败。
+        df["trade_date"] = pd.to_datetime(df["trade_date"], errors="coerce")
+        existing = conn.execute("SELECT symbol, trade_date FROM lhb_daily").fetchall()
         if existing:
             keys = pd.DataFrame(existing, columns=["symbol", "trade_date"])
             keys["symbol"] = keys["symbol"].astype(str)
+            keys["trade_date"] = pd.to_datetime(keys["trade_date"])
             df = df.merge(keys, on=["symbol", "trade_date"], how="left", indicator=True)
             df = df[df["_merge"] == "left_only"].drop(columns=["_merge"])
         if df.empty:
             return 0
-        conn.register("write_df", df)
-        conn.execute("INSERT INTO lhb_daily SELECT * FROM write_df")
-        conn.unregister("write_df")
-        return len(df)
+        return _explicit_insert(conn, "lhb_daily", df, ("symbol", "trade_date"))
     finally:
         conn.close()
 
@@ -2191,6 +2328,9 @@ def get_lhb_daily_db(trade_date: str = None) -> pd.DataFrame:
             if r is None or r[0] is None:
                 return pd.DataFrame()
             trade_date = str(r[0])
+        else:
+            # 归一为 ISO：DATE 列与 'YYYYMMDD' 直接比较会被 DuckDB 拒（ConversionException）。
+            trade_date = _to_iso_date(trade_date)
         return conn.execute(
             "SELECT * FROM lhb_daily WHERE trade_date = ?", [trade_date]
         ).df()
@@ -2314,20 +2454,24 @@ def get_northbound_flow_db(n_days: int = 200) -> pd.DataFrame:
 # ── 盈利能力快照 ──
 
 def insert_stock_profitability(df: pd.DataFrame) -> int:
-    """写入全市场盈利能力快照（全量替换）"""
+    """写入全市场盈利能力快照（全量替换）。
+
+    上游 ``_fetch_profitability_data`` 产出 ``code`` / ``profit_growth`` 列：
+    ``code`` → ``symbol``（NOT NULL，缺席则写入静默失败）；
+    ``profit_growth`` → 表 ``net_profit_growth``。
+    """
     conn = get_connection(read_only=False)
     try:
         _ensure_tables(conn)
         if df.empty:
             return 0
+        df = df.copy()
+        df = _rename_to_standard_keys(df)          # code → symbol
+        if "net_profit_growth" not in df.columns and "profit_growth" in df.columns:
+            df["net_profit_growth"] = df["profit_growth"]
+        _assert_key_not_null(df, ("symbol",), "insert_stock_profitability")
         conn.execute("DELETE FROM stock_profitability")
-        conn.register("write_df", df)
-        cols = conn.execute("SELECT * FROM stock_profitability LIMIT 0").description
-        existing_cols = [d[0] for d in cols]
-        insert_cols = [c for c in df.columns if c in existing_cols]
-        conn.execute(f"INSERT INTO stock_profitability ({', '.join(insert_cols)}) SELECT {', '.join(insert_cols)} FROM write_df")
-        conn.unregister("write_df")
-        return len(df)
+        return _explicit_insert(conn, "stock_profitability", df, ("symbol",))
     finally:
         conn.close()
 
@@ -2361,24 +2505,31 @@ def is_profitability_fresh(max_age_hours: int = 4) -> bool:
 # ── 股票新闻 ──
 
 def insert_stock_news(df: pd.DataFrame) -> int:
-    """写入股票新闻（去重追加）"""
+    """写入股票新闻（去重追加）。
+
+    上游子集列 ``[symbol, pub_date, title, sentiment_score]``（见 ``sentiment.fetch_stock_news``）。
+    """
     conn = get_connection(read_only=False)
     try:
         _ensure_tables(conn)
         if df.empty:
             return 0
-        existing = set(conn.execute("SELECT symbol, pub_date, title FROM stock_news").fetchall())
+        df = df.copy()
+        _assert_key_not_null(df, ("symbol", "pub_date"), "insert_stock_news")
+        df["symbol"] = df["symbol"].astype(str).str.strip()
+        # 两侧 pub_date 归一到 datetime64：DB 侧 DATE → datetime.date，pandas 3.x 禁止
+        # datetime64↔object 合并键 → 二次调用写库失败。
+        df["pub_date"] = pd.to_datetime(df["pub_date"], errors="coerce")
+        existing = conn.execute("SELECT symbol, pub_date, title FROM stock_news").fetchall()
         if existing:
             keys = pd.DataFrame(existing, columns=["symbol", "pub_date", "title"])
             keys["symbol"] = keys["symbol"].astype(str)
+            keys["pub_date"] = pd.to_datetime(keys["pub_date"])
             df = df.merge(keys, on=["symbol", "pub_date", "title"], how="left", indicator=True)
             df = df[df["_merge"] == "left_only"].drop(columns=["_merge"])
         if df.empty:
             return 0
-        conn.register("write_df", df)
-        conn.execute("INSERT INTO stock_news SELECT * FROM write_df")
-        conn.unregister("write_df")
-        return len(df)
+        return _explicit_insert(conn, "stock_news", df, ("symbol", "pub_date"))
     finally:
         conn.close()
 
