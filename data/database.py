@@ -2207,15 +2207,28 @@ def insert_margin_data(df: pd.DataFrame) -> int:
         _ensure_tables(conn)
         if df.empty:
             return 0
-        existing = set(conn.execute("SELECT trade_date, market FROM margin_data").fetchall())
+        existing = conn.execute("SELECT trade_date, market FROM margin_data").fetchall()
         if existing:
             keys = pd.DataFrame(existing, columns=["trade_date", "market"])
+            # DuckDB DATE → datetime.date；与 pandas 的 datetime64 直接 merge 会抛
+            # ValueError（pandas 3.x 不允许 datetime64 与 object 列合并键）→ 先归一到 datetime64。
+            keys["trade_date"] = pd.to_datetime(keys["trade_date"])
             df = df.merge(keys, on=["trade_date", "market"], how="left", indicator=True)
             df = df[df["_merge"] == "left_only"].drop(columns=["_merge"])
         if df.empty:
             return 0
         conn.register("write_df", df)
-        conn.execute("INSERT INTO margin_data SELECT * FROM write_df")
+        # 显式按列名映射：write_df 只含表内业务列，避免「按位置 INSERT」因列数/顺序
+        # 不一致而炸。updated_at 由表默认值 CURRENT_TIMESTAMP 填充（对齐 insert_northbound_flow）。
+        conn.execute("""
+            INSERT INTO margin_data
+                (trade_date, market, margin_balance, margin_buy,
+                 short_balance, short_sell, net_margin)
+            SELECT
+                trade_date, market, margin_balance, margin_buy,
+                short_balance, short_sell, net_margin
+            FROM write_df
+        """)
         conn.unregister("write_df")
         return len(df)
     finally:
