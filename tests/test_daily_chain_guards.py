@@ -1,0 +1,273 @@
+# -*- coding: utf-8 -*-
+"""M7b 回归护栏 —— 每日链路 4 组守卫（fail-fast / 新鲜度闸门 / slots / 分钟退出码）。
+
+背景
+----
+M7 把每日链路治好了，但**只有 .bat 编码守卫有测试**；其余 4 项改造（`sync_daily.bat`
+逐步快速失败、`gen_daily_orders.py` 新鲜度闸门、slots 覆盖显式化、`sync_minute_daily.py`
+空扫描非零退出）全靠人工实测。按本项目验收口径「**回退这个改动，哪个测试会红？**」——
+答不出，即**不受守卫保护**。本文件给这 4 项各补上有证伪力的守卫。
+
+分组
+----
+(a) ``check_sync_daily_text`` —— 纯函数，校验 `sync_daily.bat` 的 fail-fast 结构；
+(b) 新鲜度闸门 —— monkeypatch 取数入口，跑**真实** ``gen_daily_orders.main()``；
+(c) slots 覆盖/回退 —— 同一 harness；
+(d) ``sync_minute_daily.main()`` 空扫描退出码；
+(e) 承重自证 —— 人为改坏 → 必转红（证明上面的校验真的在承重）。
+
+设计要点
+--------
+* 只 monkeypatch **取数入口**（duckdb / load_names / load_book / STATE / OUT_DIR /
+  sys.argv），其余逻辑全部走真实 ``main()``，保证测的是生产代码路径而非副本。
+* 守卫本身不含 DB / 网络：新鲜度与 slots 用例在**库内最新日**过旧时于导入前即返回；
+  分钟用例在扫描阶段即返回。
+* 证伪力：删守卫 / 换标签 → 文本校验非空；(b) 用「orders 文件集合不变」证明闸门
+  **真的拦住了写出**，而不只是返回值变了。
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+
+import tools.gen_daily_orders as g
+import tools.sync_minute_daily as sm
+from data.tdx_min_reader import get_vipdoc_path
+
+ROOT = Path(__file__).resolve().parent.parent
+SYNC_BAT = ROOT / "sync_daily.bat"
+
+# ─────────────────────── (a) sync_daily.bat fail-fast 文本守卫 ───────────────────────
+
+# 5 个执行步各自的可识别片段（不含被 REM 掉的 sync_minute 行）。
+_STEP_SIGNATURES = (
+    "-m data.sync --source tdx",
+    "-m data.sync --source akshare",
+    "tools\\refresh_qfq.py",
+    "tools\\record_daily_signals.py",
+    "tools\\gen_daily_orders.py",
+)
+_FASTFAIL_LINE = "if errorlevel 1 goto :SYNC_FAIL"
+_FAIL_LABEL = ":SYNC_FAIL"
+
+
+def check_sync_daily_text(src: str | Path) -> list[str]:
+    """校验 `sync_daily.bat` 的逐步快速失败结构，返回问题清单（空 = 合规）。
+
+    接收 ``str``（.bat 已 GBK 解码后的文本）或 ``Path``（按 GBK 读盘）。
+    """
+    if isinstance(src, Path):
+        text = src.read_bytes().decode("gbk")
+    else:
+        text = src
+    lines = [ln.rstrip("\r") for ln in text.split("\n")]
+    stripped = [ln.strip() for ln in lines]
+    problems: list[str] = []
+
+    # 每个执行步：必须存在，且其**下一行**恰为快速失败跳转。
+    for sig in _STEP_SIGNATURES:
+        idxs = [i for i, ln in enumerate(lines)
+                if ln.lstrip().startswith("%PY%")
+                and sig in ln
+                and not ln.lstrip().upper().startswith("REM")]
+        if not idxs:
+            problems.append(f"未找到执行步：{sig}")
+            continue
+        i = idxs[0]
+        nxt = stripped[i + 1] if i + 1 < len(lines) else ""
+        if nxt != _FASTFAIL_LINE:
+            problems.append(
+                f"执行步 {sig} 的下一行不是 '{_FASTFAIL_LINE}'，实为 '{nxt}'"
+            )
+
+    # :SYNC_FAIL 标签必须存在。
+    if _FAIL_LABEL not in stripped:
+        problems.append(f"缺少失败标签 {_FAIL_LABEL}")
+
+    # :SYNC 段的 exit /b 0 必须在 :SYNC_FAIL 之前（否则正常流会 fall through 进失败块）。
+    try:
+        i_ok = stripped.index("exit /b 0")
+        i_fail = stripped.index(_FAIL_LABEL)
+        if i_ok >= i_fail:
+            problems.append("exit /b 0 未出现在 :SYNC_FAIL 之前（正常流会落入失败块）")
+    except ValueError:
+        problems.append("缺少 exit /b 0 或 :SYNC_FAIL")
+
+    return problems
+
+
+def test_sync_daily_has_stepwise_failfast():
+    """生产 sync_daily.bat 必须满足逐步快速失败结构（5 步全部 + 失败块顺序正确）。"""
+    problems = check_sync_daily_text(SYNC_BAT)
+    assert problems == [], "sync_daily.bat 结构不合规：\n  " + "\n  ".join(problems)
+
+
+def test_sync_failfast_detection_is_load_bearing():
+    """承重自证：删掉任一守卫行 / 标签后，校验函数必须报警（非橡皮图章）。"""
+    text = SYNC_BAT.read_bytes().decode("gbk")
+    assert check_sync_daily_text(text) == []
+
+    broken_guard = text.replace(_FASTFAIL_LINE, "REM guard removed", 1)
+    assert check_sync_daily_text(broken_guard) != [], "删掉一行守卫后竟未报警！"
+
+    broken_label = text.replace("\r\n" + _FAIL_LABEL + "\r\n", "\r\n", 1)
+    assert check_sync_daily_text(broken_label) != [], "删掉 :SYNC_FAIL 标签后竟未报警！"
+
+
+# ─────────────────────── (b)/(c) 真实 gen_daily_orders.main() harness ───────────────────────
+
+class _FakeConn:
+    """鸭子类型的 duckdb 连接：main() 只用到 .close()。"""
+
+    def close(self) -> None:
+        pass
+
+
+def _synthetic_book(today: date, gap: int, n: int = 200, nsym: int = 6) -> dict:
+    """合成 book：n 行、nsym 只，**最后一根 K 线 = today - gap 天**。
+
+    最后一日刻意「钉」到 today-gap（而非让 bdate_range 回退到工作日），
+    否则 gap 断言会随「今天是周几」漂移。特征计算对日历/工作日不敏感。
+    """
+    end = pd.Timestamp(today - timedelta(days=gap))
+    dates = pd.bdate_range(end=end, periods=n)
+    if dates[-1] != end:
+        dates = dates[:-1].append(pd.DatetimeIndex([end]))
+    book: dict = {}
+    for i in range(nsym):
+        rng = np.random.default_rng(1000 + i)
+        close = np.maximum(10.0 + np.cumsum(rng.normal(0.02, 0.25, n)), 1.0)
+        book[f"{i:06d}"] = pd.DataFrame({
+            "trade_date": dates,
+            "open": close,
+            "high": close * 1.02,
+            "low": close * 0.98,
+            "close": close,
+            "volume": rng.uniform(1e6, 5e6, n),
+            "factor": 1.0,
+        })
+    return book
+
+
+def _patch_data_entry(monkeypatch, tmp_path, *, gap: int, state_slots: int = 200):
+    """只替换取数入口；其余走真实 main()。返回 STATE 路径（已写状态文件）。"""
+    monkeypatch.setattr(g, "duckdb", SimpleNamespace(connect=lambda *a, **k: _FakeConn()))
+    monkeypatch.setattr(g, "load_names", lambda *a, **k: {})
+    monkeypatch.setattr(g, "load_book",
+                        lambda *a, **k: _synthetic_book(date.today(), gap))
+    monkeypatch.setattr(g, "OUT_DIR", tmp_path)
+    st = tmp_path / "portfolio_state.json"
+    st.write_text(json.dumps({"cash": 1_000_000.0, "slots": state_slots,
+                              "positions": [], "history": []}), encoding="utf-8")
+    monkeypatch.setattr(g, "STATE", st)
+    return st
+
+
+def _run_orders(monkeypatch, argv: list[str]) -> tuple[int, str]:
+    monkeypatch.setattr(sys, "argv", ["gen_daily_orders.py", *argv])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = g.main()
+    return rc, buf.getvalue()
+
+
+def test_freshness_fresh_data_passes(monkeypatch, tmp_path):
+    """gap=3（< 默认阈值 10）→ 返回 0，且无 ERROR。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=3)
+    rc, out = _run_orders(monkeypatch, ["--top-n", "1"])
+    assert rc == 0, out
+    assert "ERROR" not in out
+
+
+def test_freshness_stale_data_rejected_and_writes_nothing(monkeypatch, tmp_path):
+    """gap=30（> 默认阈值 10）→ 返回 2、输出 ERROR/距今 30 天，且**不写出任何清单**。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=30)
+    before = set(tmp_path.glob("_orders_*.csv"))
+    rc, out = _run_orders(monkeypatch, ["--top-n", "1"])
+    after = set(tmp_path.glob("_orders_*.csv"))
+    assert rc == 2, out
+    assert "ERROR" in out and "距今 30 天" in out
+    assert after == before, "闸门未拦住：仍然写出了 orders 文件"
+
+
+def test_freshness_allow_stale_passes_with_warning(monkeypatch, tmp_path):
+    """gap=30 + --allow-stale → 返回 0 且输出 WARNING。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=30)
+    rc, out = _run_orders(monkeypatch, ["--top-n", "1", "--allow-stale"])
+    assert rc == 0, out
+    assert "WARNING" in out
+
+
+def test_freshness_custom_threshold_passes(monkeypatch, tmp_path):
+    """gap=30 + --max-stale-days 60 → 返回 0 且无 ERROR（阈值可配）。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=30)
+    rc, out = _run_orders(monkeypatch, ["--top-n", "1", "--max-stale-days", "60"])
+    assert rc == 0, out
+    assert "ERROR" not in out
+
+
+def test_slots_uses_state_when_not_specified(monkeypatch, tmp_path):
+    """状态文件 slots=200，不传 --slots → 输出「仓位上限 200」。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=1, state_slots=200)
+    rc, out = _run_orders(monkeypatch, ["--top-n", "1"])
+    assert rc == 0, out
+    assert "仓位上限 200" in out
+
+
+def test_slots_cli_override_prints_warning(monkeypatch, tmp_path):
+    """状态 200 + `--slots 137` → 打印 [slots] 覆盖告警，最终仓位上限 137。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=1, state_slots=200)
+    rc, out = _run_orders(monkeypatch, ["--top-n", "1", "--slots", "137"])
+    assert rc == 0, out
+    assert "[slots]" in out and "137" in out and "200" in out
+    assert "仓位上限 137" in out
+
+
+def test_slots_illegal_value_falls_back_to_default(monkeypatch, tmp_path):
+    """`--slots -5` → 非法值回退默认 200。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=1, state_slots=200)
+    rc, out = _run_orders(monkeypatch, ["--top-n", "1", "--slots", "-5"])
+    assert rc == 0, out
+    assert "仓位上限 200" in out
+
+
+# ─────────────────────── (d) sync_minute_daily 空扫描退出码 ───────────────────────
+
+def test_minute_empty_minline_exits_2(monkeypatch, tmp_path):
+    """vipdoc 存在但 minline 下没有 .lc1 → 返回 2（不再静默 return 0）。"""
+    empty = tmp_path / "vipdoc"
+    empty.mkdir()
+    monkeypatch.setattr(sm, "get_vipdoc_path", lambda *a, **k: empty)
+    monkeypatch.setattr(sys, "argv", ["sync_minute_daily.py"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = sm.main()
+    assert rc == 2
+    assert ".lc1" in buf.getvalue()
+
+
+def test_minute_missing_vipdoc_exits_1(monkeypatch):
+    """vipdoc 目录不存在（get_vipdoc_path 返回 None）→ 返回 1。"""
+    monkeypatch.setattr(sm, "get_vipdoc_path", lambda *a, **k: None)
+    monkeypatch.setattr(sys, "argv", ["sync_minute_daily.py"])
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = sm.main()
+    assert rc == 1
+
+
+def test_real_get_vipdoc_path_nonexistent_returns_none(tmp_path):
+    """把「不存在的路径」与「返回 None」钉死：真实 get_vipdoc_path 对缺失路径返回 None。"""
+    assert get_vipdoc_path(str(tmp_path / "definitely_missing")) is None
+
+
+if __name__ == "__main__":       # pragma: no cover - 手动自检入口
+    print(check_sync_daily_text(SYNC_BAT) or "<clean>")
