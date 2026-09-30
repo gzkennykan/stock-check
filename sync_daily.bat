@@ -100,8 +100,35 @@ REM     daily_kline 存的是前复权价，而前复权以「最新」为锚：某只股票一旦发生
 REM     新的分红/送转，整条历史都要按新锚点重算。本步补齐新交易日因子行，并
 REM     重算「自上次刷新以来发生新除权」的股票。跳过这步，除权当天起该股历史即错。
 %PY% tools\refresh_qfq.py 2>&1
-REM (4) record today selection signals into signal_records for the post-validation loop (T+N stats)
+
+REM (4) minute-bar incremental sync (5m/15m) -> data_cache\minute.duckdb
+REM     PREREQUISITE (manual, GUI only): in TDX open 盘后数据下载 -> 沪深京分钟线,
+REM     tick 1分钟线数据, set the date range to TODAY, run it, THEN this script.
+REM     NOTE: 5分钟线 must NOT be relied on - TDX only ever writes .lc1 to disk and
+REM           synthesises 5/15/30/60m on the fly. We aggregate from 1m ourselves.
+REM     Idempotent: PK (symbol, market, period, ts) + INSERT OR REPLACE, so re-running
+REM           on the same day adds no duplicate rows.
+REM     Also rebuilds adj_latest/adj_daily + view min_kline_qfq AFTER import, otherwise
+REM           a new ex-date would leave the qfq ratio stale and the signals wrong.
+REM     --clean deletes the C-drive .lc1 afterwards (keeps C: free). Drop it if you
+REM           want to keep the raw files.
+REM     [2026-09-30 停用] 分钟策略（尾盘动量）已证伪；现行日线策略不需要分钟数据。
+REM     minute.duckdb 曾涨到 4.6 GB（仅 69 个交易日 / 3963 万行 / 约 67 MB 每天），已清理。
+REM     要重新启用：先在 TDX 盘后数据下载里补 1 分钟线，再解开下面这行的 REM 并重跑本步。
+REM %PY% tools\sync_minute_daily.py --clean 2>&1
+
+REM (5) record today selection signals into signal_records for the post-validation loop (T+N stats)
 REM     must run AFTER (3) qfq refresh: the loop uses the same qfq close basis as daily_kline
 REM     idempotent: PK (signal_date, symbol, source) + INSERT OR REPLACE -> re-run adds no duplicate rows
 %PY% tools\record_daily_signals.py 2>&1
+
+REM (6) 生成次日开盘的下单清单（只读，绝不下单）
+REM     已验证有效的策略是「大涨后缩量回踩」：置换检验 z=+19.68（8/8 变体通过），
+REM     而「放量上涨」z=-1.17 已证伪。实测 alpha 在择时不在选股，收益呈彩票型，
+REM     必须分散持仓（20 仓回撤 -38.7%，200 仓 -17.8%，400 仓 -9.3%）。
+REM     本步只把清单写到 backtest\_orders_{buy,sell}_YYYYMMDD.csv，
+REM     不自动下单、也不写 portfolio_state.json（写状态要人工加 --commit）。
+REM     --slots 200：并发仓位上限。若资金变化请同步调整（每仓过低会被最低 5 元
+REM     佣金侵蚀；100 万对应 200 仓时每仓 5000 元）。
+%PY% tools\gen_daily_orders.py --slots 200 2>&1
 exit /b %ERRORLEVEL%

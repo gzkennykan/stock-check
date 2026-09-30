@@ -16,3 +16,13 @@ logs/
 
 # 接线审计运行时产物（每次运行覆盖）
 tools/_wiring_audit_report.json
+
+# 回测研究产物 / 每日生成的订单清单（可再生，不入库）；但 _*.md 结论文档要入库
+backtest/_*
+!backtest/_*.md
+
+# 本地一次性临时产物（Lead/工程验证脚本输出）
+.v*_pytest.log
+.v*_pytest.xml
+.v*_wa.txt
+.v*_ruff.txt
