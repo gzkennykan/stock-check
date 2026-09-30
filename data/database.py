@@ -178,12 +178,15 @@ def _ensure_tables(conn) -> None:
         )
     """)
     # 为常见查询建立索引
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_kline_symbol ON daily_kline(symbol)
-    """)
-    conn.execute("""
-        CREATE INDEX IF NOT EXISTS idx_kline_date ON daily_kline(trade_date)
-    """)
+    # ⚠️ idx_kline_symbol / idx_kline_date 已于 2026-09-30（任务 M9）删除，**不要再加回来**：
+    #   * 两者 is_unique=False，唯一性由 PRIMARY KEY (symbol, trade_date) 的 ART 索引保证；
+    #   * 实测体积：idx_kline_symbol 72.25 MB + idx_kline_date 71.25 MB（合计 ~143 MB，占库 ~15%）；
+    #   * 删前删后 9/9 代表性查询的算子树**完全一致**（EXPLAIN (FORMAT JSON) 抽算子树 +
+    #     EXPLAIN ANALYZE 均无 ART/INDEX 算子，全是 SEQ_SCAN）——单票查走 PK 前缀即可，
+    #     纯日期区间靠 zone-map 顺序扫（0.5~5 ms）。DuckDB 1.5.4 的扫描从不使用二级 ART 索引。
+    #   * 单调日期区间不受影响：DATE 列的行组 zone-map 已能裁剪，无需独立索引。
+    #   * ⚠️ 守卫 tests/test_db_health_guards.py::test_ensure_tables_creates_no_kline_secondary_index
+    #     盯着这两行不许回来。
     conn.execute("""
         CREATE INDEX IF NOT EXISTS idx_ff_symbol ON fund_flow_daily(symbol)
     """)
