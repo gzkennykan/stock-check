@@ -278,3 +278,112 @@ def test_cli_json_includes_pk_index(tmp_path, monkeypatch, capsys):
     assert "bloat_exceeded" in data
     assert "free_pct_limit" in data
     assert "db_size" in data
+
+
+# ─────────── 防弄瞎守卫（M13-2）：探针不得被止血 SET 掩盖 ───────────
+#
+# 既有 `check_index_integrity` 走 `get_connection()`（带
+# `SET disabled_optimizers='filter_pushdown'`），而对本类损坏它是**瞎的**。
+# 本探针的价值恰恰在于「用默认优化器的干净只读连接」——下面两条守死这一点。
+
+class _ZeroRel:
+    """伪造「等值查命中 0 行」的结果对象。"""
+
+    def fetchone(self):
+        return (0,)
+
+    def fetchall(self):
+        return []
+
+    def df(self):
+        return None
+
+
+class _RowLossConn:
+    """模拟「默认优化器下等值查丢行」：``symbol = ?`` 计数返回 0，其余走真连接。"""
+
+    def __init__(self, real):
+        self._real = real
+
+    def execute(self, query, params=()):
+        if "symbol = ?" in query:
+            return _ZeroRel()
+        return self._real.execute(query, params) if params else self._real.execute(query)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _HemostaticConn:
+    """模拟「经 ``get_connection()`` 的连接」（带止血 ``SET disabled_optimizers=
+    'filter_pushdown'``）：等值查 ``symbol = ?`` 与全扫 ``trim(symbol) = ?`` 一致
+    （zone-map 丢行被掩盖）。
+
+    这里把 ``symbol = ?`` 改写成 ``trim(symbol) = ?`` 执行，等价于「丢行被掩盖」。
+    """
+
+    def __init__(self, real):
+        self._real = real
+
+    def execute(self, query, params=()):
+        if "symbol = ?" in query:
+            return self._real.execute(
+                "SELECT count(*) FROM daily_kline WHERE trim(symbol) = ?", params)
+        return self._real.execute(query, params) if params else self._real.execute(query)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_probe_catches_rowloss_but_hemostatic_conn_masks(tmp_path):
+    """判别性：同一「等值查丢行」输入，
+
+    * 默认优化器连接（探针实际使用的）→ **报不一致**；
+    * 止血 SET 连接（``get_connection`` 风格）→ **被掩盖**（不再报）。
+
+    证明本探针抓到的正是「止血 SET 会掩盖、而默认优化器会暴露」的那类损坏。
+    """
+    db = tmp_path / "blind.duckdb"
+    _build_synthetic_db(db)
+    real = duckdb.connect(str(db), read_only=True)
+    try:
+        caught = probe_pk_index_consistency(_RowLossConn(real), sample_size=20)
+        masked = probe_pk_index_consistency(_HemostaticConn(real), sample_size=20)
+    finally:
+        real.close()
+
+    assert caught["ok"] is False, "探针没能抓到『等值查丢行』——它被弄瞎了"
+    assert caught["mismatches"], caught
+    assert masked["ok"] is True, "止血连接应掩盖该不一致（否则本用例失去判别力）"
+
+
+def test_main_hands_probe_a_pushdown_enabled_connection(tmp_path, monkeypatch):
+    """防回归：``main`` 交给探针的连接必须**未**禁用 filter_pushdown。
+
+    若有人把 ``main`` / ``_connect_readonly`` 「好心」改回走
+    ``data.database.get_connection()``（它执行 ``SET disabled_optimizers=
+    'filter_pushdown'``），本条立即变红 —— 因为一旦禁用 filter_pushdown，
+    探针对该类损坏就瞎了。
+    """
+    db = tmp_path / "spy.duckdb"
+    _build_synthetic_db(db)
+    _patch_healthy_integrity(monkeypatch)
+    monkeypatch.setattr(dbmod, "DB_PATH", dbmod.DB_PATH)
+
+    seen: dict = {}
+    real_probe = _CLI.probe_pk_index_consistency
+
+    def _spy(conn, **kw):
+        seen["disabled"] = conn.execute(
+            "SELECT current_setting('disabled_optimizers')").fetchone()[0]
+        return real_probe(conn, **kw)
+
+    monkeypatch.setattr(_CLI, "probe_pk_index_consistency", _spy)
+
+    rc = _CLI.main(["--db", str(db)])
+
+    assert "disabled" in seen, "探针未运行"
+    assert rc == 0, "健康合成库应返回 0"
+    assert "filter_pushdown" not in (seen["disabled"] or "").lower(), (
+        f"探针连接禁用了 filter_pushdown（会被弄瞎）：{seen['disabled']!r}")
+

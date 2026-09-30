@@ -48,11 +48,13 @@ SYNC_BAT = ROOT / "sync_daily.bat"
 
 # ─────────────────────── (a) sync_daily.bat fail-fast 文本守卫 ───────────────────────
 
-# 执行步各自的可识别片段（含 M13 新增的 (0) preflight；不含被 REM 掉的 sync_minute 行）。
+# 执行步各自的可识别片段（含 M13 新增的 (0) preflight 与 (0.5) db_integrity；
+# 不含被 REM 掉的 sync_minute 行）。
 # ⚠️ 顺序敏感：fail-fast 承重用例按「第一处 guard 行」删来证伪，故首个片段必须是
 # 链路里**第一**个 %PY% 执行步（现为 preflight）。
 _STEP_SIGNATURES = (
     "tools\\preflight_db.py",
+    "tools\\check_db_integrity.py",
     "-m data.sync --source tdx",
     "-m data.sync --source akshare",
     "tools\\refresh_qfq.py",
@@ -124,6 +126,29 @@ def test_sync_failfast_detection_is_load_bearing():
 
     broken_label = text.replace("\r\n" + _FAIL_LABEL + "\r\n", "\r\n", 1)
     assert check_sync_daily_text(broken_label) != [], "删掉 :SYNC_FAIL 标签后竟未报警！"
+
+
+def test_db_integrity_step_is_guarded_and_load_bearing():
+    """M13: 新增的 (0.5) db_integrity 步必须存在、有自己的 fail-fast 守卫，
+    且该守卫**承重**（只删掉它的守卫行 → 校验函数必须点名校验步报警）。
+
+    证伪力：若有人把 ``tools\\check_db_integrity.py`` 从 ``_STEP_SIGNATURES``
+    里删掉（于是这一步不再被校验），本用例的定点证伪断言会失败 —— 保证新签名
+    真正承重，而非橡胶图章。
+    """
+    text = SYNC_BAT.read_bytes().decode("gbk")
+    assert "tools\\check_db_integrity.py" in text, \
+        "sync_daily.bat 缺少 (0.5) db_integrity 步"
+    assert check_sync_daily_text(text) == []
+
+    # 定点证伪：只删掉 db_integrity 步《下一行》的 fail-fast 守卫
+    target = "%PY% tools\\check_db_integrity.py 2>&1\r\n" + _FASTFAIL_LINE
+    assert target in text, "未找到 db_integrity 守卫行，定点证伪模式失效"
+    broken = text.replace(
+        target,
+        "%PY% tools\\check_db_integrity.py 2>&1\r\nREM guard removed", 1)
+    probs = check_sync_daily_text(broken)
+    assert any("check_db_integrity" in p for p in probs), probs
 
 
 # ─────────────────────── (b)/(c) 真实 gen_daily_orders.main() harness ───────────────────────

@@ -43,10 +43,24 @@ DuckDB 的 filter_pushdown 优化器 + 过期行组 zone-map 统计，会让
     用 `--no-bloat-alert` 关闭死块告警后，只余 0 / 2 / 4 三态。
     用 `--no-pk-probe` 关闭主键索引探针后，不会返回 4。
 
+    ⚠ **退出码 4 的语义边界**：本工具的 `4` = 「库内**索引/数据不一致**」，
+    与 `tools/check_data_freshness.py` 的 `4` = 「数据**超期**」是**不同可执行
+    文件的不同语义，切勿混淆**。二者各自独立、互不依赖。
+
 ⚠ 说明：主键探针检测的是「等值查路径（ART 索引 / zone-map）与真实数据行数
-**不一致**」，而非「必然是坏 ART 索引」——zone-map 失配也会造成同样的
-等值查丢行。两者都是**必须报警的库内部不一致**，因此本探针一律报 4，
-不强行区分。
+**不一致**」——该损坏库里 **至少同时存在两种表现**：
+
+  * **zone-map 丢行**：默认优化器下 `symbol = ?`（zone-map 整块跳过）少于
+    全扫 `trim(symbol) = ?`；一旦 `SET disabled_optimizers='filter_pushdown'`
+    就会被**完全掩盖**（实测同一坏库：1250 → 1253）。也正因如此，本探针
+    **不能**复用 `get_connection()`（它恰好禁用了 filter_pushdown，会漏报）。
+  * **ART 索引项不一致**：即便禁用 filter_pushdown，在该坏库上执行
+    `DELETE FROM daily_kline WHERE symbol='000001'` 仍会 FATAL：
+    `Failed to delete all rows from index. Only deleted 0 out of 1 rows`
+    （DuckDB 自报索引项删不掉）。
+
+因此本探针**不强行区分**是 zone-map 还是 ART 索引，两者都是**必须报警的库
+内部不一致**，一律报 4。
 
 说明：本脚本**只读**，不建表、不写库，也不会触发任何同步/回填路径。
 """
@@ -182,6 +196,12 @@ def probe_pk_index_consistency(conn, table: str = "daily_kline",
     ``get_connection()``（它禁用了 filter_pushdown），须另开一条干净的只读连接，
     且要在 ``check_index_integrity`` **之前**运行（后者会缓存一条读连接，
     导致同文件不同 config 无法再开只读连接）。
+
+    该损坏库**至少同时存在两种表现**：上述 **zone-map 丢行**（本探针抓的就是它），
+    以及 **ART 索引项不一致**——后者即便禁用 filter_pushdown 也仍会暴露，实测
+    ``DELETE FROM daily_kline WHERE symbol='000001'`` 报 FATAL
+    ``Failed to delete all rows from index. Only deleted 0 out of 1 rows``。
+    本探针不强行区分两者，凡不一致一律报警。
 
     逐样本 key 采用确定性采样（见 :func:`_sample_keys`），最后交给
     :func:`classify_pk_probe` 判定。
