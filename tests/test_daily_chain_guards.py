@@ -12,14 +12,16 @@ M7 把每日链路治好了，但**只有 .bat 编码守卫有测试**；其余 
 ----
 (a) ``check_sync_daily_text`` —— 纯函数，校验 `sync_daily.bat` 的 fail-fast 结构；
 (b) 新鲜度闸门 —— monkeypatch 取数入口，跑**真实** ``gen_daily_orders.main()``；
-(c) slots 覆盖/回退 —— 同一 harness；
+(c) slots 默认/回退 —— 同一 harness；
 (d) ``sync_minute_daily.main()`` 空扫描退出码；
 (e) 承重自证 —— 人为改坏 → 必转红（证明上面的校验真的在承重）。
 
 设计要点
 --------
-* 只 monkeypatch **取数入口**（duckdb / load_names / load_book / STATE / OUT_DIR /
-  sys.argv），其余逻辑全部走真实 ``main()``，保证测的是生产代码路径而非副本。
+* 只 monkeypatch **取数入口**（duckdb / load_names / load_book / OUT_DIR / sys.argv）
+  与**台账入口**（settle_pending_orders / reconstruct_positions / compute_cash_balance），
+  其余逻辑全部走真实 ``main()``，保证测的是生产代码路径而非副本。
+  持仓/现金现已由 DuckDB ``trade_ledger`` 台账提供，不再有 ``portfolio_state.json``。
 * 守卫本身不含 DB / 网络：新鲜度与 slots 用例在**库内最新日**过旧时于导入前即返回；
   分钟用例在扫描阶段即返回。
 * 证伪力：删守卫 / 换标签 → 文本校验非空；(b) 用「orders 文件集合不变」证明闸门
@@ -29,7 +31,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import json
 import sys
 from datetime import date, timedelta
 from pathlib import Path
@@ -47,8 +48,11 @@ SYNC_BAT = ROOT / "sync_daily.bat"
 
 # ─────────────────────── (a) sync_daily.bat fail-fast 文本守卫 ───────────────────────
 
-# 5 个执行步各自的可识别片段（不含被 REM 掉的 sync_minute 行）。
+# 执行步各自的可识别片段（含 M13 新增的 (0) preflight；不含被 REM 掉的 sync_minute 行）。
+# ⚠️ 顺序敏感：fail-fast 承重用例按「第一处 guard 行」删来证伪，故首个片段必须是
+# 链路里**第一**个 %PY% 执行步（现为 preflight）。
 _STEP_SIGNATURES = (
+    "tools\\preflight_db.py",
     "-m data.sync --source tdx",
     "-m data.sync --source akshare",
     "tools\\refresh_qfq.py",
@@ -105,7 +109,7 @@ def check_sync_daily_text(src: str | Path) -> list[str]:
 
 
 def test_sync_daily_has_stepwise_failfast():
-    """生产 sync_daily.bat 必须满足逐步快速失败结构（5 步全部 + 失败块顺序正确）。"""
+    """生产 sync_daily.bat 必须满足逐步快速失败结构（含 (0) preflight 全部 + 失败块顺序正确）。"""
     problems = check_sync_daily_text(SYNC_BAT)
     assert problems == [], "sync_daily.bat 结构不合规：\n  " + "\n  ".join(problems)
 
@@ -157,18 +161,20 @@ def _synthetic_book(today: date, gap: int, n: int = 200, nsym: int = 6) -> dict:
     return book
 
 
-def _patch_data_entry(monkeypatch, tmp_path, *, gap: int, state_slots: int = 200):
-    """只替换取数入口；其余走真实 main()。返回 STATE 路径（已写状态文件）。"""
+def _patch_data_entry(monkeypatch, tmp_path, *, gap: int):
+    """只替换取数入口与台账入口；其余走真实 main()。
+
+    持仓/现金现由 DuckDB ``trade_ledger`` 台账提供（不再有 portfolio_state.json），
+    故此处把台账读取函数替换为「空持仓 / 初始现金」，其余逻辑保持真实。
+    """
     monkeypatch.setattr(g, "duckdb", SimpleNamespace(connect=lambda *a, **k: _FakeConn()))
     monkeypatch.setattr(g, "load_names", lambda *a, **k: {})
     monkeypatch.setattr(g, "load_book",
                         lambda *a, **k: _synthetic_book(date.today(), gap))
     monkeypatch.setattr(g, "OUT_DIR", tmp_path)
-    st = tmp_path / "portfolio_state.json"
-    st.write_text(json.dumps({"cash": 1_000_000.0, "slots": state_slots,
-                              "positions": [], "history": []}), encoding="utf-8")
-    monkeypatch.setattr(g, "STATE", st)
-    return st
+    monkeypatch.setattr(g, "settle_pending_orders", lambda *a, **k: pd.DataFrame())
+    monkeypatch.setattr(g, "reconstruct_positions", lambda *a, **k: pd.DataFrame())
+    monkeypatch.setattr(g, "compute_cash_balance", lambda *a, **k: 1_000_000.0)
 
 
 def _run_orders(monkeypatch, argv: list[str]) -> tuple[int, str]:
@@ -214,26 +220,25 @@ def test_freshness_custom_threshold_passes(monkeypatch, tmp_path):
     assert "ERROR" not in out
 
 
-def test_slots_uses_state_when_not_specified(monkeypatch, tmp_path):
-    """状态文件 slots=200，不传 --slots → 输出「仓位上限 200」。"""
-    _patch_data_entry(monkeypatch, tmp_path, gap=1, state_slots=200)
+def test_slots_default_when_not_specified(monkeypatch, tmp_path):
+    """不传 --slots → 用默认仓位上限 200（持仓/现金来自台账）。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=1)
     rc, out = _run_orders(monkeypatch, ["--top-n", "1"])
     assert rc == 0, out
     assert "仓位上限 200" in out
 
 
-def test_slots_cli_override_prints_warning(monkeypatch, tmp_path):
-    """状态 200 + `--slots 137` → 打印 [slots] 覆盖告警，最终仓位上限 137。"""
-    _patch_data_entry(monkeypatch, tmp_path, gap=1, state_slots=200)
+def test_slots_cli_value_is_used(monkeypatch, tmp_path):
+    """`--slots 137` → 仓位上限 137（CLI 值直接生效）。"""
+    _patch_data_entry(monkeypatch, tmp_path, gap=1)
     rc, out = _run_orders(monkeypatch, ["--top-n", "1", "--slots", "137"])
     assert rc == 0, out
-    assert "[slots]" in out and "137" in out and "200" in out
     assert "仓位上限 137" in out
 
 
 def test_slots_illegal_value_falls_back_to_default(monkeypatch, tmp_path):
     """`--slots -5` → 非法值回退默认 200。"""
-    _patch_data_entry(monkeypatch, tmp_path, gap=1, state_slots=200)
+    _patch_data_entry(monkeypatch, tmp_path, gap=1)
     rc, out = _run_orders(monkeypatch, ["--top-n", "1", "--slots", "-5"])
     assert rc == 0, out
     assert "仓位上限 200" in out

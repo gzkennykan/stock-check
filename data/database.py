@@ -6,6 +6,7 @@ DuckDB 本地数据库：存储股票历史日线数据 & 基本信息，支持�
   - daily_kline: 日线OHLCV数据 (主键: symbol + trade_date)
   - stock_info:   股票基本信息 (主键: symbol)
 """
+import bisect
 import time as _time
 import pandas as pd
 from datetime import datetime
@@ -159,6 +160,37 @@ def _ensure_tables(conn) -> None:
             name        VARCHAR(50),
             added_at    TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
             note        VARCHAR(200)
+        )
+    """)
+    # ── 交易台账（唯一权威持仓来源，取代 portfolio_state.json）──
+    # 两阶段「挂单 → 结算」：
+    #   * D 日 --commit 只写 status='PENDING' 的挂单（trade_date 为 NULL，plan_date=D）；
+    #   * 下一次运行时按 daily_kline 取「第一个 trade_date > plan_date 的开盘价」结算回写
+    #     price/trade_date/fee/amount → status='FILLED'（真实交易日 + 真实开盘价，
+    #     从结构上消灭了旧实现的 'NEXT_OPEN' 魔法字符串）。
+    # 为什么用自然键字符串 ledger_id 而非自增：让「同一天同一股同方向重复下单」有稳定
+    #   可复现的主键（f"{side}-{plan_date}-{symbol}-{seq}"），重复导入天然幂等。
+    # ⚠️ 不建任何二级索引：本仓 M9 定论 —— DuckDB 1.5.4 的扫描从不使用二级 ART 索引，
+    #    一律 SEQ_SCAN + zone-map（见上方 idx_kline_* 删除说明，守卫 test_db_health_guards）。
+    #    trade_ledger 只有主键 ledger_id，按它等值查走 PK 前缀即可。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS trade_ledger (
+            ledger_id   VARCHAR(80)  PRIMARY KEY,
+            symbol      VARCHAR(10)  NOT NULL,
+            name        VARCHAR(50),
+            side        VARCHAR(4)   NOT NULL,     -- 'BUY' / 'SELL'
+            status      VARCHAR(10)  NOT NULL DEFAULT 'PENDING',  -- 'PENDING' / 'FILLED' / 'VOID'
+            plan_date   DATE         NOT NULL,     -- 计划生成日 D
+            trade_date  DATE,                      -- 实际成交日；status='PENDING' 时必须为 NULL
+            plan_price  DOUBLE,                    -- 计划参考价
+            price       DOUBLE,                    -- 实际成交价（结算后填）
+            shares      INTEGER      NOT NULL,     -- 正数
+            fee         DOUBLE       DEFAULT 0,    -- 该笔费用合计
+            amount      DOUBLE,                    -- price*shares
+            reason      VARCHAR(40),               -- 卖出原因：止损/止盈/到期/已退市/无数据
+            mode        VARCHAR(8)   NOT NULL DEFAULT 'paper',  -- 'paper' 纸面 / 'real' 实盘
+            note        VARCHAR(200),
+            updated_at  TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
         )
     """)
     # 每日资金流向快照（同花顺源，日积月累）
@@ -2446,6 +2478,465 @@ def is_margin_cached(date: str = None) -> bool:
         return r[0] > 0 if r else False
     finally:
         conn.close()
+
+
+# ── 交易台账（trade_ledger）：唯一权威持仓来源 ──
+# 取代 data_cache/portfolio_state.json。两阶段「挂单 → 结算」：
+#   1) D 日 --commit 只写 status='PENDING' 挂单（trade_date=NULL，plan_date=D）；
+#   2) 下一次运行时按 daily_kline 取「第一个 trade_date > plan_date 且 <= as_of 的开盘价」
+#      结算回写 price/trade_date/fee/amount → status='FILLED'。
+# 结构上消灭旧实现的 'NEXT_OPEN' 魔法字符串：trade_date 一定是真实交易日，price 一定是
+# 真实开盘价；顺带免费得到「计划参考价 vs 真实成交价」的实测滑点地面真值。
+# ⚠️ 费率一律复用 backtest/minute_model.py（纯函数，读 config 常量），不要再造第 4 份。
+
+_LEDGER_SIDES = ("BUY", "SELL")
+_LEDGER_STATUSES = ("PENDING", "FILLED", "VOID")
+_LEDGER_KEY_COLS = ("ledger_id", "symbol", "side", "status", "plan_date", "shares", "mode")
+
+
+def _norm_ledger_date(value):
+    """把单个日期值归一为 ISO ``'YYYY-MM-DD'``；``None`` / ``NaT`` / ``NaN`` → ``None``。
+
+    与 :func:`_to_iso_date` 的区别：本函数**允许空值并保持为 None**（映射为 SQL NULL）。
+    严禁对 ``None``/``NaT`` 调 ``_to_iso_date``（``pd.to_datetime('NaT')`` 得 NaT，
+    ``strftime`` 会产出 ``'NaT'`` 字符串污染 DATE 列）。
+    """
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return _to_iso_date(value)
+
+
+def _normalize_ledger_dates(df: pd.DataFrame) -> pd.DataFrame:
+    """归一 ``plan_date`` / ``trade_date``：ISO 字符串；``trade_date`` 空值保持 ``None``。"""
+    out = df.copy()
+    if "plan_date" in out.columns:
+        out["plan_date"] = out["plan_date"].map(_norm_ledger_date)
+    if "trade_date" in out.columns:
+        out["trade_date"] = out["trade_date"].map(_norm_ledger_date)
+    return out
+
+
+def _validate_trade_ledger(df: pd.DataFrame) -> None:
+    """写入前的强校验：任何违规一律 ``raise``（严禁静默吞掉非法台账）。"""
+    _assert_key_not_null(df, ("ledger_id", "symbol", "side", "status",
+                              "plan_date", "shares"), "insert_trade_ledger")
+    ids = df["ledger_id"].astype(str)
+    if (ids.str.strip() == "").any():
+        raise ValueError("insert_trade_ledger: ledger_id 含空字符串，拒绝写入")
+    dup = sorted(ids[ids.duplicated()].unique().tolist())
+    if dup:
+        raise ValueError(f"insert_trade_ledger: ledger_id 重复 {dup}，拒绝写入")
+    bad_side = sorted(set(df["side"].astype(str)) - set(_LEDGER_SIDES))
+    if bad_side:
+        raise ValueError(
+            f"insert_trade_ledger: 非法 side {bad_side}（仅允许 {list(_LEDGER_SIDES)}）")
+    bad_status = sorted(set(df["status"].astype(str)) - set(_LEDGER_STATUSES))
+    if bad_status:
+        raise ValueError(
+            f"insert_trade_ledger: 非法 status {bad_status}（仅允许 {list(_LEDGER_STATUSES)}）")
+    shares = pd.to_numeric(df["shares"], errors="coerce")
+    if shares.isna().any() or (shares <= 0).any():
+        raise ValueError("insert_trade_ledger: shares 必须为正数，拒绝写入")
+
+    status = df["status"].astype(str)
+    td = df["trade_date"] if "trade_date" in df.columns else pd.Series(
+        [None] * len(df), index=df.index)
+    td_present = td.notna()
+    viol = status.eq("PENDING") & td_present
+    if viol.any():
+        raise ValueError(
+            f"insert_trade_ledger: status='PENDING' 却给了 trade_date（行 "
+            f"{df.index[viol].tolist()}），拒绝写入")
+    price = df["price"] if "price" in df.columns else pd.Series(
+        [None] * len(df), index=df.index)
+    viol = status.eq("FILLED") & (~td_present | price.isna())
+    if viol.any():
+        raise ValueError(
+            f"insert_trade_ledger: status='FILLED' 缺 trade_date/price（行 "
+            f"{df.index[viol].tolist()}），拒绝写入")
+
+
+def insert_trade_ledger(df: pd.DataFrame, *, mode: str = "paper") -> int:
+    """把交易台账写入 ``trade_ledger``（按 ``ledger_id`` upsert → 重复导入幂等）。
+
+    上游 ``code`` / ``代码`` 列经 :func:`_rename_to_standard_keys` 归一为 ``symbol``。
+    ``plan_date`` / ``trade_date`` 归一为 ISO；``trade_date`` 空值保持 NULL
+    （``status='PENDING'`` 时必须为空）。写前调用 :func:`_validate_trade_ledger`
+    做**响亮校验**。返回写入行数。
+    """
+    conn = get_connection(read_only=False)
+    try:
+        _ensure_tables(conn)
+        if df is None or df.empty:
+            return 0
+        out = _rename_to_standard_keys(df.copy())      # code → symbol
+        if "symbol" not in out.columns:
+            raise ValueError(
+                f"insert_trade_ledger: 缺少 symbol 列（现有列={list(out.columns)}）")
+        if "name" not in out.columns:
+            out["name"] = None
+        out["mode"] = mode
+        out = _normalize_ledger_dates(out)
+        _validate_trade_ledger(out)
+        out["shares"] = pd.to_numeric(out["shares"]).astype("int64")
+        return _upsert_by_key(conn, "trade_ledger", out,
+                              _LEDGER_KEY_COLS, conflict_col="ledger_id")
+    finally:
+        conn.close()
+
+
+def get_trade_ledger(symbol=None, start=None, end=None, mode=None,
+                     status=None) -> pd.DataFrame:
+    """读交易台账。
+
+    ``start`` / ``end`` 过滤 ``plan_date``（ISO 归一后比较；DATE 列与非 ISO 串直接比较
+    会被 DuckDB 拒）。``symbol`` / ``mode`` / ``status`` 为等值过滤。全部为空即读全表。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "trade_ledger"):
+            return pd.DataFrame()
+        where: list[str] = []
+        params: list = []
+        if symbol is not None:
+            where.append("symbol = ?")
+            params.append(str(symbol))
+        if mode is not None:
+            where.append("mode = ?")
+            params.append(str(mode))
+        if status is not None:
+            where.append("status = ?")
+            params.append(str(status))
+        if start is not None:
+            where.append("plan_date >= ?")
+            params.append(_to_iso_date(start))
+        if end is not None:
+            where.append("plan_date <= ?")
+            params.append(_to_iso_date(end))
+        sql = "SELECT * FROM trade_ledger"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY plan_date, symbol, ledger_id"
+        return conn.execute(sql, params).df()
+    finally:
+        conn.close()
+
+
+def delete_trade_ledger(ledger_ids=None, *, mode=None, status=None,
+                        start=None, end=None) -> int:
+    """按条件删除台账行，返回删除行数。
+
+    **必须至少给一个筛选条件**（``ledger_ids`` / ``mode`` / ``status`` / ``start`` / ``end``），
+    否则 ``raise`` —— 防止空条件把整表删光。``start`` / ``end`` 过滤 ``plan_date``。
+    """
+    if (ledger_ids is None and mode is None and status is None
+            and start is None and end is None):
+        raise ValueError(
+            "delete_trade_ledger: 必须至少给一个筛选条件"
+            "（ledger_ids/mode/status/start/end），拒绝空条件删除整表")
+    conn = get_connection(read_only=False)
+    try:
+        _ensure_tables(conn)
+        where: list[str] = []
+        params: list = []
+        if ledger_ids is not None:
+            ids = [str(i) for i in ledger_ids]
+            if not ids:
+                raise ValueError("delete_trade_ledger: ledger_ids 为空列表，拒绝执行")
+            where.append("ledger_id IN (" + ", ".join(["?"] * len(ids)) + ")")
+            params.extend(ids)
+        if mode is not None:
+            where.append("mode = ?")
+            params.append(str(mode))
+        if status is not None:
+            where.append("status = ?")
+            params.append(str(status))
+        if start is not None:
+            where.append("plan_date >= ?")
+            params.append(_to_iso_date(start))
+        if end is not None:
+            where.append("plan_date <= ?")
+            params.append(_to_iso_date(end))
+        n_before = conn.execute("SELECT COUNT(*) FROM trade_ledger").fetchone()[0]
+        conn.execute("DELETE FROM trade_ledger WHERE " + " AND ".join(where), params)
+        n_after = conn.execute("SELECT COUNT(*) FROM trade_ledger").fetchone()[0]
+        return int(n_before - n_after)
+    finally:
+        conn.close()
+
+
+def _settle_rows(pending: pd.DataFrame, kline: pd.DataFrame, as_of) -> pd.DataFrame:
+    """**纯函数**（无 IO）：把挂单按 ``kline`` 结算为 FILLED。
+
+    对每条 ``status='PENDING'`` 的行，在 ``kline``（同 ``symbol``）中取第一个
+    ``trade_date > plan_date`` 且 ``trade_date <= as_of`` 的那一行，用其 ``open`` 作为
+    真实成交价：
+
+    * ``price = round(open, 2)``、``trade_date`` = 该日、``amount = price * shares``、
+      ``fee = buy_cost(amount)`` / ``sell_cost(amount)``（按 ``side``）、``status='FILLED'``；
+    * **窗口内找不到任何交易日 → 原样保持 PENDING**（不报错、不瞎填）。
+
+    返回与 ``pending`` 等长、等索引的 DataFrame。
+    """
+    from backtest.minute_model import buy_cost, round_price, sell_cost
+
+    out = pending.copy()
+    if out.empty:
+        return out
+    for col in ("price", "trade_date", "amount", "fee"):
+        if col not in out.columns:
+            out[col] = None
+    if kline is None or kline.empty:
+        return out
+    k = kline.copy()
+    k["symbol"] = k["symbol"].astype(str)
+    k["trade_date"] = pd.to_datetime(k["trade_date"])
+    as_of_ts = pd.Timestamp(_to_iso_date(as_of)) if as_of is not None else None
+
+    for idx in out.index:
+        if str(out.at[idx, "status"]) != "PENDING":
+            continue
+        sym = str(out.at[idx, "symbol"])
+        plan_ts = pd.Timestamp(_to_iso_date(out.at[idx, "plan_date"]))
+        sub = k[(k["symbol"] == sym) & (k["trade_date"] > plan_ts)]
+        if as_of_ts is not None:
+            sub = sub[sub["trade_date"] <= as_of_ts]
+        if sub.empty:
+            continue                                  # 窗口内无交易日 → 保持 PENDING
+        fill = sub.sort_values("trade_date").iloc[0]
+        price = round_price(float(fill["open"]))
+        shares = int(out.at[idx, "shares"])
+        amount = price * shares
+        side = str(out.at[idx, "side"])
+        out.at[idx, "price"] = price
+        # trade_date 列可能是 datetime64：写回须用 Timestamp（python date 会被 dtype 拒）
+        out.at[idx, "trade_date"] = pd.Timestamp(fill["trade_date"])
+        out.at[idx, "amount"] = amount
+        out.at[idx, "fee"] = float(buy_cost(amount) if side == "BUY" else sell_cost(amount))
+        out.at[idx, "status"] = "FILLED"
+    return out
+
+
+_LEDGER_COLS = ("ledger_id", "symbol", "name", "side", "status", "plan_date",
+                "plan_price", "trade_date", "price", "shares", "fee", "amount",
+                "reason", "mode")
+
+
+def settle_pending_orders(as_of=None, *, mode="paper") -> pd.DataFrame:
+    """结算 ``mode`` 下的全部 PENDING 挂单，返回结算报告（含 ``result`` 列）。
+
+    ``result`` ∈ ``{'settled', 'still_pending'}``：``settled`` 为本次用真实开盘价成交并
+    回写的行；``still_pending`` 为窗口内无交易日、仍挂着的行。FILLED 行经
+    :func:`insert_trade_ledger` 按同一 ``ledger_id`` upsert 回写。
+    """
+    conn = get_connection(read_only=False)
+    try:
+        _ensure_tables(conn)
+        pending = _fetch_df(
+            conn,
+            "SELECT " + ", ".join(_LEDGER_COLS) + " FROM trade_ledger "
+            "WHERE status = 'PENDING' AND mode = ? "
+            "ORDER BY plan_date, symbol, ledger_id", [mode])
+        if pending.empty:
+            pending["result"] = pd.Series(dtype=object)
+            return pending
+        syms = sorted(pending["symbol"].astype(str).unique().tolist())
+        min_plan = pd.to_datetime(pending["plan_date"]).min()
+        kline = _fetch_df(
+            conn,
+            "SELECT symbol, trade_date, open FROM daily_kline "
+            "WHERE symbol IN (" + ", ".join(["?"] * len(syms)) + ") "
+            "AND trade_date > ? ORDER BY symbol, trade_date",
+            [*syms, _to_iso_date(min_plan)])
+    finally:
+        conn.close()
+
+    settled = _settle_rows(pending, kline, as_of)
+    settled["result"] = settled["status"].astype(str).map(
+        lambda s: "settled" if s == "FILLED" else "still_pending")
+    filled = settled[settled["result"] == "settled"]
+    if not filled.empty:
+        insert_trade_ledger(filled.drop(columns=["result"]), mode=mode)
+    return settled
+
+
+def _fifo_match(filled: pd.DataFrame):
+    """**纯函数**：对 FILLED 台账按 ``(symbol, trade_date, ledger_id)`` 升序 FIFO 配平。
+
+    返回 ``(open_lots, realized)``：
+
+    * ``open_lots``：``list[dict]``，未平仓 lot（``symbol/name/buy_date/buy_price/
+      shares/fee_per_share``）；
+    * ``realized``：``list[dict]``，每笔卖出的已实现盈亏明细（``pnl = 卖出净额 − 配对成本``，
+      其中配对成本含买方分摊费用）。
+
+    卖出量超过该 symbol 累计持仓 → ``raise``（不许静默出现负仓）。
+    """
+    open_lots: list[dict] = []
+    realized: list[dict] = []
+    if filled is None or filled.empty:
+        return open_lots, realized
+    df = filled.copy()
+    df["trade_date"] = pd.to_datetime(df["trade_date"])
+    df = df.sort_values(["symbol", "trade_date", "ledger_id"], kind="mergesort")
+    for _, r in df.iterrows():
+        sym = str(r["symbol"])
+        shares = int(r["shares"])
+        price = float(r["price"])
+        fee = float(r["fee"]) if pd.notna(r.get("fee")) else 0.0
+        if str(r["side"]) == "BUY":
+            open_lots.append({
+                "symbol": sym,
+                "name": r.get("name"),
+                "buy_date": pd.Timestamp(r["trade_date"]).date(),
+                "buy_price": price,
+                "shares": shares,
+                "fee_per_share": (fee / shares) if shares else 0.0,
+            })
+            continue
+        # SELL：从该 symbol 的未平仓 lots 里 FIFO 扣减
+        sym_lots = [lot for lot in open_lots if lot["symbol"] == sym]
+        avail = sum(lot["shares"] for lot in sym_lots)
+        if shares > avail:
+            raise ValueError(
+                f"_fifo_match: {sym} 卖出 {shares} 股超过累计持仓 {avail} 股"
+                f"（ledger_id={r['ledger_id']}），拒绝产生负仓")
+        take_left = shares
+        matched_cost = 0.0
+        for lot in sym_lots:
+            if take_left <= 0:
+                break
+            take = min(lot["shares"], take_left)
+            matched_cost += lot["buy_price"] * take + lot["fee_per_share"] * take
+            lot["shares"] -= take
+            take_left -= take
+        realized.append({
+            "symbol": sym,
+            "name": r.get("name"),
+            "sell_date": pd.Timestamp(r["trade_date"]).date(),
+            "sell_price": price,
+            "shares": shares,
+            "proceeds": price * shares - fee,
+            "matched_cost": matched_cost,
+            "pnl": price * shares - fee - matched_cost,
+        })
+        open_lots = [lot for lot in open_lots if lot["shares"] > 0]
+    return open_lots, realized
+
+
+_POSITION_COLS = ["symbol", "name", "buy_date", "buy_price", "shares", "days", "cost"]
+
+
+def reconstruct_positions(mode="paper", as_of=None) -> pd.DataFrame:
+    """从 FILLED 台账 FIFO 重建未平仓持仓（唯一权威持仓来源）。
+
+    返回列 ``symbol, name, buy_date, buy_price, shares, days, cost``；``days`` 为自
+    ``buy_date`` 起的**交易日数**（用 ``daily_kline`` 数，``as_of`` 为空则到该股最新交易日）；
+    ``cost`` 为该 lot 的买入成本（含分摊买入费）。卖出量超过累计持仓 → ``raise``。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "trade_ledger"):
+            return pd.DataFrame(columns=_POSITION_COLS)
+        filled = _fetch_df(
+            conn,
+            "SELECT ledger_id, symbol, name, side, trade_date, price, shares, fee "
+            "FROM trade_ledger WHERE status = 'FILLED' AND mode = ? "
+            "ORDER BY symbol, trade_date, ledger_id", [mode])
+        open_lots, _ = _fifo_match(filled)
+        if not open_lots:
+            return pd.DataFrame(columns=_POSITION_COLS)
+        syms = sorted({lot["symbol"] for lot in open_lots})
+        params: list = list(syms)
+        sql = ("SELECT symbol, trade_date FROM daily_kline "
+               "WHERE symbol IN (" + ", ".join(["?"] * len(syms)) + ")")
+        if as_of is not None:
+            sql += " AND trade_date <= ?"
+            params.append(_to_iso_date(as_of))
+        sql += " ORDER BY symbol, trade_date"
+        kd = _fetch_df(conn, sql, params)
+    finally:
+        conn.close()
+
+    dates_by_sym: dict[str, list] = {}
+    for sym, td in kd.itertuples(index=False):
+        dates_by_sym.setdefault(str(sym), []).append(pd.Timestamp(td).date())
+
+    rows = []
+    for lot in open_lots:
+        lst = dates_by_sym.get(lot["symbol"], [])
+        idx = bisect.bisect_right(lst, lot["buy_date"])
+        days = len(lst) - idx
+        rows.append({
+            "symbol": lot["symbol"],
+            "name": lot["name"],
+            "buy_date": lot["buy_date"],
+            "buy_price": lot["buy_price"],
+            "shares": lot["shares"],
+            "days": int(days),
+            "cost": round(lot["buy_price"] * lot["shares"]
+                          + lot["fee_per_share"] * lot["shares"], 2),
+        })
+    return pd.DataFrame(rows, columns=_POSITION_COLS)
+
+
+def compute_cash_balance(initial_cash: float, mode="paper") -> float:
+    """纸面现金余额 = ``initial_cash − Σ(BUY amount+fee) + Σ(SELL amount−fee)``。
+
+    只计 ``status='FILLED'`` 的成交（PENDING 尚未成交，不动现金）。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "trade_ledger"):
+            return float(initial_cash)
+        rows = conn.execute(
+            "SELECT side, amount, fee FROM trade_ledger "
+            "WHERE status = 'FILLED' AND mode = ?", [mode]).fetchall()
+    finally:
+        conn.close()
+    cash = float(initial_cash)
+    for side, amount, fee in rows:
+        amt = float(amount) if amount is not None else 0.0
+        f = float(fee) if fee is not None else 0.0
+        if str(side) == "BUY":
+            cash -= amt + f
+        elif str(side) == "SELL":
+            cash += amt - f
+    return cash
+
+
+def realized_pnl(mode="paper") -> pd.DataFrame:
+    """按 symbol 汇总已实现盈亏（FIFO 配平后）。
+
+    返回列 ``symbol, realized_pnl, shares_sold, trade_count``（无成交则空表）。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "trade_ledger"):
+            return pd.DataFrame(columns=["symbol", "realized_pnl",
+                                         "shares_sold", "trade_count"])
+        filled = _fetch_df(
+            conn,
+            "SELECT ledger_id, symbol, name, side, trade_date, price, shares, fee "
+            "FROM trade_ledger WHERE status = 'FILLED' AND mode = ? "
+            "ORDER BY symbol, trade_date, ledger_id", [mode])
+    finally:
+        conn.close()
+    _, realized = _fifo_match(filled)
+    if not realized:
+        return pd.DataFrame(columns=["symbol", "realized_pnl",
+                                     "shares_sold", "trade_count"])
+    rdf = pd.DataFrame(realized)
+    return rdf.groupby("symbol", as_index=False).agg(
+        realized_pnl=("pnl", "sum"),
+        shares_sold=("shares", "sum"),
+        trade_count=("pnl", "size"),
+    )
 
 
 # ── 北向资金 ──

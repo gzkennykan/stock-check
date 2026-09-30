@@ -19,14 +19,30 @@
 ⚠️ 排序没有 alpha 价值（实测 4 种打分与随机无差别），
    这里的排序**只用于截断**，不代表"排名靠前的更好"。
 
+持仓与成交：唯一权威来源是 DuckDB 的 ``trade_ledger`` 台账表
+----------------------------------------------------------
+历史实现把持仓写进 ``data_cache/portfolio_state.json``，并用 ``buy_date="NEXT_OPEN"``
+标记「次日开盘成交」——该魔法字符串在次日运行时会抛 DateParseError，且计划价被当成
+成交价。现已改为**两阶段「挂单 → 结算」**：
+
+  1. ``--commit`` 当天只写 ``status='PENDING'`` 的**挂单**（``plan_date`` = 当天库内
+     最新交易日 D，``trade_date`` 为 NULL）；
+  2. **下一次运行**时先 ``settle_pending_orders``：对每条 PENDING 取该股日线上
+     「第一个 ``trade_date > plan_date`` 且 ``<= as_of`` 的 ``open``」作为真实成交价，
+     回写 ``price/trade_date/fee/amount`` → ``status='FILLED'``。
+
+这样日期是真实交易日、价格是真实开盘价，``NEXT_OPEN`` 被结构性消灭，并免费得到
+「计划参考价 vs 真实成交价」的实测滑点（本项目核心痛点：成本是 alpha 的 3.8 倍）。
+
 用法
 ----
     python tools/gen_daily_orders.py                      # 只读，输出计划
-    python tools/gen_daily_orders.py --slots 200          # 指定并发仓位上限（会覆盖状态文件设定）
-    python tools/gen_daily_orders.py --commit             # 把计划写入持仓状态
+    python tools/gen_daily_orders.py --slots 200          # 指定并发仓位上限（默认 200）
+    python tools/gen_daily_orders.py --commit             # 把计划写成 PENDING 挂单台账
     python tools/gen_daily_orders.py --top-n 30           # 限制当日新开笔数
     python tools/gen_daily_orders.py --max-stale-days 5   # 收紧新鲜度阈值（默认 10）
     python tools/gen_daily_orders.py --allow-stale        # 库内数据陈旧也强制出计划
+    python tools/gen_daily_orders.py --reset              # 清空纸面台账（慎用）
 
 新鲜度闸门
 ----------
@@ -42,10 +58,8 @@
 from __future__ import annotations
 
 import argparse
-import json
-import shutil
 import sys
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,11 +71,17 @@ import pandas as pd  # noqa: E402
 
 from backtest.daily_data import load_book, load_names  # noqa: E402
 from backtest.minute_model import buy_cost, lot_size  # noqa: E402
+from data.database import (  # noqa: E402
+    compute_cash_balance,
+    delete_trade_ledger,
+    insert_trade_ledger,
+    reconstruct_positions,
+    settle_pending_orders,
+)
 from strategies.daily_pullback import PRESETS, compute_features, generate_signals  # noqa: E402
 from tools.portfolio_backtest import SCORERS  # noqa: E402
 
 DAILY_DB = ROOT / "data_cache" / "stock_system.duckdb"
-STATE = ROOT / "data_cache" / "portfolio_state.json"
 OUT_DIR = ROOT / "backtest"
 
 DEFAULT_SLOTS = 200
@@ -69,6 +89,7 @@ DEFAULT_MAX_HOLD = 20
 DEFAULT_STOP = 0.10
 DEFAULT_TP = 0.20
 SLIPPAGE = 0.001
+MODE = "paper"          # 台账模式：纸面
 
 # 实测（全库 1251 个交易日 / 1229 个有信号日，preset=allowup）：
 # 每日信号数 中位 38 / 均值 74.6 / P10 8 / P90 169 —— 波动极大，
@@ -76,33 +97,29 @@ SLIPPAGE = 0.001
 SIGNALS_PER_DAY = {"median": 38, "mean": 74.6, "p10": 8, "p90": 169}
 
 
-# ─────────────────────────────────────────────────────────────
-# 持仓状态
-# ─────────────────────────────────────────────────────────────
-def load_state(path: Path) -> dict:
-    if not path.exists():
-        return {"cash": 1_000_000.0, "slots": DEFAULT_SLOTS,
-                "positions": [], "history": [], "created": str(datetime.now())}
-    return json.loads(path.read_text(encoding="utf-8"))
+def _next_ledger_id(seq_counter: dict, side: str, plan_date: str, symbol: str) -> str:
+    """生成自然键 ledger_id：``f"{side}-{plan_date}-{symbol}-{seq}"``。
 
-
-def save_state(path: Path, st: dict) -> None:
-    if path.exists():
-        bak = path.with_suffix(".json.bak")
-        shutil.copy2(path, bak)
-    path.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    同一 (side, symbol) 在同一天重复下单时 ``seq`` 递增；不同天 / 不同股 / 不同方向
+    天然区分，重复导入天然幂等（同一 id upsert）。
+    """
+    key = (side, plan_date, symbol)
+    seq = seq_counter.get(key, 0)
+    seq_counter[key] = seq + 1
+    return f"{side}-{plan_date}-{symbol}-{seq}"
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--slots", type=int, default=0, help=f"并发仓位上限，0=沿用状态文件（默认 {DEFAULT_SLOTS}）")
+    ap.add_argument("--slots", type=int, default=0,
+                    help=f"并发仓位上限，0=用默认（{DEFAULT_SLOTS}）")
     ap.add_argument("--top-n", type=int, default=0, help="当日最多新开笔数，0=不限制（填满空位）")
     ap.add_argument("--max-hold", type=int, default=DEFAULT_MAX_HOLD)
     ap.add_argument("--stop-loss", type=float, default=DEFAULT_STOP)
     ap.add_argument("--take-profit", type=float, default=DEFAULT_TP)
     ap.add_argument("--preset", default="allowup", choices=list(PRESETS))
     ap.add_argument("--score", default="composite", choices=list(SCORERS))
-    ap.add_argument("--init-cash", type=float, default=0, help="首次初始化资金，0=100万")
+    ap.add_argument("--init-cash", type=float, default=0, help="初始化资金，0=100万")
     ap.add_argument("--per-slot", type=float, default=0,
                     help="每仓目标金额（元），0=按 总权益/仓位上限 均分")
     ap.add_argument("--min-amount", type=float, default=2e7)
@@ -110,8 +127,9 @@ def main() -> int:
                     help="库内最新交易日距今超过该天数即拒绝出计划（默认 10，足够跨春节长假）")
     ap.add_argument("--allow-stale", action="store_true",
                     help="忽略新鲜度闸门：库内数据陈旧也强制出计划（改打 WARNING）")
-    ap.add_argument("--commit", action="store_true", help="把计划写入持仓状态")
-    ap.add_argument("--reset", action="store_true", help="清空持仓状态（慎用）")
+    ap.add_argument("--commit", action="store_true",
+                    help="把计划写成 PENDING 挂单台账（次日开盘结算为真实成交）")
+    ap.add_argument("--reset", action="store_true", help="清空纸面台账（慎用）")
     a = ap.parse_args()
 
     con = duckdb.connect(str(DAILY_DB), read_only=True)
@@ -129,7 +147,6 @@ def main() -> int:
                          dtype="datetime64[ns]")
     D = all_dates[-1]
     d_str = str(pd.Timestamp(D).date())
-    nxt = all_dates[-1]  # 下一交易日未知，只能提示
     print(f"库内最新交易日 D = {d_str}（全库 {len(all_dates)} 个交易日）")
     print(f"→ 信号基于 {d_str} 收盘，计划在【下一交易日开盘】执行\n")
 
@@ -148,35 +165,44 @@ def main() -> int:
                   "确认要强出可加 --allow-stale。")
             return 2
 
-    # ── 状态 ──
-    st = load_state(STATE)
+    # ── ⓪ 结算上一批 PENDING 挂单（挂单 → 真实成交）──
+    report = settle_pending_orders(as_of=d_str, mode=MODE)
+    if report.empty:
+        n_settled = n_still = 0
+    else:
+        n_settled = int((report["result"] == "settled").sum())
+        n_still = int((report["result"] == "still_pending").sum())
+    print(f"[结算] 结算 {n_settled} 笔 / 仍挂 {n_still} 笔")
+
+    # ── reset：清空纸面台账 ──
     if a.reset:
-        st = {"cash": a.init_cash or 1_000_000.0, "slots": a.slots or DEFAULT_SLOTS,
-              "positions": [], "history": [], "created": str(datetime.now())}
-    if a.slots:
-        prev_slots = int(st.get("slots") or DEFAULT_SLOTS)
-        if a.slots != prev_slots:
-            print(f"[slots] 命令行 --slots {a.slots} 覆盖了状态文件里的 {prev_slots}")
-        st["slots"] = a.slots
-    if a.init_cash and not st["positions"]:
-        st["cash"] = a.init_cash
-    slots = int(st.get("slots") or DEFAULT_SLOTS)
-    if slots <= 0:
-        slots = DEFAULT_SLOTS
-    print(f"当前状态：现金 {st['cash']:,.0f}   持仓 {len(st['positions'])} 只   "
+        deleted = delete_trade_ledger(mode=MODE)
+        print(f"[reset] 已清空纸面台账 {deleted} 行")
+
+    # ── 状态（台账即唯一权威来源）──
+    slots = a.slots if a.slots and a.slots > 0 else DEFAULT_SLOTS
+    positions = reconstruct_positions(mode=MODE)
+    cash = compute_cash_balance(a.init_cash or 1_000_000.0, mode=MODE)
+    print(f"当前状态：现金 {cash:,.0f}   持仓 {len(positions)} 只   "
           f"仓位上限 {slots}")
 
     # ── ① 卖出清单 ──
     sell_rows = []
     keep = []
-    for p in st["positions"]:
+    for p in positions.to_dict("records"):
         sym = str(p["symbol"])
         g = book.get(sym)
         if g is None:
             sell_rows.append({**p, "reason": "已退市/无数据"})
             continue
         dts = pd.to_datetime(g["trade_date"]).to_numpy()
-        bd = np.datetime64(pd.Timestamp(p["buy_date"]))
+        # 防御：buy_date 理论上已是真实交易日（台账保证），但解析失败也要响亮、
+        # 点名 symbol 并跳过该笔（既不静默 keep，也不整脚本崩）。
+        try:
+            bd = np.datetime64(pd.Timestamp(p["buy_date"]))
+        except (ValueError, TypeError) as e:
+            print(f"[warn] 持仓 {sym} 的 buy_date={p['buy_date']!r} 无法解析，跳过该笔：{e}")
+            continue
         mask = (dts > bd) & (dts <= D)
         if not mask.any():
             keep.append(p)
@@ -184,7 +210,15 @@ def main() -> int:
         days = int(mask.sum())
         hi = g["high"].to_numpy(float)[mask].max()
         lo = g["low"].to_numpy(float)[mask].min()
-        cur = float(g["close"].to_numpy(float)[dts == D][0])
+        # cur：D 日无该股行情（停牌）时退化为最后一个可用收盘价 + warning
+        close_arr = g["close"].to_numpy(float)
+        arr = close_arr[dts == D]
+        if len(arr):
+            cur = float(arr[0])
+        else:
+            cur = float(close_arr[-1])
+            print(f"[warn] {sym} 在 {d_str} 无行情（停牌?），"
+                  f"退化用最后收盘价 {cur:.2f}")
         entry = float(p["buy_price"])
         reason = None
         if lo <= entry * (1 - a.stop_loss):
@@ -234,7 +268,7 @@ def main() -> int:
         arr = g["close"].to_numpy(float)[dts == D]
         if len(arr):
             mv += float(arr[0]) * int(p["shares"])
-    equity = float(st["cash"]) + mv
+    equity = float(cash) + mv
     # 每仓目标额度：显式指定则用它，否则按权益均分
     target_slot = a.per_slot if a.per_slot > 0 else equity / slots
     print(f"估值：持仓市值 {mv:,.0f}   总权益 {equity:,.0f}   "
@@ -245,7 +279,7 @@ def main() -> int:
         room = min(room, a.top_n)
     buy_rows = []
     skipped_cash = []      # 一手都买不起（高价股）
-    budget_left = float(st["cash"])
+    budget_left = float(cash)
     # 遍历全部候选（不再只取前 room 个）—— 买不起的跳过，空位让给后面的
     for sc, sym, px in cands:
         if len(buy_rows) >= room:
@@ -298,8 +332,8 @@ def main() -> int:
         df_b = pd.DataFrame(buy_rows)
         print(df_b.to_string(index=False))
         need = df_b['amount'].sum() + df_b['cost'].sum()
-        print(f"\n合计需用资金 {need:,.0f}   （可用现金 {st['cash']:,.0f}，"
-              f"剩余 {st['cash'] - need:,.0f}）")
+        print(f"\n合计需用资金 {need:,.0f}   （可用现金 {cash:,.0f}，"
+              f"剩余 {cash - need:,.0f}）")
         print(f"平均单仓 {need / len(buy_rows):,.0f} 元")
         print("⚠️ 排序仅用于截断，不代表优先级 —— 实测选股无 alpha，"
               "清单内任意子集效果相当。")
@@ -331,9 +365,9 @@ def main() -> int:
         for n in (30, 50, 100, 200, 400):
             print(f"    持满 {n:>3} 仓（各买 1 手）：中位价需 "
                   f"{px_med * 100 * n:>10,.0f} 元，P75 价需 {px_p75 * 100 * n:>10,.0f} 元")
-        afford_med = int(st["cash"] // (px_med * 100))
-        print(f"\n  当前现金 {st['cash']:,.0f}：按中位股价够开 {afford_med} 仓，"
-              f"按 P75 够开 {int(st['cash'] // (px_p75 * 100))} 仓（设定上限 {slots}）")
+        afford_med = int(cash // (px_med * 100))
+        print(f"\n  当前现金 {cash:,.0f}：按中位股价够开 {afford_med} 仓，"
+              f"按 P75 够开 {int(cash // (px_p75 * 100))} 仓（设定上限 {slots}）")
         if afford_med < slots:
             print(f"  ⚠️ 资金撑不起 {slots} 仓 —— 要么加钱，要么把 --slots 降到 "
                   f"{max(afford_med // 10 * 10, 10)} 左右")
@@ -363,30 +397,40 @@ def main() -> int:
     print(f"\n买入清单 → {out_b}")
     print(f"卖出清单 → {out_s}")
 
-    # ── ⑥ 提交 ──
+    # ── ⑥ 提交：写 PENDING 挂单台账（次日开盘结算为真实成交）──
     if a.commit:
-        cash = float(st["cash"])
+        seq_counter: dict = {}
+        order_rows = []
         for r in sell_rows:
+            sym = str(r["symbol"])
             cur = float(r.get("cur", r["buy_price"]))
-            px = round(cur * (1 - SLIPPAGE), 2)
-            shares = int(r["shares"])
-            cash += px * shares
-            st["history"].append({**{k: v for k, v in r.items() if k != "cur"},
-                                  "sell_date": d_str, "sell_price": px})
-        st["positions"] = keep + [
-            {"symbol": r["symbol"], "buy_date": "NEXT_OPEN", "buy_price": r["ref_price"],
-             "shares": int(r["shares"]), "days": 0}
-            for r in buy_rows
-        ]
-        st["cash"] = round(cash - (sum(r["amount"] for r in buy_rows)
-                                   + sum(r["cost"] for r in buy_rows)), 2)
-        save_state(STATE, st)
-        print(f"\n[commit] 状态已更新 → {STATE}")
-        print(f"  持仓 {len(st['positions'])} 只（含 {len(buy_rows)} 笔待次日开盘确认）")
-        print(f"  现金 {st['cash']:,.0f}")
-        print("  注：buy_date 记为 NEXT_OPEN，次日实际成交后请改为真实日期")
+            plan_px = round(cur * (1 - SLIPPAGE), 2)
+            order_rows.append({
+                "ledger_id": _next_ledger_id(seq_counter, "SELL", d_str, sym),
+                "symbol": sym, "name": r.get("name"), "side": "SELL",
+                "status": "PENDING", "plan_date": d_str, "trade_date": None,
+                "plan_price": plan_px, "price": None, "shares": int(r["shares"]),
+                "fee": 0.0, "amount": None, "reason": r.get("reason"), "mode": MODE,
+            })
+        for r in buy_rows:
+            sym = str(r["symbol"])
+            order_rows.append({
+                "ledger_id": _next_ledger_id(seq_counter, "BUY", d_str, sym),
+                "symbol": sym, "name": r.get("name"), "side": "BUY",
+                "status": "PENDING", "plan_date": d_str, "trade_date": None,
+                "plan_price": r["ref_price"], "price": None, "shares": int(r["shares"]),
+                "fee": 0.0, "amount": None, "reason": None, "mode": MODE,
+            })
+        if order_rows:
+            n = insert_trade_ledger(pd.DataFrame(order_rows), mode=MODE)
+            print(f"\n[commit] 已写入 {n} 笔 PENDING 挂单 → trade_ledger（mode={MODE}）")
+        else:
+            print("\n[commit] 无买/卖挂单，台账未变。")
+        print(f"  其中 买入 {len(buy_rows)} 笔 / 卖出 {len(sell_rows)} 笔，"
+              f"plan_date={d_str}")
+        print("  注：pending 挂单将在【下一次运行】时按真实开盘价结算为 FILLED。")
     else:
-        print("\n（未提交：加 --commit 才会写入持仓状态）")
+        print("\n（未提交：加 --commit 才会写入 PENDING 挂单台账）")
     return 0
 
 
