@@ -19,9 +19,6 @@
 """
 from __future__ import annotations
 
-import os
-import struct
-from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -52,17 +49,6 @@ def get_vipdoc_path(custom: str | None = None) -> Path | None:
     return None
 
 
-def decode_date(date_raw: int) -> tuple[int, int, int]:
-    """date_raw -> (year, month, day)；编码 = (y-2004)*2048 + m*100 + d"""
-    y = 2004 + date_raw // 2048
-    r = date_raw % 2048
-    return y, r // 100, r % 100
-
-
-def decode_time(time_raw: int) -> tuple[int, int]:
-    return time_raw // 60, time_raw % 60
-
-
 # ─────────────────────────── 解析 ───────────────────────────
 def parse_lc1_file(file_path: str | Path) -> pd.DataFrame | None:
     """解析单个 .lc1 文件，返回 1 分钟 OHLCV DataFrame（datetime 索引）"""
@@ -77,6 +63,7 @@ def parse_lc1_file(file_path: str | Path) -> pd.DataFrame | None:
         ("amount", "<f4"), ("volume", "<u4"), ("rsv", "<u4"),
     ]))
 
+    # date_raw 编码 = (y-2004)*2048 + m*100 + d；time_raw 编码 = h*60 + min
     # 日期/时间解码全部向量化（逐条 Python 循环在亿级记录上会慢 5 倍以上）
     dr = arr["date_raw"].astype(np.int32)
     y = 2004 + dr // 2048

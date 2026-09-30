@@ -43,7 +43,7 @@ import numpy as np
 import pandas as pd
 
 from backtest.minute_model import (
-    SLIPPAGE, limit_pct, round_price, try_buy, try_sell,
+    SLIPPAGE, limit_pct, try_buy, try_sell,
 )
 
 __all__ = ["DailyConfig", "market_of", "prepare_daily", "backtest_daily", "summarize"]

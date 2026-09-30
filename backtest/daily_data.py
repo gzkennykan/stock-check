@@ -106,10 +106,3 @@ def load_book(con, min_avg_amount: float = 2e7, exclude_st: bool = True,
         print(f"  过滤后 {len(df):,} 行 / {df['symbol'].nunique()} 只 → "
               f"可用 {len(book)} 只（>={min_days} 日），总耗时 {time.time()-t0:.0f}s")
     return book
-
-
-def split_by_date(book: dict, split_date) -> tuple[pd.Timestamp, int]:
-    """返回 (切分时间戳, 总交易日数)。"""
-    ds = sorted({d for g in book.values()
-                 for d in pd.to_datetime(g["trade_date"]).dt.date.unique()})
-    return pd.Timestamp(split_date), len(ds)
