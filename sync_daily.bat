@@ -89,17 +89,23 @@ REM (1) 券商客户端增量同步（秒级，离线，只追加新交易日）
 REM     只走增量路径。不要改成全量导入 —— daily_kline 存的是前复权价，
 REM     全量导入会用原始价覆盖整条复权历史。全库重灌必须走：
 REM     tools\rebuild_kline_from_tdx.py -^> build_adj_factor.py -^> materialize_qfq.py
+set "STEP=(1) data.sync tdx"
 %PY% -m data.sync --source tdx 2>&1
+if errorlevel 1 goto :SYNC_FAIL
 
 REM (2) 券商端没有新数据时，用 AKShare 在线补；取数基准=库内最新日（日历无关，周末自然空集）
 REM     --skip-closed：周六/周日直接跳过，省掉 5000+ 只的空转 HTTP 请求
+set "STEP=(2) data.sync akshare"
 %PY% -m data.sync --source akshare -n 3 --skip-closed 2>&1
+if errorlevel 1 goto :SYNC_FAIL
 
 REM (3) 前复权增量刷新 —— 必须在 (1)(2) 之后
 REM     daily_kline 存的是前复权价，而前复权以「最新」为锚：某只股票一旦发生
 REM     新的分红/送转，整条历史都要按新锚点重算。本步补齐新交易日因子行，并
 REM     重算「自上次刷新以来发生新除权」的股票。跳过这步，除权当天起该股历史即错。
+set "STEP=(3) refresh_qfq"
 %PY% tools\refresh_qfq.py 2>&1
+if errorlevel 1 goto :SYNC_FAIL
 
 REM (4) minute-bar incremental sync (5m/15m) -> data_cache\minute.duckdb
 REM     PREREQUISITE (manual, GUI only): in TDX open 盘后数据下载 -> 沪深京分钟线,
@@ -115,12 +121,17 @@ REM           want to keep the raw files.
 REM     [2026-09-30 停用] 分钟策略（尾盘动量）已证伪；现行日线策略不需要分钟数据。
 REM     minute.duckdb 曾涨到 4.6 GB（仅 69 个交易日 / 3963 万行 / 约 67 MB 每天），已清理。
 REM     要重新启用：先在 TDX 盘后数据下载里补 1 分钟线，再解开下面这行的 REM 并重跑本步。
+REM     NOTE: uncommenting the line below does NOT mean it is fixed - the .lc1
+REM           files must first be downloaded from the TDX GUI (after-close data
+REM           download menu); without them the script exits non-zero by design.
 REM %PY% tools\sync_minute_daily.py --clean 2>&1
 
 REM (5) record today selection signals into signal_records for the post-validation loop (T+N stats)
 REM     must run AFTER (3) qfq refresh: the loop uses the same qfq close basis as daily_kline
 REM     idempotent: PK (signal_date, symbol, source) + INSERT OR REPLACE -> re-run adds no duplicate rows
+set "STEP=(5) record_daily_signals"
 %PY% tools\record_daily_signals.py 2>&1
+if errorlevel 1 goto :SYNC_FAIL
 
 REM (6) 生成次日开盘的下单清单（只读，绝不下单）
 REM     已验证有效的策略是「大涨后缩量回踩」：置换检验 z=+19.68（8/8 变体通过），
@@ -128,7 +139,15 @@ REM     而「放量上涨」z=-1.17 已证伪。实测 alpha 在择时不在选股，收益呈彩票型，
 REM     必须分散持仓（20 仓回撤 -38.7%，200 仓 -17.8%，400 仓 -9.3%）。
 REM     本步只把清单写到 backtest\_orders_{buy,sell}_YYYYMMDD.csv，
 REM     不自动下单、也不写 portfolio_state.json（写状态要人工加 --commit）。
-REM     --slots 200：并发仓位上限。若资金变化请同步调整（每仓过低会被最低 5 元
-REM     佣金侵蚀；100 万对应 200 仓时每仓 5000 元）。
-%PY% tools\gen_daily_orders.py --slots 200 2>&1
-exit /b %ERRORLEVEL%
+REM     仓位上限(slots) 从 portfolio_state.json 读取；未设置时脚本默认 DEFAULT_SLOTS=200。
+REM     这里刻意不传 --slots：硬编码会覆盖状态文件里的用户设定（脚本会打印 [slots] 覆盖告警）。
+set "STEP=(6) gen_daily_orders"
+%PY% tools\gen_daily_orders.py 2>&1
+if errorlevel 1 goto :SYNC_FAIL
+echo [OK] all sync steps finished
+exit /b 0
+
+:SYNC_FAIL
+set "RC=%ERRORLEVEL%"
+echo [FAILED] sync step %STEP% failed (exit code %RC%)
+exit /b 1
