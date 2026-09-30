@@ -9,11 +9,21 @@ industry_spot / industry_stocks / financial_data / lhb_daily / stock_news 五张
 
 只要 write_df 的列数/列序与建表 DDL 不完全一致（上游少列/多列/换名/换序），DuckDB 就抛
 BinderException，写入静默失败（被调用方 ``except: pass`` 吞成"没写"）。本守卫在 CI 层拦截
-此类回归：任何**生产代码**里的字符串常量，只要匹配「INSERT INTO <标识符> SELECT *」
-（表名后**不含**显式列清单），一律报红。
+此类回归：任何**生产代码**里的字符串常量，只要匹配
+「``INSERT [OR REPLACE|OR IGNORE] INTO <标识符> SELECT *``」（表名后**不含** ``BY NAME``
+/ 显式列清单），一律报红。
 
-为什么 ``INSERT INTO <表> BY NAME SELECT *`` 是安全的
------------------------------------------------------
+为什么把 ``OR REPLACE`` / ``OR IGNORE`` 也一并纳入
+--------------------------------------------------
+本库大量写路径惯用 ``INSERT OR REPLACE INTO <表> ...``（如 ``data/database.py`` 的
+daily_kline / signal_records / index_daily）。DuckDB 下 ``INSERT OR REPLACE`` 与裸 ``INSERT``
+**同样按位置喂列**，危险相同；若只拦裸 ``INSERT INTO``，则等价的
+「``INSERT OR REPLACE INTO <表> SELECT *``」回退路径会**永远漏检**（原始缺口，M11-A 补齐）。
+``OR IGNORE`` 同理。注意 ``OR REPLACE ... BY NAME SELECT *`` 仍安全（``BY NAME`` 按名匹配），
+继续放行。
+
+为什么 ``INSERT [OR ...] INTO <表> BY NAME SELECT *`` 是安全的
+--------------------------------------------------------------
 DuckDB 的 ``BY NAME`` 语义是**按列名**映射，``SELECT *`` 在其下与列序无关，属推荐写法
 （如 ``tools/build_adj_factor.py``）。故守卫只拦「表名后**直接**跟 ``SELECT *``」的位置式
 写法，不误伤 ``BY NAME``。
@@ -27,6 +37,8 @@ DuckDB 的 ``BY NAME`` 语义是**按列名**映射，``SELECT *`` 在其下与�
 证伪力
 ------
 * ``test_detects_positional_insert`` —— 裸的位置式 INSERT 必被检出；
+* ``test_detects_or_replace_or_ignore_variants`` —— ``INSERT OR REPLACE/OR IGNORE ... SELECT *``
+  必被检出；而 ``OR REPLACE ... BY NAME SELECT *`` 仍放行（承重用例，覆盖原始缺口）；
 * ``test_detects_multiline_and_fstring`` —— 多行 SQL 常量 / f-string 动态表名都能命中；
 * ``test_explicit_columns_and_by_name_are_not_flagged`` —— 判别性：显式列 / BY NAME 均放行；
 * ``test_detection_power_is_load_bearing`` —— 把检测正则替换为「永不命中」后同一输入漏检，
@@ -38,10 +50,10 @@ import ast
 import re
 from pathlib import Path
 
-# 「INSERT INTO <表> SELECT *」——表名后**仅**允许空白，随即 ``SELECT *``（无显式列清单）。
-# 因为表名之后必须紧跟 ``SELECT``，``INSERT INTO t BY NAME SELECT *`` 天然不匹配（安全）。
+# 「INSERT [OR REPLACE|OR IGNORE] INTO <表> SELECT *」——表名后**仅**允许空白，随即 ``SELECT *``
+# （无 ``BY NAME`` / 无显式列清单）。因表名之后必须紧跟 ``SELECT``，``... BY NAME SELECT *`` 天然不匹配（安全）。
 _POSITIONAL_INSERT_RE = re.compile(
-    r"INSERT\s+INTO\s+([A-Za-z_][A-Za-z0-9_.]*)\s+SELECT\s+\*",
+    r"INSERT(?:\s+OR\s+(?:REPLACE|IGNORE))?\s+INTO\s+([A-Za-z_][A-Za-z0-9_.]*)\s+SELECT\s+\*",
     re.IGNORECASE,
 )
 
@@ -163,6 +175,27 @@ def test_detects_multiline_and_fstring(tmp_path):
     fs = _write(tmp_path, "fs.py",
                 'q = f"INSERT INTO {table} SELECT * FROM write_df"\n')
     assert find_positional_inserts(fs) == [(1, "x")]   # 占位表名 x
+
+
+def test_detects_or_replace_or_ignore_variants(tmp_path):
+    """``OR REPLACE`` / ``OR IGNORE`` 等价位置式写法必须被检出（否则是同族漏检）。
+
+    这两条是承重用例：本库惯用 ``INSERT OR REPLACE INTO <表> ...``，一旦去掉 ``BY NAME``
+    即退化为按位置插入，而旧正则（仅 ``INSERT\\s+INTO``）对此**永不命中**（M11-A 补齐的缺口）。
+    第三条是判别性反例：``OR REPLACE ... BY NAME SELECT *`` 先按名匹配、仍安全，不得误报。
+    """
+    repl = _write(tmp_path, "or_replace.py",
+                  'q = "INSERT OR REPLACE INTO t SELECT * FROM df"\n')
+    assert find_positional_inserts(repl) == [(1, "t")]
+
+    ign = _write(tmp_path, "or_ignore.py",
+                 'q = "INSERT OR IGNORE INTO t SELECT * FROM df"\n')
+    assert find_positional_inserts(ign) == [(1, "t")]
+
+    # 安全形态：``OR REPLACE`` + ``BY NAME`` 按名映射，不得误报。
+    safe = _write(tmp_path, "or_replace_byname.py",
+                  'q = "INSERT OR REPLACE INTO t BY NAME SELECT * FROM df"\n')
+    assert find_positional_inserts(safe) == []
 
 
 def test_explicit_columns_and_by_name_are_not_flagged(tmp_path):
