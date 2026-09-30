@@ -1,0 +1,498 @@
+"""数据新鲜度巡检（M12-A）——让「看着有数据、其实过期」无处可藏（**只读**）。
+
+背景
+----
+本库 21 张表**全部非空**，但其中一批是「一次性回填、无常驻更新链路」，
+正在**静默变旧**（实测：``northbound_flow`` 停更 38 个交易日、``stock_news`` 7 个、
+``margin_data`` 3 个）。对量化系统而言，「看着有数据、其实过期」比空表更危险。
+本工具做一次**能长期跑**的巡检：对每张表报「最新业务日期 / 滞后(交易日) / 阈值 / 状态」。
+
+🔴 核心设计（本任务的灵魂）：基准日取「库内最新交易日」，**绝不用 `date.today()`**
+-------------------------------------------------------------------------
+``base_date = max(daily_kline.trade_date)``，``trading_days = daily_kline`` 的去重交易日历；
+滞后（lag）**按交易日**计（不是自然日）。否则国庆 / 春节长假期间，全部日频表都会
+「超期」→ 假警报会让哨兵被所有人忽略。**代码中不得出现 `date.today()`。**
+
+类别与阈值
+----------
+* ``daily``    —— 参与报警（``max_lag`` 见 :data:`TABLE_SPECS`）。
+* ``periodic`` —— 定期财报（``report_period`` 是季度末）→ 只展示不报警。
+* ``static``   —— 静态维度表（爬虫按需写入）→ 只展示不报警。
+* ``event``    —— 除权除息事件（``ex_date`` 是**未来日期**，用 max 判新鲜度完全错）→ 只展示不报警。
+* ``internal`` —— 前复权水位线 / 日志等内部状态 → 只展示不报警。
+
+非 ``daily`` 四类的 ``max_lag`` 一律为 ``None``（只报不判），不产生任何 violation。
+
+退出码
+------
+* ``0`` —— 全部在阈内。
+* ``4`` —— 需要人工关注：有 ``daily`` 类表超期；**或**库无法只读打开（被应用独占 / 缺失）。
+  （不使用 1/2/3：``tools/check_db_integrity.py`` 已占用 0/2/3。本工具与 ``sync_daily.bat``
+  的 fail-fast **无关**，不要接进去。）
+
+用法
+----
+    python tools/check_data_freshness.py            # 21 张表巡检（人读表）
+    python tools/check_data_freshness.py --list     # 同上（显式）
+    python tools/check_data_freshness.py --json     # 机器可读完整结果
+    python tools/check_data_freshness.py --db path.duckdb   # 体检指定库
+
+说明：本脚本**只读**（``read_only=True``），不建表、不写库、不联网、不触发任何同步/回填路径。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+# ─────────────────────────── 退出码 ───────────────────────────
+EXIT_OK = 0        # 全部在阈内
+EXIT_STALE = 4     # 有 daily 表超期；或库无法只读打开（需人工关注）
+
+# ─────────────────────────── 类别 ───────────────────────────
+CATEGORY_DAILY = "daily"
+CATEGORY_PERIODIC = "periodic"
+CATEGORY_STATIC = "static"
+CATEGORY_EVENT = "event"
+CATEGORY_INTERNAL = "internal"
+
+#: 会参与报警的类别（唯一一类）
+JUDGED_CATEGORY = CATEGORY_DAILY
+
+
+# ─────────────────────────── 表清单（日期列 / 类别 / 阈值） ───────────────────────────
+@dataclass(frozen=True)
+class TableSpec:
+    """一张被测表的巡检规格。
+
+    :param table: 表名。
+    :param date_col: 用于判新鲜度的日期列。
+    :param category: 类别（daily / periodic / static / event / internal）。
+    :param max_lag: 允许的最大滞后（交易日）；``None`` = 只展示不报警。
+    :param note: 人读说明（为何只报不判等）。
+    """
+
+    table: str
+    date_col: str
+    category: str
+    max_lag: int | None
+    note: str = ""
+
+
+#: 日频表统一阈值 = 1 个交易日（允许当日尚未同步）；
+#: 「按需触发」的表（industry_spot / lhb_daily / zt_pool_daily / stock_news）放宽到 2。
+_MAX_LAG_CORE = 1
+_MAX_LAG_ONDEMAND = 2
+
+TABLE_SPECS: tuple[TableSpec, ...] = (
+    # ── daily（参与报警） ──
+    TableSpec("daily_kline", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE,
+              "日线主表（同时是交易日历来源）"),
+    TableSpec("adjust_factor", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "复权因子"),
+    TableSpec("index_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "指数日线"),
+    TableSpec("fund_flow_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "资金流日频"),
+    # ml_factor_cache 虽按 trade_date 存，但是**派生缓存**（按 (trade_date, version) 按需写入）；
+    # 陈旧仅导致下次重算，不影响任何数据正确性 → 归 internal：只展示不报警（阈值恒不满足
+    # 只会训练人忽略哨兵）。
+    TableSpec("ml_factor_cache", "trade_date", CATEGORY_INTERNAL, None,
+              "派生缓存（按 (trade_date, version) 按需写入），陈旧仅导致重算，不影响正确性"),
+    TableSpec("signal_records", "signal_date", CATEGORY_DAILY, _MAX_LAG_CORE, "每日信号记录"),
+    TableSpec("margin_data", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "两融数据"),
+    TableSpec("northbound_flow", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向资金"),
+    TableSpec("lhb_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "龙虎榜（按需触发）"),
+    TableSpec("zt_pool_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "涨停池（按需触发）"),
+    TableSpec("stock_news", "pub_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "个股新闻（按需触发）"),
+    TableSpec("industry_spot", "snapshot_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "行业快照（按需触发）"),
+    # ── periodic（只展示不报警） ──
+    TableSpec("financial_data", "report_period", CATEGORY_PERIODIC, None,
+              "定期财报：report_period 为季度末（VARCHAR YYYYMMDD）"),
+    TableSpec("stock_profitability", "report_date", CATEGORY_PERIODIC, None,
+              "定期盈利能力：report_date 为季度末（VARCHAR YYYYMMDD）"),
+    # ── static（只展示不报警） ──
+    TableSpec("industry_stocks", "updated_at", CATEGORY_STATIC, None, "静态维度表（爬虫按需写入）"),
+    TableSpec("stock_info", "updated_at", CATEGORY_STATIC, None,
+              "股票基本信息（listed_date 是上市日，判不了新鲜度）"),
+    TableSpec("watchlist", "added_at", CATEGORY_STATIC, None, "用户自选（用户数据，不判）"),
+    # ── event（只展示不报警） ──
+    TableSpec("xdxr_event", "ex_date", CATEGORY_EVENT, None,
+              "除权除息事件：ex_date 为（含未来的）除权日，用 max 判新鲜度会完全错；"
+              "本表无 updated_at 列，故只报不判"),
+    TableSpec("xdxr_calibration", "ex_date", CATEGORY_EVENT, None,
+              "除权校准：同 xdxr_event，ex_date 非「数据新鲜度」语义，只报不判"),
+    # ── internal（只展示不报警） ──
+    TableSpec("qfq_state", "updated_at", CATEGORY_INTERNAL, None, "前复权水位线（内部状态），只报不判"),
+    TableSpec("qfq_backfill_log", "done_at", CATEGORY_INTERNAL, None, "前复权回填日志（内部），只报不判"),
+)
+
+
+# ─────────────────────────── 异常 ───────────────────────────
+class DatabaseUnavailableError(Exception):
+    """库无法只读打开（被应用独占 / 文件缺失 / 损坏）。"""
+
+
+# 库被独占时的错误文案特征（DuckDB 单写者模型 / Windows 文件锁）
+_LOCK_HINTS = (
+    "could not set lock",
+    "conflicting lock",
+    "being used by another process",
+    "winerror 32",
+    "the process cannot access the file",
+    "另一个程序正在使用此文件",
+    "cannot open file",
+    "lock on file",
+)
+
+
+# ─────────────────────────── 纯函数（可证伪的核心逻辑） ───────────────────────────
+
+def choose_base_date(trading_days):
+    """基准日 = 交易日历（``daily_kline`` 去重 ``trade_date``）中**最后一个**交易日。
+
+    🔴 这是本工具的**铁律**：基准日必须来自**库内交易日历**，**绝不能用** ``date.today()``。
+    否则国庆 / 春节长假期间，全部日频表都会被误判「超期」，假警报让哨兵彻底失效。
+
+    :param trading_days: 升序排列的交易日列表（``datetime.date``）；可为空。
+    :return: 最后交易日；日历为空时返回 ``None``。
+    """
+    if not trading_days:
+        return None
+    return trading_days[-1]
+
+
+def _latest_le_position(trading_days, day):
+    """在**升序** ``trading_days`` 中返回满足 ``trading_days[i] <= day`` 的最大下标 ``i``。
+
+    :return: 最大下标；若 ``day`` 早于整个日历（无任何元素 ``<= day``）→ ``-1``。
+    """
+    lo, hi = 0, len(trading_days) - 1
+    pos = -1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if trading_days[mid] <= day:
+            pos = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return pos
+
+
+def compute_lag(trading_days, base_date, last_date):
+    """按**交易日**计算 ``last_date`` 相对 ``base_date`` 的滞后。
+
+    语义（严格）：
+      * ``last_date is None`` / ``base_date is None`` / 日历为空 → ``None``（无法判定）。
+      * ``last_date == base_date`` → ``0``。
+      * ``last_date`` 早 N 个交易日 → ``N``。
+      * ``last_date`` 落在**非交易日**（如周末/假期）→ 取 ``<= last_date`` 的最大位置
+        （即「最近一个不晚于它的交易日」）。
+      * ``last_date`` 早于**整个**日历 → 取日历首日位置 0（滞后 = 基准日在日历中的下标），
+        使「极老数据」被判为显著超期；调用方另行标记。
+
+    :param trading_days: 升序交易日列表（``datetime.date``）。
+    :param base_date: 基准交易日（应取自 :func:`choose_base_date`）。
+    :param last_date: 某表的最新业务日期（``datetime.date`` 或 ``None``）。
+    :return: 交易日滞后（``int >= 0``）或 ``None``。
+    """
+    if last_date is None or base_date is None or not trading_days:
+        return None
+    base_pos = _latest_le_position(trading_days, base_date)
+    if base_pos < 0:
+        return None                      # 基准日早于整个日历 → 无法判定
+    last_pos = _latest_le_position(trading_days, last_date)
+    if last_pos < 0:
+        last_pos = 0                     # 早于整个日历 → 取 0 兜底（调用方标记）
+    return base_pos - last_pos
+
+
+def evaluate_freshness(rows):
+    """给每行标注 ``status`` 与 ``is_violation``（**纯函数**，不碰库、不联网）。
+
+    判定规则：
+      * 非 ``daily`` 类别 → ``status="info"``，``is_violation=False``（只展示不报警）。
+      * ``daily`` 且 ``lag is None``（无数据）→ ``status="no_data"``，``is_violation=True``。
+      * ``daily`` 且 ``lag <= max_lag`` → ``status="ok"``，``is_violation=False``。
+      * 否则 → ``status="stale"``，``is_violation=True``。
+
+    :param rows: 行字典列表，每行含 ``table/date_col/category/last_value/lag/max_lag/note``。
+    :return: 新的行字典列表（浅拷贝 + 追加 ``status`` / ``is_violation``），不改动入参。
+    """
+    out = []
+    for r in rows:
+        r = dict(r)
+        category = r.get("category")
+        lag = r.get("lag")
+        max_lag = r.get("max_lag")
+        if category != JUDGED_CATEGORY:
+            r["status"] = "info"
+            r["is_violation"] = False
+        elif lag is None:
+            r["status"] = "no_data"
+            r["is_violation"] = True
+        elif max_lag is not None and lag <= max_lag:
+            r["status"] = "ok"
+            r["is_violation"] = False
+        else:
+            r["status"] = "stale"
+            r["is_violation"] = True
+        out.append(r)
+    return out
+
+
+def collect_violations(rows):
+    """从已评估的行中筛出 violations（``is_violation`` 为真），按滞后降序。"""
+    bad = [r for r in rows if r.get("is_violation")]
+    return sorted(bad, key=lambda r: (r.get("lag") if r.get("lag") is not None else 10 ** 9),
+                  reverse=True)
+
+
+def evaluate_exit_code(rows):
+    """按评估结果决定退出码：有 violation → ``EXIT_STALE``，否则 ``EXIT_OK``。"""
+    return EXIT_STALE if any(r.get("is_violation") for r in rows) else EXIT_OK
+
+
+# ─────────────────────────── 日期解析 ───────────────────────────
+
+def parse_date_value(value):
+    """把库里的日期值规整为 ``datetime.date``（无法解析返回 ``None``）。
+
+    兼容：``date`` / ``datetime`` / ``"YYYYMMDD"``（financial_data.report_period 等
+    VARCHAR 列）/ ``"YYYY-MM-DD"`` / ``"YYYY-MM-DD HH:MM:SS"``。
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    for fmt in ("%Y%m%d", "%Y-%m-%d", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+# ─────────────────────────── 只读访问 ───────────────────────────
+
+def _connect_readonly(db_path):
+    """以 ``read_only=True`` 打开库；被独占 / 缺失 / 损坏 → :class:`DatabaseUnavailableError`。"""
+    import duckdb
+
+    path = Path(db_path)
+    if not path.exists():
+        raise DatabaseUnavailableError(f"数据库文件不存在：{path}")
+    try:
+        return duckdb.connect(str(path), read_only=True)
+    except Exception as exc:  # noqa: BLE001 - 需区分锁异常与其它，下方统一转自定义异常
+        msg = str(exc).lower()
+        if any(hint in msg for hint in _LOCK_HINTS):
+            raise DatabaseUnavailableError(
+                f"数据库被其它进程独占（应用可能正在运行）：{exc}") from exc
+        raise DatabaseUnavailableError(f"无法只读打开数据库：{exc}") from exc
+
+
+def _list_tables(con):
+    """返回库内表名集合。"""
+    rows = con.execute(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_schema='main'").fetchall()
+    return {r[0] for r in rows}
+
+
+def load_trading_days(con):
+    """从 ``daily_kline`` 读取升序去重交易日历。"""
+    rows = con.execute(
+        "SELECT DISTINCT trade_date FROM daily_kline "
+        "WHERE trade_date IS NOT NULL ORDER BY trade_date").fetchall()
+    return [r[0] for r in rows if isinstance(r[0], date)]
+
+
+def _read_last(con, spec):
+    """读取某表 ``spec.date_col`` 的 max 值；表/列不存在返回 ``None``。"""
+    try:
+        row = con.execute(f'SELECT max("{spec.date_col}") FROM "{spec.table}"').fetchone()
+    except Exception:  # noqa: BLE001 - 列/表缺失时按「无数据」处理
+        return None
+    return row[0] if row else None
+
+
+def _build_row(spec, last_value, trading_days):
+    """把单表读数整理成一行巡检结果字典。"""
+    last = parse_date_value(last_value)
+    note = spec.note
+    if spec.category in (CATEGORY_DAILY, CATEGORY_PERIODIC):
+        lag = compute_lag(trading_days, choose_base_date(trading_days), last)
+        if last is not None and trading_days and last < trading_days[0]:
+            note = (note + " " if note else "") + "（早于交易日历首日，滞后按日历首日计）"
+    else:
+        lag = None
+    return {
+        "table": spec.table,
+        "date_col": spec.date_col,
+        "category": spec.category,
+        "last_value": last.isoformat() if last is not None else None,
+        "lag": lag,
+        "max_lag": spec.max_lag,
+        "note": note,
+    }
+
+
+def inspect_db(db_path):
+    """对指定库做一次新鲜度巡检，返回完整结果 dict（**只读**）。
+
+    :param db_path: DuckDB 文件路径。
+    :return: ``{db, checked_at, base_date, n_trading_days, calendar_first, calendar_last,
+             rows, violations, exit_code, summary}``。
+    :raises DatabaseUnavailableError: 库缺失 / 被独占 / 损坏。
+    """
+    con = _connect_readonly(db_path)
+    try:
+        trading_days = load_trading_days(con)
+        existing = _list_tables(con)
+        raw_rows = []
+        for spec in TABLE_SPECS:
+            if spec.table not in existing:
+                row = {"table": spec.table, "date_col": spec.date_col,
+                       "category": spec.category, "last_value": None,
+                       "lag": None, "max_lag": spec.max_lag,
+                       "note": (spec.note + " " if spec.note else "") + "（表不存在）"}
+            else:
+                row = _build_row(spec, _read_last(con, spec), trading_days)
+            raw_rows.append(row)
+    finally:
+        con.close()
+
+    base = choose_base_date(trading_days)
+    rows = evaluate_freshness(raw_rows)
+    violations = collect_violations(rows)
+    exit_code = evaluate_exit_code(rows)
+    return {
+        "db": str(db_path),
+        "checked_at": datetime.now().isoformat(timespec="seconds"),
+        "base_date": base.isoformat() if base is not None else None,
+        "n_trading_days": len(trading_days),
+        "calendar_first": trading_days[0].isoformat() if trading_days else None,
+        "calendar_last": trading_days[-1].isoformat() if trading_days else None,
+        "rows": rows,
+        "violations": [{"table": v["table"], "lag": v["lag"], "max_lag": v["max_lag"]}
+                       for v in violations],
+        "exit_code": exit_code,
+        "summary": {
+            "n_tables": len(rows),
+            "n_violations": len(violations),
+            "n_ok": sum(1 for r in rows if r["status"] == "ok"),
+            "n_info": sum(1 for r in rows if r["status"] == "info"),
+            "n_no_data": sum(1 for r in rows if r["status"] == "no_data"),
+        },
+    }
+
+
+# ─────────────────────────── 输出 ───────────────────────────
+
+_STATUS_LABEL = {
+    "ok": "✅ 正常",
+    "stale": "⚠️ 超期",
+    "no_data": "⛔ 无数据",
+    "info": "·  仅展示",
+}
+
+
+def status_label(status):
+    """把内部状态码映射为人读标签（UI 与 CLI 共用）。"""
+    return _STATUS_LABEL.get(status, status)
+
+
+def _fmt(value):
+    """把 ``None`` 渲染为 ``-``。"""
+    return "-" if value is None else str(value)
+
+
+def print_report(report):
+    """打印人读表（21 张表的 表名 / 日期列 / 最新值 / lag / 阈值 / 状态）。"""
+    print("=== 数据新鲜度巡检（基准日 = 库内最新交易日）===")
+    print(f"  数据库     : {report['db']}")
+    print(f"  巡检时间   : {report['checked_at']}")
+    print(f"  基准交易日 : {report['base_date']}（基于 {report['n_trading_days']} 个交易日，"
+          f"{report['calendar_first']} ~ {report['calendar_last']}）")
+    print(f"  说明       : 基准日取自 daily_kline 最新交易日，滞后按【交易日】计，长假不误报。")
+    print()
+    header = f"{'表名':<22}{'日期列':<15}{'最新业务日期':<15}{'lag(交易日)':>11}{'阈值':>7}  状态"
+    print(header)
+    print("-" * len(header))
+    for r in report["rows"]:
+        lag = "-" if r["lag"] is None else str(r["lag"])
+        thr = "-" if r["max_lag"] is None else str(r["max_lag"])
+        print(f"{r['table']:<22}{r['date_col']:<15}{_fmt(r['last_value']):<15}"
+              f"{lag:>11}{thr:>7}  {status_label(r['status'])}")
+    print()
+    s = report["summary"]
+    print(f"  汇总：共 {s['n_tables']} 表；正常 {s['n_ok']}，超期 {s['n_violations']}，"
+          f"仅展示 {s['n_info']}")
+    if report["violations"]:
+        print("  ⚠️ 超期表（daily 类）：")
+        for v in report["violations"]:
+            print(f"     - {v['table']}: lag={v['lag']} > 阈值 {v['max_lag']}")
+        print(f"  结论：退出码 {report['exit_code']}（需要人工关注）")
+    else:
+        print("  结论：全部 daily 表在阈内。退出码 0（健康）")
+
+
+# ─────────────────────────── CLI ───────────────────────────
+
+def _default_db():
+    """默认库路径（延迟导入 config，避免无库环境 import 期副作用）。"""
+    try:
+        import config
+        return Path(config.DB_PATH)
+    except Exception:  # noqa: BLE001 - 极端环境下退化到约定路径
+        return _ROOT / "data_cache" / "stock_system.duckdb"
+
+
+def main(argv=None) -> int:
+    """CLI 入口：返回 0（全部在阈内）或 4（有 daily 表超期 / 库无法只读打开）。"""
+    ap = argparse.ArgumentParser(
+        description="数据新鲜度巡检（只读）——基准日取库内最新交易日，滞后按交易日计")
+    ap.add_argument("--db", default="",
+                    help="体检指定库文件（默认使用生产库 config.DB_PATH）")
+    ap.add_argument("--json", action="store_true",
+                    help="以 JSON 输出完整结果（机器可读）")
+    ap.add_argument("--list", action="store_true",
+                    help="以人读表格输出（默认行为，保留本开关以显式表达）")
+    args = ap.parse_args(argv)
+
+    # 保证 stdout（含 --json）在任何 Windows 代码页下都按 UTF-8 输出，中文不花屏。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError):     # 非文本流 / 已重定向
+            pass
+
+    db_path = Path(args.db) if args.db else _default_db()
+
+    try:
+        report = inspect_db(db_path)
+    except DatabaseUnavailableError as exc:
+        print(f"⚠️ 无法体检：{exc}", file=sys.stderr)
+        print("   （应用可能正在运行并独占该库；请关闭后重试。本工具只读，不写库。）",
+              file=sys.stderr)
+        return EXIT_STALE
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    else:
+        print_report(report)
+    return report["exit_code"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

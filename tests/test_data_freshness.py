@@ -1,0 +1,392 @@
+"""M12-A 数据新鲜度巡检 —— 纯函数护栏 + 承重用例（长假不误报）+ UI 冒烟。
+
+本文件是 ``tools/check_data_freshness.py`` 的**防回退守卫**。它不联网、不写库；
+仅「活库集成」与「UI 冒烟」两个用例会以**只读**方式打开库（被独占则精确 skip）。
+
+🔴 证伪力映射（把下列实现回退，对应断言必变红 —— 请勿删除这些用例）
+--------------------------------------------------------------------------------
+* 把基准日改成自然日 ``date.today()``（不再用 ``choose_base_date`` 的库内最新交易日）
+    → ``test_base_date_is_last_trading_day_not_wall_clock``、
+      ``test_long_holiday_no_false_alarm_for_last_trading_day``、
+      ``test_tool_source_has_no_wall_clock_today``、
+      ``test_live_db_base_date_is_last_trading_day`` 变红。
+* 把 lag 从「交易日」改回「自然日」
+    → ``test_compute_lag_counts_trading_days``、
+      ``test_compute_lag_last_is_base_is_zero``、
+      ``test_long_holiday_no_false_alarm_for_last_trading_day`` 变红。
+* 让 static / internal / event / periodic 类别也参与报警
+    → ``test_non_judged_categories_never_violate`` 变红。
+* 把 daily 阈值放宽到让「正常低频表」与「真停更表」同档
+    → ``test_thresholds_flag_stale_but_pass_on_demand`` 变红。
+* ``compute_lag`` 丢掉「非交易日取 <= 的最大位置」语义
+    → ``test_compute_lag_non_trading_day_uses_previous`` 变红。
+* 缺失表 / 无数据不再算超期
+    → ``test_inspect_db_missing_daily_table_is_violation`` 变红。
+* 把派生缓存 ``ml_factor_cache`` 改回 daily（恢复报警）
+    → ``test_ml_factor_cache_is_show_only`` 变红。
+* ``index_daily`` 不再报警（它是信号闭环超额收益的基准，停更要报）
+    → ``test_inspect_db_missing_daily_table_is_violation`` 变红。
+"""
+from __future__ import annotations
+
+import ast
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+import tools.check_data_freshness as fresh  # noqa: E402
+
+_TOOL_PATH = _ROOT / "tools" / "check_data_freshness.py"
+
+
+def _d(y: int, m: int, d: int) -> date:
+    """日期快捷构造。"""
+    return date(y, m, d)
+
+
+def _seq_day(i: int) -> date:
+    """第 i 个「合成交易日」（相邻差 1 自然日，仅用于验证按交易日计数）。"""
+    return date(2026, 1, 1) + timedelta(days=i)
+
+
+def _evaluate(cal, last, max_lag=1, category="daily"):
+    """按给定交易日历 + 表最新日期，跑一遍「算 lag → 评估状态」，返回该行。"""
+    base = fresh.choose_base_date(cal)
+    lag = fresh.compute_lag(cal, base, last)
+    raw = {"table": "t", "date_col": "d", "category": category,
+           "last_value": last.isoformat() if last else None,
+           "lag": lag, "max_lag": max_lag, "note": ""}
+    return fresh.evaluate_freshness([raw])[0]
+
+
+# ══════════════════════════ 1. compute_lag（纯函数） ══════════════════════════
+
+def test_compute_lag_last_is_base_is_zero():
+    """表 max == 基准日 → lag = 0。"""
+    cal = [_d(2026, 9, 28), _d(2026, 9, 29), _d(2026, 9, 30)]
+    assert fresh.compute_lag(cal, _d(2026, 9, 30), _d(2026, 9, 30)) == 0
+
+
+def test_compute_lag_counts_trading_days():
+    """早 N 个交易日 → lag = N（按位置差，不是自然日差）。"""
+    cal = [_seq_day(i) for i in range(10)]        # 10 个交易日
+    base = cal[-1]
+    assert fresh.compute_lag(cal, base, cal[-1]) == 0
+    assert fresh.compute_lag(cal, base, cal[-3]) == 2
+    assert fresh.compute_lag(cal, base, cal[0]) == 9
+
+
+def test_compute_lag_non_trading_day_uses_previous():
+    """表 max 落在**非交易日** → 取 <= 它的最大位置（最近一个不晚于它的交易日）。"""
+    cal = [_d(2026, 9, 28), _d(2026, 9, 30)]      # 日历跳过 9/29（视为假期）
+    base = _d(2026, 9, 30)
+    # 9/29 非交易日 → 回退到 9/28（位置 0）→ lag = 1
+    assert fresh.compute_lag(cal, base, _d(2026, 9, 29)) == 1
+    # 表 max 晚于基准日（如 10/3 周末）→ 取 <= 的最大位置 = 9/30 → lag = 0
+    assert fresh.compute_lag(cal, base, _d(2026, 10, 3)) == 0
+
+
+def test_compute_lag_before_calendar_returns_base_index():
+    """早于**整个**日历 → 取首日位置 0（lag = 基准日在日历中的下标），语义明确。"""
+    cal = [_d(2026, 9, 28), _d(2026, 9, 29), _d(2026, 9, 30)]
+    base = cal[-1]
+    assert fresh.compute_lag(cal, base, _d(2000, 1, 1)) == len(cal) - 1
+
+
+def test_compute_lag_none_inputs():
+    """任一必要输入缺失 → None（无法判定，不是 0）。"""
+    cal = [_d(2026, 9, 30)]
+    assert fresh.compute_lag(cal, _d(2026, 9, 30), None) is None
+    assert fresh.compute_lag([], _d(2026, 9, 30), _d(2026, 9, 30)) is None
+    assert fresh.compute_lag(cal, None, _d(2026, 9, 30)) is None
+
+
+# ══════════════════════════ 2. 基准日（不是自然日！） ══════════════════════════
+
+def test_base_date_is_last_trading_day_not_wall_clock():
+    """基准日 = 交易日历最后一个交易日；空日历 → None。"""
+    cal = [_d(2026, 9, 28), _d(2026, 9, 29), _d(2026, 9, 30)]
+    assert fresh.choose_base_date(cal) == _d(2026, 9, 30)
+    assert fresh.choose_base_date([]) is None
+
+
+def test_tool_source_has_no_wall_clock_today():
+    """🔴 铁律守卫：巡检工具源码中**不得出现** ``.today()`` 调用。
+
+    基准日必须来自库内交易日历；一旦有人改回 ``date.today()``，本断言立刻变红
+    （与运行当天日期无关 —— 这是纯静态检查）。
+    """
+    tree = ast.parse(_TOOL_PATH.read_text(encoding="utf-8"), filename=str(_TOOL_PATH))
+    bad_lines = [
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "today"
+    ]
+    assert bad_lines == [], (
+        f"tools/check_data_freshness.py 不得调用 .today()（基准日须取库内最新交易日）："
+        f"行 {bad_lines}")
+
+
+# ══════════════════════════ 3. 承重：长假不误报 ══════════════════════════
+
+def test_long_holiday_no_false_alarm_for_last_trading_day():
+    """🔴 本任务的灵魂用例：长假期间不得把「节前最后交易日」误判为超期。
+
+    固定输入：交易日历截止节前最后交易日 2026-09-30；「今天」是长假中的 2026-10-08。
+    基准日取交易日历末日 → 2026-09-30；该表 max=2026-09-30 → lag=0 → 新鲜。
+
+    若有人把基准日改成 ``date.today()``（长假期间 = 2026-10-08），或把 lag 改成自然日
+    （8 个自然日 > 阈值 1），本用例必红。
+    """
+    cal = [_d(2026, 9, 29), _d(2026, 9, 30)]     # 节前最后两个交易日
+    base = fresh.choose_base_date(cal)
+    assert base == _d(2026, 9, 30)               # 不是长假里的 2026-10-08
+    assert base in cal                           # 基准日必须是库内交易日
+
+    row = _evaluate(cal, _d(2026, 9, 30), max_lag=1)
+    assert row["lag"] == 0
+    assert row["status"] == "ok"
+    assert row["is_violation"] is False
+    assert fresh.evaluate_exit_code([row]) == fresh.EXIT_OK
+
+
+def test_stale_table_beyond_38_trading_days_is_flagged():
+    """承重：落后 38 个交易日的表必须被判「超期」。"""
+    cal = [_seq_day(i) for i in range(40)]       # 40 个交易日，base 在末位
+    last = cal[1]                                # 位置 1 → lag = 39 - 1 = 38
+    row = _evaluate(cal, last, max_lag=1)
+    assert row["lag"] == 38
+    assert row["status"] == "stale"
+    assert row["is_violation"] is True
+    assert fresh.evaluate_exit_code([row]) == fresh.EXIT_STALE
+
+
+# ══════════════════════════ 4. 类别与阈值 ══════════════════════════
+
+@pytest.mark.parametrize("category", ["periodic", "static", "internal", "event"])
+def test_non_judged_categories_never_violate(category):
+    """不可判类别（static/internal/event/periodic）一律「只展示」，绝不产生 violation。"""
+    raw = {"table": "t", "date_col": "d", "category": category,
+           "last_value": "2020-01-01", "lag": 9999, "max_lag": None, "note": ""}
+    row = fresh.evaluate_freshness([raw])[0]
+    assert row["status"] == "info"
+    assert row["is_violation"] is False
+    assert fresh.evaluate_exit_code([row]) == fresh.EXIT_OK
+
+
+def test_table_specs_cover_21_unique_tables():
+    """表清单恰为 21 张、无重复。"""
+    names = [s.table for s in fresh.TABLE_SPECS]
+    assert len(names) == 21
+    assert len(set(names)) == 21
+
+
+def test_daily_have_threshold_others_none():
+    """daily 类必须带 >=1 的整数阈值；其余四类必须 max_lag=None（只展示）。"""
+    for spec in fresh.TABLE_SPECS:
+        if spec.category == "daily":
+            assert isinstance(spec.max_lag, int) and spec.max_lag >= 1, spec
+        else:
+            assert spec.max_lag is None, spec
+
+
+def test_ml_factor_cache_is_show_only():
+    """派生缓存 ``ml_factor_cache`` 必须归「仅展示」（非 daily，max_lag=None），不参与报警。
+
+    理由：它按 ``(trade_date, version)`` 按需写入，陈旧只导致下次重算，不影响任何数据正确性。
+    若有人把它改回 daily（恢复报警），本断言必红。
+    """
+    specs = {s.table: s for s in fresh.TABLE_SPECS}
+    spec = specs["ml_factor_cache"]
+    assert spec.category != "daily"
+    assert spec.max_lag is None
+    row = fresh.evaluate_freshness([{
+        "table": "ml_factor_cache", "date_col": "trade_date", "category": spec.category,
+        "last_value": "2026-09-10", "lag": 13, "max_lag": spec.max_lag, "note": ""}])[0]
+    assert row["status"] == "info"
+    assert row["is_violation"] is False
+
+
+def test_thresholds_flag_stale_but_pass_on_demand():
+    """阈值必须能区分「正常低频表」与「真停更表」（实测 lag：industry_spot=2、northbound_flow=38）。"""
+    specs = {s.table: s for s in fresh.TABLE_SPECS}
+    # 正常低频（按需触发）：阈值 >= 2，使实测 lag=2 判「正常」
+    assert specs["industry_spot"].max_lag >= 2
+    assert specs["lhb_daily"].max_lag >= 2
+    # 真停更：阈值必须 < 38，否则 38 个交易日的大停更被放过
+    assert specs["northbound_flow"].max_lag < 38
+
+    cal = [_seq_day(i) for i in range(40)]
+    base = cal[-1]
+    spot = fresh.evaluate_freshness([{
+        "table": "industry_spot", "date_col": "d", "category": "daily",
+        "last_value": None, "lag": fresh.compute_lag(cal, base, cal[-3]),  # lag=2
+        "max_lag": specs["industry_spot"].max_lag, "note": ""}])[0]
+    nb = fresh.evaluate_freshness([{
+        "table": "northbound_flow", "date_col": "d", "category": "daily",
+        "last_value": None, "lag": fresh.compute_lag(cal, base, cal[1]),   # lag=38
+        "max_lag": specs["northbound_flow"].max_lag, "note": ""}])[0]
+    assert spot["lag"] == 2 and spot["status"] == "ok"
+    assert nb["lag"] == 38 and nb["status"] == "stale"
+
+
+# ══════════════════════════ 5. 日期解析 / 标签 / 退出码 ══════════════════════════
+
+def test_parse_date_value_variants():
+    """兼容 DATE / TIMESTAMP / ``YYYYMMDD``（VARCHAR 财报列）。"""
+    assert fresh.parse_date_value("20260630") == _d(2026, 6, 30)
+    assert fresh.parse_date_value("2026-06-30") == _d(2026, 6, 30)
+    assert fresh.parse_date_value("2026-06-30 09:30:00") == _d(2026, 6, 30)
+    assert fresh.parse_date_value(_d(2026, 6, 30)) == _d(2026, 6, 30)
+    assert fresh.parse_date_value(datetime(2026, 6, 30, 9, 0)) == _d(2026, 6, 30)
+    assert fresh.parse_date_value(None) is None
+    assert fresh.parse_date_value("") is None
+    assert fresh.parse_date_value("not-a-date") is None
+
+
+def test_status_labels_are_human_readable():
+    assert "正常" in fresh.status_label("ok")
+    assert "超期" in fresh.status_label("stale")
+    assert "无数据" in fresh.status_label("no_data")
+    assert "仅展示" in fresh.status_label("info")
+
+
+def test_exit_codes_are_zero_and_four():
+    """本工具只用 0 / 4（1/2/3 已被 check_db_integrity 占用）。"""
+    assert fresh.EXIT_OK == 0
+    assert fresh.EXIT_STALE == 4
+    ok = fresh.evaluate_freshness([{"table": "t", "category": "daily",
+                                    "lag": 1, "max_lag": 1, "date_col": "d",
+                                    "last_value": None, "note": ""}])
+    assert fresh.evaluate_exit_code(ok) == 0
+
+
+# ══════════════════════════ 6. inspect_db（合成库，不碰生产库） ══════════════════════════
+
+def test_inspect_db_synthetic(tmp_path):
+    """在临时库上跑通端到端：基准日、lag、event 不报警、缺失 daily 表记 violation。"""
+    duckdb = pytest.importorskip("duckdb")
+    db = tmp_path / "syn.duckdb"
+    con = duckdb.connect(str(db))
+    try:
+        con.execute("CREATE TABLE daily_kline(symbol VARCHAR, trade_date DATE)")
+        con.execute("INSERT INTO daily_kline VALUES "
+                    "('600000', DATE '2026-09-29'), ('600000', DATE '2026-09-30')")
+        con.execute("CREATE TABLE northbound_flow(trade_date DATE)")
+        con.execute("INSERT INTO northbound_flow VALUES (DATE '2026-09-29')")
+        con.execute("CREATE TABLE xdxr_event(symbol VARCHAR, ex_date DATE)")
+        con.execute("INSERT INTO xdxr_event VALUES ('600000', DATE '2027-01-01')")
+    finally:
+        con.close()
+
+    report = fresh.inspect_db(db)
+    rows = {r["table"]: r for r in report["rows"]}
+
+    assert report["base_date"] == "2026-09-30"                 # 库内最新交易日
+    assert report["calendar_last"] == "2026-09-30"
+    assert rows["daily_kline"]["lag"] == 0
+    assert rows["daily_kline"]["status"] == "ok"
+    assert rows["northbound_flow"]["lag"] == 1                 # 9/29 是交易日
+    # event 类别（未来除权日）不得报警
+    assert rows["xdxr_event"]["status"] == "info"
+    assert rows["xdxr_event"]["is_violation"] is False
+    assert report["summary"]["n_tables"] == 21
+
+
+def test_inspect_db_missing_daily_table_is_violation(tmp_path):
+    """承重：daily 类表**缺失 / 无数据**必须记 violation（空表比过期更危险）。"""
+    duckdb = pytest.importorskip("duckdb")
+    db = tmp_path / "syn2.duckdb"
+    con = duckdb.connect(str(db))
+    try:
+        con.execute("CREATE TABLE daily_kline(symbol VARCHAR, trade_date DATE)")
+        con.execute("INSERT INTO daily_kline VALUES ('600000', DATE '2026-09-30')")
+    finally:
+        con.close()
+
+    report = fresh.inspect_db(db)
+    rows = {r["table"]: r for r in report["rows"]}
+    assert rows["index_daily"]["status"] == "no_data"
+    assert rows["index_daily"]["is_violation"] is True
+    assert report["exit_code"] == fresh.EXIT_STALE
+
+
+def test_inspect_db_missing_file_raises(tmp_path):
+    """库文件缺失 → 明确异常（不静默返回空结果）。"""
+    with pytest.raises(fresh.DatabaseUnavailableError):
+        fresh.inspect_db(tmp_path / "nope.duckdb")
+
+
+# ══════════════════════════ 7. 活库集成（只读；被独占则 skip） ══════════════════════════
+
+def test_live_db_base_date_is_last_trading_day():
+    """活库：基准日必须 = 交易日历末日；北向资金必须被判「超期」（真停更事实）。"""
+    import config
+
+    if not Path(config.DB_PATH).exists():
+        pytest.skip(f"生产库不存在：{config.DB_PATH}")
+    try:
+        report = fresh.inspect_db(config.DB_PATH)
+    except fresh.DatabaseUnavailableError as exc:
+        pytest.skip(f"活库不可只读打开（应用可能正在运行）：{exc}")
+
+    assert report["base_date"] == report["calendar_last"]
+    rows = {r["table"]: r for r in report["rows"]}
+    assert rows["northbound_flow"]["lag"] is not None
+    assert rows["northbound_flow"]["status"] == "stale"
+
+
+# ══════════════════════════ 8. UI 冒烟（AppTest 驱动新区块） ══════════════════════════
+
+def _count(at, name: str) -> int:
+    """安全读取 AppTest 上某类元素的数量（版本差异时返回 0）。"""
+    try:
+        return len(getattr(at, name))
+    except Exception:  # noqa: BLE001 - 元素类型缺失不致命
+        return 0
+
+
+def test_freshness_section_renders_without_crash(tmp_path):
+    """驱动真实 ``tabs.tab15_database._render_freshness()``：不抛异常且渲染出内容。
+
+    不是橡胶图章：额外要求出现「数据新鲜度」标题，且渲染出表格 **或** 「库被独占」提示。
+    """
+    try:
+        from streamlit.testing.v1 import AppTest
+    except Exception as exc:  # noqa: BLE001 - streamlit 版本过低 / 无 testing
+        pytest.skip(f"streamlit.testing 不可用：{exc}")
+
+    driver = tmp_path / "_drive_freshness.py"
+    driver.write_text(
+        "import os, sys\n"
+        f"sys.path.insert(0, r'{_ROOT}')\n"
+        f"os.chdir(r'{_ROOT}')\n"
+        "import tabs.tab15_database as t15\n"
+        "t15._render_freshness()\n",
+        encoding="utf-8",
+    )
+
+    at = AppTest.from_file(str(driver))
+    at.run()
+
+    assert len(at.exception) == 0, f"_render_freshness 抛异常：{at.exception}"
+
+    titles = " ".join(getattr(m, "value", "") for m in at.markdown)
+    titles += " ".join(getattr(s, "value", "") for s in getattr(at, "subheader", []))
+    assert "数据新鲜度" in titles, f"未渲染「数据新鲜度」区块标题：{titles!r}"
+
+    rendered = (_count(at, "dataframe") + _count(at, "info")
+                + _count(at, "warning") + _count(at, "success"))
+    assert rendered > 0, "区块未渲染任何元素（疑似静默跳过）"
+
+
+if __name__ == "__main__":       # pragma: no cover - 手动自检入口
+    import subprocess
+    raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"]))

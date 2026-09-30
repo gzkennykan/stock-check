@@ -14,7 +14,7 @@ from data.tdx_reader import (
 )
 from data.sync import sync_daily, sync_from_tdx
 from config import DATA_DIR, DB_PATH
-from ui.theme import INFO, MUTED
+from ui.theme import INFO, MUTED, WARN
 
 
 def _render_stats():
@@ -668,12 +668,85 @@ def _render_management():
         st.write(f"🕐 修改时间: {datetime.fromtimestamp(DB_PATH.stat().st_mtime)}")
 
 
+def _render_freshness():
+    """数据新鲜度巡检（M12-A）。
+
+    以**库内最新交易日**（非自然日）为基准，按**交易日**列出各业务表的滞后与状态。
+    只有 daily 类表参与报警（超期）；periodic/static/event/internal 只展示不判。
+    库被应用独占时给一行明确提示，不崩。
+    """
+    from tools.check_data_freshness import (
+        DatabaseUnavailableError, inspect_db, status_label,
+    )
+
+    st.subheader("🩺 数据新鲜度")
+    st.caption(
+        "基准日取「库内最新交易日」（不是自然日），滞后按【交易日】计 —— "
+        "国庆 / 春节长假不会误报。仅 daily 类表参与报警，其余类别只展示不判。"
+    )
+
+    try:
+        report = inspect_db(DB_PATH)
+    except DatabaseUnavailableError as exc:
+        st.info(
+            f"⚠️ 暂时无法只读巡检：{exc}\n\n"
+            "应用可能正在运行并独占数据库，请稍后重试（本区块只读，不会修改数据）。"
+        )
+        return
+
+    summary = report["summary"]
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        st.metric("基准交易日", report["base_date"] or "无")
+    with col2:
+        st.metric("巡检表数", f"{summary['n_tables']}")
+    with col3:
+        st.metric("超期 (daily)", f"{summary['n_violations']}")
+    with col4:
+        st.metric("仅展示", f"{summary['n_info']}")
+
+    display = pd.DataFrame([{
+        "表名": r["table"],
+        "日期列": r["date_col"],
+        "最新业务日期": r["last_value"] or "-",
+        "lag(交易日)": r["lag"] if r["lag"] is not None else "-",
+        "阈值": r["max_lag"] if r["max_lag"] is not None else "-",
+        "状态": status_label(r["status"]),
+        "说明": r["note"],
+    } for r in report["rows"]])
+
+    def _color_status(values):
+        return [
+            f"color:{WARN};font-weight:600" if str(v).startswith(("⚠️", "⛔"))
+            else f"color:{MUTED}"
+            for v in values
+        ]
+
+    st.dataframe(
+        display.style.apply(_color_status, subset=["状态"]),
+        width='stretch',
+        hide_index=True,
+        column_config={
+            "表名": st.column_config.TextColumn(width="small"),
+            "日期列": st.column_config.TextColumn(width="small"),
+        },
+    )
+
+    if report["violations"]:
+        detail = "，".join(
+            f"{v['table']}(lag={v['lag']} > 阈值 {v['max_lag']})" for v in report["violations"]
+        )
+        st.warning(f"⚠️ daily 类表超期（数据正在静默变旧，请检查对应更新链路）：{detail}")
+    else:
+        st.success(f"✅ 全部 daily 表在阈内（基准交易日 {report['base_date']}）。")
+
+
 def render():
     st.title("🗄️ 数据中心")
     st.caption("本地 DuckDB 数据库 — 高性能历史数据分析引擎")
 
-    sub1, sub2, sub3, sub_qfq, sub4, sub5, sub6, sub7 = st.tabs([
-        "📊 概览", "📋 股票列表", "🔄 日常同步", "🔧 复权回填", "📥 批量下载", "📦 CSV导入", "📡 TDX导入", "🔍 SQL查询"
+    sub1, sub2, sub3, sub_qfq, sub4, sub5, sub6, sub7, sub8 = st.tabs([
+        "📊 概览", "📋 股票列表", "🔄 日常同步", "🔧 复权回填", "📥 批量下载", "📦 CSV导入", "📡 TDX导入", "🔍 SQL查询", "🩺 数据新鲜度"
     ])
 
     with sub1:
@@ -701,3 +774,6 @@ def render():
 
     with sub7:
         _render_analysis()
+
+    with sub8:
+        _render_freshness()
