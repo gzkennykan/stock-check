@@ -1,0 +1,362 @@
+# -*- coding: utf-8 -*-
+"""
+每日交易计划生成器（批量执行版）。
+
+定位
+----
+已验证有效的策略是「大涨后缩量回踩」（strategies/daily_pullback.py），
+但实测结论是：**alpha 在择时不在选股**，且收益呈彩票型（1.2% 的交易贡献 59% 收益），
+必须**同时持有 100~400 只**才吃得饱（20 仓 CAGR +3%/回撤 −39%，
+400 仓 CAGR +6.7%/回撤 −9.3%）。
+
+所以本工具不推"几只精选"，而是输出**完整的批量清单**：
+  买入清单（信号股 + 建议股数 + 建议金额）
+  卖出清单（触发止盈/止损/到期的持仓）
+  当前持仓一览
+
+由你过目后决定如何下单 —— 系统不自动下单。
+
+⚠️ 排序没有 alpha 价值（实测 4 种打分与随机无差别），
+   这里的排序**只用于截断**，不代表"排名靠前的更好"。
+
+用法
+----
+    python tools/gen_daily_orders.py                      # 只读，输出计划
+    python tools/gen_daily_orders.py --slots 200          # 指定并发仓位上限
+    python tools/gen_daily_orders.py --commit             # 把计划写入持仓状态
+    python tools/gen_daily_orders.py --top-n 30           # 限制当日新开笔数
+
+时间线（重要）
+------------
+信号在 D 日**收盘**产生 → 计划在 D 的**下一交易日开盘**执行。
+所以应在本交易日收盘后运行，拿到的清单次日开盘用。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import duckdb  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+from backtest.daily_data import load_book, load_names  # noqa: E402
+from backtest.minute_model import buy_cost, lot_size  # noqa: E402
+from strategies.daily_pullback import PRESETS, compute_features, generate_signals  # noqa: E402
+from tools.portfolio_backtest import SCORERS  # noqa: E402
+
+DAILY_DB = ROOT / "data_cache" / "stock_system.duckdb"
+STATE = ROOT / "data_cache" / "portfolio_state.json"
+OUT_DIR = ROOT / "backtest"
+
+DEFAULT_SLOTS = 200
+DEFAULT_MAX_HOLD = 20
+DEFAULT_STOP = 0.10
+DEFAULT_TP = 0.20
+SLIPPAGE = 0.001
+
+# 实测（全库 1251 个交易日 / 1229 个有信号日，preset=allowup）：
+# 每日信号数 中位 38 / 均值 74.6 / P10 8 / P90 169 —— 波动极大，
+# 少的时候只有个位数。用于估算稳态持仓，别当作每天都有这么多。
+SIGNALS_PER_DAY = {"median": 38, "mean": 74.6, "p10": 8, "p90": 169}
+
+
+# ─────────────────────────────────────────────────────────────
+# 持仓状态
+# ─────────────────────────────────────────────────────────────
+def load_state(path: Path) -> dict:
+    if not path.exists():
+        return {"cash": 1_000_000.0, "slots": DEFAULT_SLOTS,
+                "positions": [], "history": [], "created": str(datetime.now())}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_state(path: Path, st: dict) -> None:
+    if path.exists():
+        bak = path.with_suffix(".json.bak")
+        shutil.copy2(path, bak)
+    path.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--slots", type=int, default=0, help=f"并发仓位上限，0=沿用状态文件（默认 {DEFAULT_SLOTS}）")
+    ap.add_argument("--top-n", type=int, default=0, help="当日最多新开笔数，0=不限制（填满空位）")
+    ap.add_argument("--max-hold", type=int, default=DEFAULT_MAX_HOLD)
+    ap.add_argument("--stop-loss", type=float, default=DEFAULT_STOP)
+    ap.add_argument("--take-profit", type=float, default=DEFAULT_TP)
+    ap.add_argument("--preset", default="allowup", choices=list(PRESETS))
+    ap.add_argument("--score", default="composite", choices=list(SCORERS))
+    ap.add_argument("--init-cash", type=float, default=0, help="首次初始化资金，0=100万")
+    ap.add_argument("--per-slot", type=float, default=0,
+                    help="每仓目标金额（元），0=按 总权益/仓位上限 均分")
+    ap.add_argument("--min-amount", type=float, default=2e7)
+    ap.add_argument("--commit", action="store_true", help="把计划写入持仓状态")
+    ap.add_argument("--reset", action="store_true", help="清空持仓状态（慎用）")
+    a = ap.parse_args()
+
+    con = duckdb.connect(str(DAILY_DB), read_only=True)
+    names = load_names(con)
+    book = load_book(con, a.min_amount, True, names)
+    con.close()
+    print()
+
+    params = dict(PRESETS[a.preset])
+    scorer = SCORERS[a.score]
+
+    # ── 最新交易日 D 与交易日历 ──
+    all_dates = np.array(sorted({d for g in book.values()
+                                 for d in pd.to_datetime(g["trade_date"]).to_numpy()}),
+                         dtype="datetime64[ns]")
+    D = all_dates[-1]
+    d_str = str(pd.Timestamp(D).date())
+    nxt = all_dates[-1]  # 下一交易日未知，只能提示
+    print(f"库内最新交易日 D = {d_str}（全库 {len(all_dates)} 个交易日）")
+    print(f"→ 信号基于 {d_str} 收盘，计划在【下一交易日开盘】执行\n")
+
+    # ── 状态 ──
+    st = load_state(STATE)
+    if a.reset:
+        st = {"cash": a.init_cash or 1_000_000.0, "slots": a.slots or DEFAULT_SLOTS,
+              "positions": [], "history": [], "created": str(datetime.now())}
+    if a.slots:
+        st["slots"] = a.slots
+    if a.init_cash and not st["positions"]:
+        st["cash"] = a.init_cash
+    slots = int(st.get("slots", DEFAULT_SLOTS))
+    print(f"当前状态：现金 {st['cash']:,.0f}   持仓 {len(st['positions'])} 只   "
+          f"仓位上限 {slots}")
+
+    # ── ① 卖出清单 ──
+    sell_rows = []
+    keep = []
+    for p in st["positions"]:
+        sym = str(p["symbol"])
+        g = book.get(sym)
+        if g is None:
+            sell_rows.append({**p, "reason": "已退市/无数据"})
+            continue
+        dts = pd.to_datetime(g["trade_date"]).to_numpy()
+        bd = np.datetime64(pd.Timestamp(p["buy_date"]))
+        mask = (dts > bd) & (dts <= D)
+        if not mask.any():
+            keep.append(p)
+            continue
+        days = int(mask.sum())
+        hi = g["high"].to_numpy(float)[mask].max()
+        lo = g["low"].to_numpy(float)[mask].min()
+        cur = float(g["close"].to_numpy(float)[dts == D][0])
+        entry = float(p["buy_price"])
+        reason = None
+        if lo <= entry * (1 - a.stop_loss):
+            reason = f"止损 -{a.stop_loss:.0%}"
+        elif hi >= entry * (1 + a.take_profit):
+            reason = f"止盈 +{a.take_profit:.0%}"
+        elif days >= a.max_hold:
+            reason = f"到期 {days}日"
+        if reason:
+            sell_rows.append({**p, "days": days, "cur": cur,
+                              "ret": cur / entry - 1.0, "reason": reason})
+        else:
+            p["days"] = days
+            keep.append(p)
+
+    # ── ② 买入候选 ──
+    held = {str(p["symbol"]) for p in keep}
+    cands = []
+    mkt_px = []          # 全市场在 D 日的收盘价，用于资金体检（候选只有几只，不够算分布）
+    for sym, g in book.items():
+        if sym in held:
+            continue
+        dts = pd.to_datetime(g["trade_date"]).to_numpy()
+        if dts[-1] == D:
+            mkt_px.append(float(g["close"].to_numpy(float)[-1]))
+        f = compute_features(g, params)
+        sig = generate_signals(g, params)
+        if not sig.any():
+            continue
+        # 只在最新交易日 D 有信号才纳入
+        if not sig[-1]:
+            continue
+        sc = scorer(f, sig)[-1]
+        if not np.isfinite(sc):
+            continue
+        px = float(g["close"].to_numpy(float)[-1])
+        cands.append((float(sc), sym, px))
+    cands.sort(key=lambda x: -x[0])
+
+    # ── ③ 资金与股数 ──
+    mv = 0.0
+    for p in keep:
+        g = book.get(str(p["symbol"]))
+        if g is None:
+            continue
+        dts = pd.to_datetime(g["trade_date"]).to_numpy()
+        arr = g["close"].to_numpy(float)[dts == D]
+        if len(arr):
+            mv += float(arr[0]) * int(p["shares"])
+    equity = float(st["cash"]) + mv
+    # 每仓目标额度：显式指定则用它，否则按权益均分
+    target_slot = a.per_slot if a.per_slot > 0 else equity / slots
+    print(f"估值：持仓市值 {mv:,.0f}   总权益 {equity:,.0f}   "
+          f"仓位上限 {slots}   每仓目标 {target_slot:,.0f}\n")
+
+    room = slots - len(keep)
+    if a.top_n:
+        room = min(room, a.top_n)
+    buy_rows = []
+    skipped_cash = []      # 一手都买不起（高价股）
+    budget_left = float(st["cash"])
+    # 遍历全部候选（不再只取前 room 个）—— 买不起的跳过，空位让给后面的
+    for sc, sym, px in cands:
+        if len(buy_rows) >= room:
+            break
+        ref = round(px * (1 + SLIPPAGE), 2)          # 次日开盘买入的参考价（含滑点）
+        # 关键：额度按「剩余现金 / 剩余空位」动态算，
+        # 否则先买的几只（可能是高价股）会把钱花光，后面的只能干看着
+        room_left = room - len(buy_rows)
+        allow = min(target_slot, budget_left / max(room_left, 1))
+        shares = lot_size(ref, allow)
+        if shares <= 0:
+            skipped_cash.append((sym, names.get(sym, ""), ref))
+            continue
+        gross = shares * ref
+        cost = buy_cost(gross)
+        while gross + cost > budget_left and shares > 0:
+            shares -= 100
+            gross = shares * ref
+            cost = buy_cost(gross) if shares > 0 else 0.0
+        if shares <= 0:
+            skipped_cash.append((sym, names.get(sym, ""), ref))
+            continue
+        budget_left -= gross + cost
+        buy_rows.append({
+            "symbol": sym, "name": names.get(sym, ""), "ref_price": ref,
+            "shares": shares, "amount": round(gross, 2), "cost": round(cost, 2),
+            "score": round(sc, 4),
+        })
+
+    # ── ④ 输出 ──
+    print("=" * 78)
+    print(f"【卖出清单】{len(sell_rows)} 笔（下一交易日开盘执行）")
+    print("=" * 78)
+    if sell_rows:
+        df_s = pd.DataFrame(sell_rows)
+        cols = [c for c in ["symbol", "name", "buy_date", "buy_price", "shares",
+                            "cur", "ret", "days", "reason"] if c in df_s.columns]
+        df_s = df_s[cols].copy()
+        if "ret" in df_s:
+            df_s["ret"] = df_s["ret"].map(lambda v: f"{v:+.2%}")
+        print(df_s.to_string(index=False))
+    else:
+        print("  （无）")
+
+    print()
+    print("=" * 78)
+    print(f"【买入清单】{len(buy_rows)} 笔（候选 {len(cands)} 只，空位 {slots - len(keep)}）")
+    print("=" * 78)
+    if buy_rows:
+        df_b = pd.DataFrame(buy_rows)
+        print(df_b.to_string(index=False))
+        need = df_b['amount'].sum() + df_b['cost'].sum()
+        print(f"\n合计需用资金 {need:,.0f}   （可用现金 {st['cash']:,.0f}，"
+              f"剩余 {st['cash'] - need:,.0f}）")
+        print(f"平均单仓 {need / len(buy_rows):,.0f} 元")
+        print("⚠️ 排序仅用于截断，不代表优先级 —— 实测选股无 alpha，"
+              "清单内任意子集效果相当。")
+        print("⚠️ 次日开盘若遇涨停（一字板）则买不进，该笔放弃即可，不必追。")
+    else:
+        print("  （无）")
+    if skipped_cash:
+        print(f"\n  因现金不足跳过 {len(skipped_cash)} 只（1 手都买不起）：")
+        for sym, nm, ref in skipped_cash[:10]:
+            need1 = ref * 100
+            print(f"    {sym} {nm}  {ref:.2f} 元 → 1 手需 {need1:,.0f} 元")
+        if len(skipped_cash) > 10:
+            print(f"    ... 另 {len(skipped_cash) - 10} 只")
+        print(f"  → 若要吃下这些，需把每仓额度提到 "
+              f"{max(r[2] for r in skipped_cash) * 100:,.0f} 元，"
+              f"或降低 --slots 集中资金")
+
+    # ── 容量/资金体检 ──
+    print()
+    print("=" * 78)
+    print("【资金体检】")
+    print("=" * 78)
+    if mkt_px:
+        px_med = float(np.median(mkt_px))
+        px_p75 = float(np.percentile(mkt_px, 75))
+        px_p90 = float(np.percentile(mkt_px, 90))
+        print(f"  全市场 {len(mkt_px)} 只在 D 日有行情：股价中位 {px_med:.2f} / "
+              f"P75 {px_p75:.2f} / P90 {px_p90:.2f} 元")
+        for n in (30, 50, 100, 200, 400):
+            print(f"    持满 {n:>3} 仓（各买 1 手）：中位价需 "
+                  f"{px_med * 100 * n:>10,.0f} 元，P75 价需 {px_p75 * 100 * n:>10,.0f} 元")
+        afford_med = int(st["cash"] // (px_med * 100))
+        print(f"\n  当前现金 {st['cash']:,.0f}：按中位股价够开 {afford_med} 仓，"
+              f"按 P75 够开 {int(st['cash'] // (px_p75 * 100))} 仓（设定上限 {slots}）")
+        if afford_med < slots:
+            print(f"  ⚠️ 资金撑不起 {slots} 仓 —— 要么加钱，要么把 --slots 降到 "
+                  f"{max(afford_med // 10 * 10, 10)} 左右")
+    print(f"  参考：日均信号 {SIGNALS_PER_DAY['median']:.0f} 个（中位）/ "
+          f"{SIGNALS_PER_DAY['mean']:.0f} 个（均值，P90 {SIGNALS_PER_DAY['p90']:.0f}）")
+    print(f"  稳态持仓 ≈ min(仓位上限 {slots}, 日均信号 × 持仓天数 {a.max_hold})")
+    print(f"  建仓期：从 {len(keep)} 只建到 {slots} 只，按日均信号需约 "
+          f"{(slots - len(keep)) / max(SIGNALS_PER_DAY['median'], 1):.0f} 个交易日"
+          f"（中位口径）")
+
+    print()
+    print("=" * 78)
+    print(f"【持仓保留】{len(keep)} 只")
+    print("=" * 78)
+    if keep:
+        df_k = pd.DataFrame(keep)
+        cols = [c for c in ["symbol", "name", "buy_date", "buy_price", "shares", "days"]
+                if c in df_k.columns]
+        print(df_k[cols].to_string(index=False))
+
+    # ── ⑤ 落盘 ──
+    stamp = d_str.replace("-", "")
+    out_b = OUT_DIR / f"_orders_buy_{stamp}.csv"
+    out_s = OUT_DIR / f"_orders_sell_{stamp}.csv"
+    pd.DataFrame(buy_rows).to_csv(out_b, index=False, encoding="utf-8-sig")
+    pd.DataFrame(sell_rows).to_csv(out_s, index=False, encoding="utf-8-sig")
+    print(f"\n买入清单 → {out_b}")
+    print(f"卖出清单 → {out_s}")
+
+    # ── ⑥ 提交 ──
+    if a.commit:
+        cash = float(st["cash"])
+        for r in sell_rows:
+            cur = float(r.get("cur", r["buy_price"]))
+            px = round(cur * (1 - SLIPPAGE), 2)
+            shares = int(r["shares"])
+            cash += px * shares
+            st["history"].append({**{k: v for k, v in r.items() if k != "cur"},
+                                  "sell_date": d_str, "sell_price": px})
+        st["positions"] = keep + [
+            {"symbol": r["symbol"], "buy_date": "NEXT_OPEN", "buy_price": r["ref_price"],
+             "shares": int(r["shares"]), "days": 0}
+            for r in buy_rows
+        ]
+        st["cash"] = round(cash - (sum(r["amount"] for r in buy_rows)
+                                   + sum(r["cost"] for r in buy_rows)), 2)
+        save_state(STATE, st)
+        print(f"\n[commit] 状态已更新 → {STATE}")
+        print(f"  持仓 {len(st['positions'])} 只（含 {len(buy_rows)} 笔待次日开盘确认）")
+        print(f"  现金 {st['cash']:,.0f}")
+        print("  注：buy_date 记为 NEXT_OPEN，次日实际成交后请改为真实日期")
+    else:
+        print("\n（未提交：加 --commit 才会写入持仓状态）")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
