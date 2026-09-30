@@ -22,9 +22,17 @@
 用法
 ----
     python tools/gen_daily_orders.py                      # 只读，输出计划
-    python tools/gen_daily_orders.py --slots 200          # 指定并发仓位上限
+    python tools/gen_daily_orders.py --slots 200          # 指定并发仓位上限（会覆盖状态文件设定）
     python tools/gen_daily_orders.py --commit             # 把计划写入持仓状态
     python tools/gen_daily_orders.py --top-n 30           # 限制当日新开笔数
+    python tools/gen_daily_orders.py --max-stale-days 5   # 收紧新鲜度阈值（默认 10）
+    python tools/gen_daily_orders.py --allow-stale        # 库内数据陈旧也强制出计划
+
+新鲜度闸门
+----------
+若库内最新交易日 D 距今天超过 --max-stale-days（默认 10，足够跨春节长假），
+脚本会打印 ERROR 并以退出码 2 结束 —— 防止数据停更后仍照常出一份「看着正常」
+其实是基于陈年数据的计划。确认要强出可加 --allow-stale（会改打 WARNING）。
 
 时间线（重要）
 ------------
@@ -37,7 +45,7 @@ import argparse
 import json
 import shutil
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -98,6 +106,10 @@ def main() -> int:
     ap.add_argument("--per-slot", type=float, default=0,
                     help="每仓目标金额（元），0=按 总权益/仓位上限 均分")
     ap.add_argument("--min-amount", type=float, default=2e7)
+    ap.add_argument("--max-stale-days", type=int, default=10,
+                    help="库内最新交易日距今超过该天数即拒绝出计划（默认 10，足够跨春节长假）")
+    ap.add_argument("--allow-stale", action="store_true",
+                    help="忽略新鲜度闸门：库内数据陈旧也强制出计划（改打 WARNING）")
     ap.add_argument("--commit", action="store_true", help="把计划写入持仓状态")
     ap.add_argument("--reset", action="store_true", help="清空持仓状态（慎用）")
     a = ap.parse_args()
@@ -121,16 +133,36 @@ def main() -> int:
     print(f"库内最新交易日 D = {d_str}（全库 {len(all_dates)} 个交易日）")
     print(f"→ 信号基于 {d_str} 收盘，计划在【下一交易日开盘】执行\n")
 
+    # ── 新鲜度闸门：库内最新交易日距今过久即拒绝出计划 ──
+    # 否则数据停更（同步链路静默失败）时，本脚本仍会照常输出一份「看着正常」
+    # 实则基于陈年数据的计划 —— 这正是要治理的每日链路静默失败的一环。
+    gap = (date.today() - pd.Timestamp(D).date()).days
+    if gap > a.max_stale_days:
+        if a.allow_stale:
+            print(f"WARNING: 库内最新交易日 {d_str} 距今 {gap} 天，"
+                  f"超过阈值 {a.max_stale_days} 天，但已加 --allow-stale，继续。\n")
+        else:
+            print(f"ERROR: 库内最新交易日 {d_str} 距今 {gap} 天，"
+                  f"超过阈值 {a.max_stale_days} 天 —— 数据疑似停更，拒绝出计划。")
+            print("       请先运行每日同步（sync_daily.bat）；"
+                  "确认要强出可加 --allow-stale。")
+            return 2
+
     # ── 状态 ──
     st = load_state(STATE)
     if a.reset:
         st = {"cash": a.init_cash or 1_000_000.0, "slots": a.slots or DEFAULT_SLOTS,
               "positions": [], "history": [], "created": str(datetime.now())}
     if a.slots:
+        prev_slots = int(st.get("slots") or DEFAULT_SLOTS)
+        if a.slots != prev_slots:
+            print(f"[slots] 命令行 --slots {a.slots} 覆盖了状态文件里的 {prev_slots}")
         st["slots"] = a.slots
     if a.init_cash and not st["positions"]:
         st["cash"] = a.init_cash
-    slots = int(st.get("slots", DEFAULT_SLOTS))
+    slots = int(st.get("slots") or DEFAULT_SLOTS)
+    if slots <= 0:
+        slots = DEFAULT_SLOTS
     print(f"当前状态：现金 {st['cash']:,.0f}   持仓 {len(st['positions'])} 只   "
           f"仓位上限 {slots}")
 
