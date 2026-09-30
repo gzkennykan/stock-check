@@ -8,11 +8,11 @@ REM    mis-decoded (GBK lead bytes swallow the line break and the line tail
 REM    is executed as a bogus command). Do not re-save this file as UTF-8.
 REM
 REM  USAGE:
-REM    double-click              read-only plan, slots from portfolio_state.json (default 200)
+REM    double-click              read-only plan (slots = DEFAULT_SLOTS, default 200)
 REM    gen_orders.bat --slots 50          change position slots
 REM    gen_orders.bat --init-cash 300000  change initial capital
-REM    gen_orders.bat --commit            write plan into portfolio state
-REM    gen_orders.bat --reset             clear portfolio state (careful)
+REM    gen_orders.bat --commit            write this plan as PENDING orders (filled next run)
+REM    gen_orders.bat --reset             clear the paper trade_ledger (careful)
 REM ============================================
 
 cd /d "%~dp0"
