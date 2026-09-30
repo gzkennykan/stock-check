@@ -1,16 +1,16 @@
 @echo off
 chcp 936 >nul
 setlocal enabledelayedexpansion
-title æ¸…ç†é€šè¾¾ä¿¡åˆ†é’Ÿçº¿åŽŸå§‹æ–‡ä»¶
+title ÇåÀíÍ¨´ïÐÅ·ÖÖÓÏßÔ­Ê¼ÎÄ¼þ
 
 echo ============================================================
-echo   æ¸…ç†é€šè¾¾ä¿¡ 1 åˆ†é’Ÿçº¿åŽŸå§‹æ–‡ä»¶ (.lc1)
-echo   æ•°æ®å·²å…¥åº“: D:\stock_system re\data_cache\minute.duckdb
-echo   (5åˆ†é’Ÿçº¿ 2951 ä¸‡æ¡ + 15åˆ†é’Ÿçº¿ 1013 ä¸‡æ¡ï¼Œå·²ä¸‰æºå¯¹è´¦æ ¡éªŒ)
+echo   ÇåÀíÍ¨´ïÐÅ 1 ·ÖÖÓÏßÔ­Ê¼ÎÄ¼þ (.lc1)
+echo   Êý¾ÝÏÖ×´:·ÖÖÓ²ßÂÔÒÑÖ¤Î±,minute.duckdb ÒÑÇåÀí ¡ª¡ª Ô­Ê¼ .lc1 Óë¿â¾ù¿É²»±£Áô
+echo   (ÈçÐèÖØÐÂÆôÓÃ,ÐëÏÈ´ÓÍ¨´ïÐÅ¡¸ÅÌºóÊý¾ÝÏÂÔØ¡¹ÖØÐÂÏÂÔØ 1 ·ÖÖÓÏß²¢ÖØ½¨ minute.duckdb)
 echo ============================================================
 echo.
-echo   *** è¯·å…ˆå®Œå…¨é€€å‡ºé€šè¾¾ä¿¡/ä¸­ä¿¡è¯åˆ¸å®¢æˆ·ç«¯ï¼Œå†è¿è¡Œæœ¬è„šæœ¬ ***
-echo   ï¼ˆå®¢æˆ·ç«¯å ç”¨æ–‡ä»¶æ—¶ del ä¼šé™é»˜å¤±è´¥ï¼‰
+echo   *** ÇëÏÈÍêÈ«ÍË³öÍ¨´ïÐÅ/ÖÐÐÅÖ¤È¯¿Í»§¶Ë£¬ÔÙÔËÐÐ±¾½Å±¾ ***
+echo   £¨¿Í»§¶ËÕ¼ÓÃÎÄ¼þÊ± del »á¾²Ä¬Ê§°Ü£©
 echo.
 pause
 
@@ -19,35 +19,35 @@ set BEFORE=0
 set AFTER=0
 
 echo.
-echo --- åˆ é™¤å‰ç»Ÿè®¡ ---
+echo --- É¾³ýÇ°Í³¼Æ ---
 for %%M in (sh sz bj ds) do (
     if exist "%BASE%\%%M\minline" (
         for /f %%C in ('dir /b "%BASE%\%%M\minline\*.lc1" 2^>nul ^| find /c /v ""') do (
-            echo   %%M\minline : %%C ä¸ª
+            echo   %%M\minline : %%C ¸ö
         )
     )
 )
 
 echo.
-echo --- æ‰§è¡Œåˆ é™¤ ---
+echo --- Ö´ÐÐÉ¾³ý ---
 for %%M in (sh sz bj ds) do (
     if exist "%BASE%\%%M\minline" (
         del /f /q /a "%BASE%\%%M\minline\*.lc1"
-        echo   %%M å¤„ç†å®Œæ¯•
+        echo   %%M ´¦ÀíÍê±Ï
     )
 )
 
 echo.
-echo --- åˆ é™¤åŽç»Ÿè®¡ ---
+echo --- É¾³ýºóÍ³¼Æ ---
 for %%M in (sh sz bj ds) do (
     if exist "%BASE%\%%M\minline" (
         for /f %%C in ('dir /b "%BASE%\%%M\minline\*.lc1" 2^>nul ^| find /c /v ""') do (
-            echo   %%M\minline : %%C ä¸ª
+            echo   %%M\minline : %%C ¸ö
         )
     )
 )
 
 echo.
-echo è‹¥ä¸Šé¢ä»æ˜¾ç¤ºéžé›¶ï¼Œè¯´æ˜Žæ–‡ä»¶è¢«å ç”¨ â€”â€” è¯·å½»åº•é€€å‡ºé€šè¾¾ä¿¡åŽé‡æ–°è¿è¡Œã€‚
+echo ÈôÉÏÃæÈÔÏÔÊ¾·ÇÁã£¬ËµÃ÷ÎÄ¼þ±»Õ¼ÓÃ ¡ª¡ª Çë³¹µ×ÍË³öÍ¨´ïÐÅºóÖØÐÂÔËÐÐ¡£
 echo.
 pause
