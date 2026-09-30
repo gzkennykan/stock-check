@@ -8,7 +8,7 @@ REM    mis-decoded (GBK lead bytes swallow the line break and the line tail
 REM    is executed as a bogus command). Do not re-save this file as UTF-8.
 REM
 REM  USAGE:
-REM    double-click              read-only plan, 200 slots (safe default)
+REM    double-click              read-only plan, slots from portfolio_state.json (default 200)
 REM    gen_orders.bat --slots 50          change position slots
 REM    gen_orders.bat --init-cash 300000  change initial capital
 REM    gen_orders.bat --commit            write plan into portfolio state
@@ -36,7 +36,7 @@ echo [interpreter] %PY%
 echo.
 
 if not "%~1"=="" goto :WITHARGS
-%PY% tools\gen_daily_orders.py --slots 200
+%PY% tools\gen_daily_orders.py
 goto :DONE
 
 :WITHARGS
