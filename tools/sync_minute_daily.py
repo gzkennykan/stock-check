@@ -16,6 +16,12 @@
     python tools/sync_minute_daily.py --clean         # 顺带删除 C 盘 .lc1
     python tools/sync_minute_daily.py --full          # 全量重导
     python tools/sync_minute_daily.py --dry-run       # 只看会做什么
+
+退出码
+------
+    0  正常结束（含 --dry-run）
+    1  未找到通达信 vipdoc 目录
+    2  minline 下没有任何 .lc1（多半是没先在客户端下载 1 分钟线）
 """
 from __future__ import annotations
 
@@ -106,9 +112,10 @@ def main() -> int:
 
     files = scan_minline(vp)
     if not files:
-        print("⚠ minline 下没有 .lc1 —— 请先在通达信「盘后数据下载」勾选【1分钟线数据】"
-              "并把日期范围设为当天，下载完成后再跑本脚本。")
-        return 0
+        print("✗ minline 下没有 .lc1 —— 请先在【中信证券/通达信客户端】的"
+              "「盘后数据下载」勾选【1分钟线数据】、把日期范围设为当天并下载，"
+              "完成后再跑本脚本。")
+        return 2
 
     st = _load_state()
     since = st.get("last_sync_ts")
