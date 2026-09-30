@@ -520,6 +520,67 @@ def get_combined_data(force_refresh: bool = False) -> pd.DataFrame:
     return merged
 
 
+# ── M11-B：ak.stock_yjbb_em 的「按列名」映射表 ──
+# 旧实现用**位置索引**取列（``cols[1]`` / ``cols[8]`` / ``cols[11]`` / ``cols[13]``）。
+# 一旦 akshare 增删/重排该接口列布局（本项目历史上已发生过一次 akshare **接口名**
+# 漂移，列布局漂移是同级风险），位置索引会**静默取错列**，错值再被
+# ``pd.to_numeric(errors="coerce")`` 吞成 NaN、``fillna(0)`` 变成 **0**——不抛异常、
+# 不报警，选股结果直接错（与历史「7 张表恒 0 行」的位置耦合属同一族缺陷）。
+# 改为按**列名**取值后，列名对不上会走 ``_map_yjbb_columns`` 的「响亮失败」分支。
+#
+# 列名以 2026-06 实测的 akshare(``stock_yjbb_em(date="20260630")``, 11449 行 × 16 列) 为准：
+#   序号 / 股票代码 / 股票简称 / 每股收益 / 营业总收入-营业总收入 /
+#   营业总收入-同比增长 / 营业总收入-季度环比增长 / 净利润-净利润 /
+#   净利润-同比增长 / 净利润-季度环比增长 / 每股净资产 / 净资产收益率 /
+#   每股经营现金流量 / 销售毛利率 / 所处行业 / 最新公告日期
+_YJBB_FIELD_MAP: dict[str, str] = {
+    "股票代码": "code",
+    "净资产收益率": "roe",
+    "净利润-同比增长": "profit_growth",
+    "销售毛利率": "gross_margin",
+}
+
+# 输出契约：列集合与顺序恒为这四列。
+_YJBB_OUTPUT_COLUMNS: list[str] = ["code", "roe", "profit_growth", "gross_margin"]
+
+
+def _map_yjbb_columns(raw: pd.DataFrame) -> pd.DataFrame:
+    """按列名把 ``ak.stock_yjbb_em`` 的原始表映射为 ``[code, roe, profit_growth, gross_margin]``。
+
+    与**列位置解耦**：只依据 ``_YJBB_FIELD_MAP`` 里的列名取列，因此对「列顺序变化」
+    与「新增中间列」都免疫。
+
+    Args:
+        raw: ``ak.stock_yjbb_em(date=...)`` 返回的原始 DataFrame。
+
+    Returns:
+        规范化后的 DataFrame，列顺序恒为 ``_YJBB_OUTPUT_COLUMNS``。其中 ``code`` 经
+        ``astype(str).str.strip().str.zfill(6)`` 补足 6 位；``roe`` / ``profit_growth`` /
+        ``gross_margin`` 经 ``pd.to_numeric(errors="coerce")`` 后 ``fillna(0)``。
+
+    Raises:
+        无。**必需源列缺失时"响亮失败"**：记录 ``logger.warning``（逐一点名缺失列名，
+        并附带实际列名清单），随后返回**空 DataFrame**（列仍为 ``_YJBB_OUTPUT_COLUMNS``）——
+        **绝不**回退位置映射，**绝不**返回一坨 0。
+    """
+    missing = [src for src in _YJBB_FIELD_MAP if src not in raw.columns]
+    if missing:
+        logger.warning(
+            "ak.stock_yjbb_em 缺少必需列 %s；实际列名=%s；"
+            "本次盈利能力取数放弃（返回空表，不静默回退位置映射、不填 0）",
+            missing,
+            list(raw.columns),
+        )
+        return pd.DataFrame(columns=_YJBB_OUTPUT_COLUMNS)
+
+    df = raw[list(_YJBB_FIELD_MAP)].rename(columns=_YJBB_FIELD_MAP).copy()
+    df = df[_YJBB_OUTPUT_COLUMNS]
+    df["code"] = df["code"].astype(str).str.strip().str.zfill(6)
+    for c in ["roe", "profit_growth", "gross_margin"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+    return df
+
+
 def _fetch_profitability_data(force_refresh: bool = False) -> pd.DataFrame:
     """获取全市场最新季度盈利能力数据（ROE、净利润增长、毛利率）— DB优先，API补充"""
     from data.database import get_profitability_db, is_profitability_fresh, insert_stock_profitability
@@ -576,21 +637,12 @@ def _fetch_profitability_data(force_refresh: bool = False) -> pd.DataFrame:
     if raw.empty:
         return pd.DataFrame(columns=["code", "roe", "profit_growth", "gross_margin"])
 
-    cols = raw.columns.tolist()
-    # 位置映射: 0=序号, 1=code, 2=name, 3=每股收益, 4=营收, 5=营收同比, 6=营收环比,
-    #            7=净利润, 8=净利润同比, 9=净利润环比, 10=每股净资产,
-    #            11=净资产收益率(ROE), 12=每股经营现金流, 13=销售毛利率, 14=行业, 15=发布日期
-    df = raw.copy()
-    df = df.rename(columns={
-        cols[1]: "code",
-        cols[11]: "roe",
-        cols[8]: "profit_growth",
-        cols[13]: "gross_margin",
-    })
-    df = df[["code", "roe", "profit_growth", "gross_margin"]].copy()
-    df["code"] = df["code"].astype(str).str.strip().str.zfill(6)
-    for c in ["roe", "profit_growth", "gross_margin"]:
-        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+    # M11-B：按列名映射（与列顺序/增列解耦）。必需源列缺失时，_map_yjbb_columns 已
+    # 记录「响亮」warning 并返回空表——此处直接返回空表，既不写库、也不写 CSV 缓存，
+    # 更不静默填 0（旧位置映射会把错列 coerced 成 0，正是本次要根除的缺陷）。
+    df = _map_yjbb_columns(raw)
+    if df.empty:
+        return df
 
     # 写入 DB（CSV 保留向后兼容）
     try:
