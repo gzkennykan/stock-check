@@ -32,7 +32,7 @@ import pandas as pd  # noqa: E402
 
 from backtest.minute_engine import MinuteConfig, backtest_symbol, summarize  # noqa: E402
 from backtest.universe import load_names, load_universe  # noqa: E402
-from strategies.minute_close_momentum import DEFAULT_PARAMS, generate_signals  # noqa: E402
+from strategies.minute_close_momentum import generate_signals  # noqa: E402
 
 MIN_DB = ROOT / "data_cache" / "minute.duckdb"
 DAILY_DB = ROOT / "data_cache" / "stock_system.duckdb"

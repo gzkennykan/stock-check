@@ -13,8 +13,6 @@ from __future__ import annotations
 
 import time
 
-import pandas as pd
-
 __all__ = ["PREFIX_SH", "PREFIX_SZ", "PREFIX_BJ", "UNIVERSE_COND",
            "load_names", "load_book"]
 
