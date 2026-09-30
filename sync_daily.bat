@@ -85,6 +85,19 @@ if not defined PY set "PY=C:\Users\Administrator\AppData\Local\Programs\Python\P
 echo [interpreter] %PY%
 echo.
 
+REM (0) 前置自检：确认数据库可写打开，避免「应用常驻独占库」导致整条链路静默失败
+REM     背景：data/database.py 的 get_connection() 是进程级单例且 close() 为 no-op，
+REM     即使调用方传 read_only=True，它也是以 read_only=False 打开——于是 Streamlit
+REM     应用从启动到关闭全程独占 data_cache\stock_system.duckdb（DuckDB 单写者）。
+REM     计划任务 18:00 触发本脚本时用户很可能正开着应用，第一步即锁冲突；而本文件每步后
+REM     都 errorlevel fail-fast，于是后续步骤（record_daily_signals / gen_daily_orders）
+REM     全不跑，当天数据静默丢失。
+REM     本步只探测不写库（真连接试打开后立刻 close）：被独占时最长等 1800s、每 60s 重试，
+REM     用户关掉应用后自愈；超时退出码 5、库缺失/损坏退出码 6，均由下面 errorlevel 拦下。
+set "STEP=(0) preflight_db"
+%PY% tools\preflight_db.py 2>&1
+if errorlevel 1 goto :SYNC_FAIL
+
 REM (1) 券商客户端增量同步（秒级，离线，只追加新交易日）
 REM     只走增量路径。不要改成全量导入 —— daily_kline 存的是前复权价，
 REM     全量导入会用原始价覆盖整条复权历史。全库重灌必须走：
