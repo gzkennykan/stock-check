@@ -41,6 +41,14 @@ def main() -> int:
     con.execute("COPY FROM DATABASE src TO dst")
     # 移除与主键完全重复的索引（database.py 已不再创建；实测占 78.2 MB 且从未被使用）
     con.execute("DROP INDEX IF EXISTS dst.main.idx_adjust_factor_symbol")
+    # 移除 daily_kline 上两个冗余二级索引（2026-09-30，任务 M9）：
+    #   * is_unique=False，唯一性由 PRIMARY KEY(symbol, trade_date) 的 ART 保证；
+    #   * 实测 idx_kline_symbol 72.25 MB + idx_kline_date 71.25 MB（合计 ~143 MB）；
+    #   * 删前删后 9/9 查询算子树完全一致（全 SEQ_SCAN），DuckDB 1.5.4 扫描从不使用
+    #     二级 ART 索引；单票查走 PK 前缀，纯日期区间靠 zone-map 顺序扫。
+    #   * database.py::_ensure_tables 已同步删除建索引语句，否则下个交易日会被重建。
+    con.execute("DROP INDEX IF EXISTS dst.main.idx_kline_symbol")
+    con.execute("DROP INDEX IF EXISTS dst.main.idx_kline_date")
     con.execute("DETACH dst")
     con.execute("DETACH src")
     con.close()
@@ -81,6 +89,15 @@ def main() -> int:
         print("  %s 源 %s/%s  新 %s/%s  %s" % (sym, a[0], a[1], b[0], b[1],
                                               "OK" if same else "✗ 不一致"))
         if not same:
+            ok = False
+    # 断言两个冗余二级索引已确实从新库移除（任务 M9）：否则压缩收益会在下个
+    # 交易日被 _ensure_tables 重建而打回原形。
+    idx_names = {r[0] for r in con.execute(
+        "SELECT index_name FROM duckdb_indexes()").fetchall()}
+    for bad in ("idx_kline_symbol", "idx_kline_date"):
+        gone = bad not in idx_names
+        print("  %-18s %s" % (bad, "已移除 OK" if gone else "✗ 仍存在"))
+        if not gone:
             ok = False
     con.close()
     src.close()
