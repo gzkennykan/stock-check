@@ -22,6 +22,16 @@ from datetime import datetime, timedelta
 # 批量写阈值：逐只 insert_kline → 每 N 只一次 insert_kline_batch（写路径收敛）。
 _WRITE_BATCH_SIZE = 1000
 
+# 🔴 空转熔断阈值：akshare 源逐只遍历全市场时，连续多少只「no_data」即判定
+# 「本交易日全市场无新行情」（长假 / 停牌 / 当日尚未开市）并提前退出。
+# 为什么需要它：每只之间有 time.sleep(0.15)，5000+ 只光等待就 ≥13 分钟，
+# 长假期间每只都必然 no_data → 纯浪费。2026-10-01（国庆长假）实测踩到：
+# 链路跑到 271/5235 仍无任何数据，按此速度需 20~40 分钟才肯罢休。
+# 取值权衡：需显著大于「正常交易日开头的零星停牌股数量」（通常个位数），
+# 又要远小于全市场 5000+，故取 50。任何一次拿到真数据都会清零计数器，
+# 因此正常交易日不受影响（第 1 只有数据即清零）。
+_NO_DATA_ABORT_STREAK = 50
+
 
 def _list_tracked_symbols(only_target: bool = True) -> list[str]:
     """获取数据库中已有的股票代码，默认只返回四大板块"""
@@ -100,18 +110,23 @@ def _fetch_latest_from_akshare(symbol: str, since_date: str) -> pd.DataFrame | N
 
 
 def sync_daily(symbols: list[str] = None, n_days: int = 1,
-               since_date: str = None, progress_cb=None) -> dict:
+               since_date: str = None, progress_cb=None,
+               no_data_limit: int = _NO_DATA_ABORT_STREAK) -> dict:
     """
     增量同步日线数据到 DuckDB。
 
     参数：
-        symbols:    股票代码列表，None=全部在库股票
-        n_days:     同步最近 N 个交易日（现仅作「库内无该股数据」时的回退基准）
-        since_date: 从指定日期起同步（覆盖 n_days；显式给出时原样作为取数基准）
-        progress_cb: 可选回调 fn(current, total, symbol, status)
+        symbols:       股票代码列表，None=全部在库股票
+        n_days:        同步最近 N 个交易日（现仅作「库内无该股数据」时的回退基准）
+        since_date:    从指定日期起同步（覆盖 n_days；显式给出时原样作为取数基准）
+        progress_cb:   可选回调 fn(current, total, symbol, status)
+        no_data_limit: 🔴 空转熔断阈值 —— 连续多少只「no_data」即判定本交易日全市场无新
+                       行情并提前退出。传 0 或负数表示**关闭熔断**（跑完全部，用于回填）。
+                       默认 ``_NO_DATA_ABORT_STREAK``。设计理由见下方注释。
 
     返回：
-        {"updated": int, "skipped": int, "errors": [...], "new_rows": int}
+        {"updated": int, "skipped": int, "errors": [...], "new_rows": int,
+         "aborted_reason": str}   # 仅触发熔断时才有 aborted_reason
     """
     from .database import insert_kline, insert_kline_batch
 
@@ -133,6 +148,13 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
 
     # 先收集待写 → 达到阈值批量写；updated / new_rows 在落盘成功后登记（见 _book）。
     pending: list[dict] = []
+
+    # 🔴 空转熔断计数器：连续「无事发生」（skip / no_data）的股票数。
+    # 一旦越过 no_data_limit 即判定「本交易日全市场无新行情」（长假 / 停牌 / 当日未开市），
+    # 提前退出 —— 否则会逐只磨完 5000+ 次请求 × 0.15s ≥ 13 分钟纯等待，
+    # 且长假期间每只都必然 no_data，属于纯浪费（实测 2026-10-01 长假踩到）。
+    # 任何一次「真有数据」都会把它清零，故开市后不影响正常工作。
+    idle_streak = 0
 
     def _book(batch: list[dict]) -> None:
         for rec in batch:
@@ -179,10 +201,18 @@ def sync_daily(symbols: list[str] = None, n_days: int = 1,
                 result["skipped"] += 1
                 if progress_cb:
                     progress_cb(i + 1, total, sym, "no_data")
+                idle_streak += 1
+                if no_data_limit > 0 and idle_streak >= no_data_limit:
+                    result["aborted_reason"] = (
+                        f"连续 {idle_streak} 只无数据（自 {sym} 起），判定本交易日全市场"
+                        f"无新行情，提前退出（已处理 {i + 1}/{total} 只）"
+                    )
+                    break
                 continue
 
             # 收集待写（行数在落盘成功后由 _book 计入 new_rows）
             n = len(df)
+            idle_streak = 0  # 拿到真数据 → 熔断计数清零
             pending.append({"symbol": sym, "df": df, "source": "akshare", "rows": n})
             if len(pending) >= _WRITE_BATCH_SIZE:
                 _flush()
@@ -263,6 +293,9 @@ def _main():
                         help="通达信 vipdoc 路径（仅 --source=tdx 时有效）")
     parser.add_argument("--skip-closed", action="store_true",
                         help="周六/周日直接跳过 akshare 步骤（计划任务用；默认关闭）")
+    parser.add_argument("--no-data-limit", type=int, default=_NO_DATA_ABORT_STREAK,
+                        help=f"空转熔断：连续多少只 no_data 即判定无新行情并提前退出"
+                             f"（默认 {_NO_DATA_ABORT_STREAK}；传 0 关闭熔断、跑完全部）")
     parser.add_argument("--backfill-qfq", action="store_true",
                         help="一次性前复权回填：拉取复权因子，本地合成前复权覆盖 daily_kline")
     parser.add_argument("--qfq-symbols", type=str, default=None,
@@ -313,12 +346,15 @@ def _main():
         result = sync_daily(
             symbols, n_days=args.days, since_date=args.since,
             progress_cb=lambda c, t, s, st:
-                print(f"  [{c}/{t}] {s}  {st}")
+                print(f"  [{c}/{t}] {s}  {st}"),
+            no_data_limit=args.no_data_limit,
         )
         print()
         print(f"✅ 更新: {result['updated']} 只  |  "
               f"跳过: {result['skipped']} 只  |  "
               f"新增: {result['new_rows']} 行")
+        if result.get("aborted_reason"):
+            print(f"⏭ 提前退出（空转熔断）：{result['aborted_reason']}")
         if result["errors"]:
             print(f"⚠️ 错误 ({len(result['errors'])}):")
             for e in result["errors"][:5]:
