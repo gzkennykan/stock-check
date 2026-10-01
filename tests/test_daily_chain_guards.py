@@ -58,11 +58,24 @@ _STEP_SIGNATURES = (
     "-m data.sync --source tdx",
     "-m data.sync --source akshare",
     "tools\\refresh_qfq.py",
+    "tools\\sync_fund_flow_snapshot.py",
     "tools\\record_daily_signals.py",
     "tools\\gen_daily_orders.py",
 )
 _FASTFAIL_LINE = "if errorlevel 1 goto :SYNC_FAIL"
 _FAIL_LABEL = ":SYNC_FAIL"
+
+# 🔴 「非阻断步」豁免清单：这些步的下一行**不是** fail-fast 跳转，而是只告警。
+# 为什么需要豁免：fail-fast 是默认契约，但**外部 HTTP 步**绝不能阻断整条链路 ——
+# 一次数据源抽风就会让 (5)(6) 选股/下单全不跑（本仓历史上正是这么静默坏掉的）。
+# 豁免必须**显式登记 + 精确断言其告警行**，否则「忘了写守卫」与「故意不阻断」
+# 长得一模一样，守卫会把前者当合法放过（橡皮图章）。
+# 值 = 该步执行行的下一行**必须**精确等于的文本。
+_NON_BLOCKING_STEPS = {
+    "tools\\sync_fund_flow_snapshot.py":
+        "if errorlevel 1 echo [WARN] fund_flow snapshot failed "
+        "(non-fatal, chain continues)",
+}
 
 
 def check_sync_daily_text(src: str | Path) -> list[str]:
@@ -79,6 +92,7 @@ def check_sync_daily_text(src: str | Path) -> list[str]:
     problems: list[str] = []
 
     # 每个执行步：必须存在，且其**下一行**恰为快速失败跳转。
+    # 例外：`_NON_BLOCKING_STEPS` 里的步改为断言「下一行 = 其登记的告警行」。
     for sig in _STEP_SIGNATURES:
         idxs = [i for i, ln in enumerate(lines)
                 if ln.lstrip().startswith("%PY%")
@@ -89,10 +103,16 @@ def check_sync_daily_text(src: str | Path) -> list[str]:
             continue
         i = idxs[0]
         nxt = stripped[i + 1] if i + 1 < len(lines) else ""
-        if nxt != _FASTFAIL_LINE:
-            problems.append(
-                f"执行步 {sig} 的下一行不是 '{_FASTFAIL_LINE}'，实为 '{nxt}'"
-            )
+        expected = _NON_BLOCKING_STEPS.get(sig, _FASTFAIL_LINE)
+        if nxt != expected:
+            if sig in _NON_BLOCKING_STEPS:
+                problems.append(
+                    f"非阻断步 {sig} 的下一行应为登记的告警行 '{expected}'，实为 '{nxt}'"
+                )
+            else:
+                problems.append(
+                    f"执行步 {sig} 的下一行不是 '{_FASTFAIL_LINE}'，实为 '{nxt}'"
+                )
 
     # :SYNC_FAIL 标签必须存在。
     if _FAIL_LABEL not in stripped:
@@ -163,6 +183,83 @@ def test_db_integrity_step_is_guarded_and_load_bearing():
     assert broken != text, "定点证伪未改动任何内容"
     probs = check_sync_daily_text(broken)
     assert any("check_db_integrity" in p for p in probs), probs
+
+
+# ─────────────────── (a2) (3.5) fund_flow 步：非阻断豁免必须承重 ───────────────────
+
+FUND_FLOW_SIG = "tools\\sync_fund_flow_snapshot.py"
+
+
+def test_fund_flow_step_exists_after_qfq_and_before_signals():
+    """(3.5) 资金流步必须存在，且**顺序**为 (3) refresh_qfq 之后、(5) signals 之前。
+
+    顺序不是审美问题：``fund_flow`` 的归属日取自 ``daily_kline.MAX(trade_date)``，
+    即它**依赖 (1)(2) 已把新交易日写库**；早于 (1)(2) 会拿到旧基准日、晚于 (5)
+    则当日信号已用旧资金流算完，两边都错。
+    """
+    text = SYNC_BAT.read_bytes().decode("gbk")
+    assert FUND_FLOW_SIG in text, "sync_daily.bat 缺少 (3.5) 资金流步"
+    assert check_sync_daily_text(text) == []
+
+    i_qfq = text.index("tools\\refresh_qfq.py")
+    i_ff = text.index(FUND_FLOW_SIG)
+    i_sig = text.index("tools\\record_daily_signals.py")
+    assert i_qfq < i_ff < i_sig, \
+        f"资金流步顺序错：qfq={i_qfq} fund_flow={i_ff} signals={i_sig}"
+
+
+def test_fund_flow_step_is_exempt_from_fastfail_but_declares_warning():
+    """豁免承重：该步的下一行必须是**登记的告警行**，而不是 fail-fast 跳转。
+
+    证伪力（双向）：
+      * 若有人把告警行删掉/换成 ``goto :SYNC_FAIL`` → 本用例红（豁免登记失效）；
+      * 若有人把该步从 ``_NON_BLOCKING_STEPS`` 里删掉 → 主校验会把
+        「下一行不是 fail-fast」报为问题 → ``check_sync_daily_text`` 非空 → 也红。
+    即「忘了写守卫」与「故意不阻断」不可能再混为一谈。
+    """
+    text = SYNC_BAT.read_bytes().decode("gbk")
+    lines = [ln.rstrip("\r") for ln in text.split("\n")]
+    idxs = [i for i, ln in enumerate(lines)
+            if ln.lstrip().startswith("%PY%")
+            and FUND_FLOW_SIG in ln
+            and not ln.lstrip().upper().startswith("REM")]
+    assert idxs, "未找到资金流执行步"
+    i = idxs[0]
+    assert i + 1 < len(lines), "资金流步之后没有告警行"
+    actual = lines[i + 1].strip()
+    expected = _NON_BLOCKING_STEPS[FUND_FLOW_SIG]
+    assert actual == expected, f"资金流步告警行不符，实为 {actual!r}"
+
+    # 该步**不得**是 fail-fast（否则违反「外部 HTTP 不阻断」的设计）
+    assert actual != _FASTFAIL_LINE, \
+        "资金流步被改成 fail-fast —— 一次同花顺抽风将阻断 (5)(6)"
+
+    # 定点证伪 A：把告警行改回 fail-fast → 校验必须报警
+    broken = list(lines)
+    broken[i + 1] = _FASTFAIL_LINE
+    probs = check_sync_daily_text("\n".join(broken))
+    assert any(FUND_FLOW_SIG in p or "告警行" in p for p in probs), probs
+
+
+def test_nonblocking_exemption_table_is_load_bearing():
+    """豁免表本身承重：抽掉登记项后，同一个 .bat 文本必须从「合规」变「不合规」。
+
+    这证明豁免**不是**一个让守卫永远闭嘴的白名单开关 —— 它精确绑定到某一步的
+    某一行告警文本；登记项一撤，主校验立刻按 fail-fast 契约报红。
+    """
+    text = SYNC_BAT.read_bytes().decode("gbk")
+    assert check_sync_daily_text(text) == [], "前置：当前 .bat 应当合规"
+
+    saved = _NON_BLOCKING_STEPS.pop(FUND_FLOW_SIG)
+    try:
+        probs = check_sync_daily_text(text)
+    finally:
+        _NON_BLOCKING_STEPS[FUND_FLOW_SIG] = saved
+    assert probs, "撤掉豁免登记后竟仍判合规 —— 豁免表不承重"
+    assert any(FUND_FLOW_SIG in p for p in probs), probs
+
+    # 还原后必须重新合规
+    assert check_sync_daily_text(text) == []
 
 
 # ─────────────────────── (b)/(c) 真实 gen_daily_orders.main() harness ───────────────────────

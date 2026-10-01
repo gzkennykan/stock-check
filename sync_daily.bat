@@ -129,6 +129,17 @@ REM     重算「自上次刷新以来发生新除权」的股票。跳过这步，除权当天起该股历史即错
 set "STEP=(3) refresh_qfq"
 %PY% tools\refresh_qfq.py 2>&1
 if errorlevel 1 goto :SYNC_FAIL
+REM (3.5) 全市场资金流快照（同花顺源）—— 必须在 (1)(2) 之后、(5) 之前
+REM     归属日取「库内最新交易日」而非 wall-clock；且只在判定「已收盘」时写入，
+REM     盘中/周末/长假打开应用不会写出非交易日或盘中脏快照（判定逻辑见
+REM     data\fund_flow.py 的 decide_snapshot_write）。收盘后跑本步即权威快照写入口。
+REM     注意：长假/周末会正常跳过（status=skipped）并打印原因，属预期行为，不是失败。
+REM     注意：接口是外部 HTTP；失败【不】阻断整条链路（下面 errorlevel 只告警、
+REM     不 goto），否则一次同花顺抽风会让 (5)(6) 选股/下单全不跑（历史上正是这么坏的）。
+set "STEP=(3.5) fund_flow_snapshot"
+%PY% tools\sync_fund_flow_snapshot.py 2>&1
+if errorlevel 1 echo [WARN] fund_flow snapshot failed (non-fatal, chain continues)
+
 
 REM (4) minute-bar incremental sync (5m/15m) -> data_cache\minute.duckdb
 REM     PREREQUISITE (manual, GUI only): in TDX open 盘后数据下载 -> 沪深京分钟线,
