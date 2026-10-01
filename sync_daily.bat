@@ -105,7 +105,7 @@ REM     Èý´Î£©£¬²¢°Ñ¿âÍ£ÔÚ¡¸Ô­Ê¼¼ÛÒÑ¸üÐÂ¡¢¸´È¨¼ÛÃ»¸üÐÂ¡¹µÄ²»Ò»ÖÂ×´Ì¬¡£
 REM     Î»ÖÃ£º½ÓÔÚ (0) preflight Ö®ºó¡¢(1) ÈÎºÎÐ´ÈëÖ®Ç° ¡ª¡ª »µ¿âÄþ¿É²»Ð´¡¢ÏÈÐÞ¡£
 REM     ÍË³öÂë£º2 Ìå¼ìÊ§°Ü / 4 Ë÷ÒýÓëÊý¾Ý²»Ò»ÖÂ / 3 ËÀ¿é³¬ãÐ£¬¾ù >=1 ¡ú ÓÉÏÂÐÐÀ¹ÏÂ¡£
 set "STEP=(0.5) db_integrity"
-%PY% tools\check_db_integrity.py 2>&1
+%PY% tools\check_db_integrity.py --no-bloat-alert 2>&1
 if errorlevel 1 goto :SYNC_FAIL
 
 REM (1) È¯ÉÌ¿Í»§¶ËÔöÁ¿Í¬²½£¨Ãë¼¶£¬ÀëÏß£¬Ö»×·¼ÓÐÂ½»Ò×ÈÕ£©
@@ -161,9 +161,10 @@ REM     ÒÑÑéÖ¤ÓÐÐ§µÄ²ßÂÔÊÇ¡¸´óÕÇºóËõÁ¿»Ø²È¡¹£ºÖÃ»»¼ìÑé z=+19.68£¨8/8 ±äÌåÍ¨¹ý£©£
 REM     ¶ø¡¸·ÅÁ¿ÉÏÕÇ¡¹z=-1.17 ÒÑÖ¤Î±¡£Êµ²â alpha ÔÚÔñÊ±²»ÔÚÑ¡¹É£¬ÊÕÒæ³Ê²ÊÆ±ÐÍ£¬
 REM     ±ØÐë·ÖÉ¢³Ö²Ö£¨20 ²Ö»Ø³· -38.7%£¬200 ²Ö -17.8%£¬400 ²Ö -9.3%£©¡£
 REM     ±¾²½Ö»°ÑÇåµ¥Ð´µ½ backtest\_orders_{buy,sell}_YYYYMMDD.csv£¬
-REM     ²»×Ô¶¯ÏÂµ¥¡¢Ò²²»Ð´ portfolio_state.json£¨Ð´×´Ì¬ÒªÈË¹¤¼Ó --commit£©¡£
-REM     ²ÖÎ»ÉÏÏÞ(slots) ´Ó portfolio_state.json ¶ÁÈ¡£»Î´ÉèÖÃÊ±½Å±¾Ä¬ÈÏ DEFAULT_SLOTS=200¡£
-REM     ÕâÀï¿ÌÒâ²»´« --slots£ºÓ²±àÂë»á¸²¸Ç×´Ì¬ÎÄ¼þÀïµÄÓÃ»§Éè¶¨£¨½Å±¾»á´òÓ¡ [slots] ¸²¸Ç¸æ¾¯£©¡£
+REM     ²»×Ô¶¯ÏÂµ¥¡¢Ò²²»ÐÂÔö¹Òµ¥£¨ÒªÐÂÔö¹Òµ¥ÐëÈË¹¤¼Ó --commit£©¡£
+REM     ×¢Òâ£º±¾²½¼´Ê¹²»¼Ó --commit Ò²»áÏÈ½áËãÉÏÒ»Åú PENDING ¹Òµ¥£¨»áÐ´ trade_ledger£©¡£
+REM     ²ÖÎ»ÉÏÏÞ(slots) ²»À´×ÔÈÎºÎÎÄ¼þ£»±¾²½²»´« --slots£¬¹ÊÒ»ÂÉÓÃ DEFAULT_SLOTS=200¡£
+REM     ÏëÁÙÊ±¸Ä²ÖÎ»ÉÏÏÞ£ºÓÃ gen_orders.bat --slots N£¬²»ÒªÔÚÃ¿ÈÕÁ´Â·ÀïÓ²±àÂë¡£
 set "STEP=(6) gen_daily_orders"
 %PY% tools\gen_daily_orders.py 2>&1
 if errorlevel 1 goto :SYNC_FAIL

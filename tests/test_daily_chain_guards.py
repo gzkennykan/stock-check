@@ -141,12 +141,26 @@ def test_db_integrity_step_is_guarded_and_load_bearing():
         "sync_daily.bat 缺少 (0.5) db_integrity 步"
     assert check_sync_daily_text(text) == []
 
-    # 定点证伪：只删掉 db_integrity 步《下一行》的 fail-fast 守卫
-    target = "%PY% tools\\check_db_integrity.py 2>&1\r\n" + _FASTFAIL_LINE
-    assert target in text, "未找到 db_integrity 守卫行，定点证伪模式失效"
-    broken = text.replace(
-        target,
-        "%PY% tools\\check_db_integrity.py 2>&1\r\nREM guard removed", 1)
+    # 定点证伪：只删掉 db_integrity 步《下一行》的 fail-fast 守卫。
+    # ⚠️ 不能硬编码 `%PY% tools\check_db_integrity.py 2>&1` —— 该步可带可选参数
+    #    （如 `--no-bloat-alert`），硬编码字面串会让本用例在合法改动下假红。
+    #    改为按「执行步所在行 + 紧随其后的守卫行」定位，只依赖步签名与守卫文本本身。
+    lines = text.split("\n")
+    idxs = [i for i, ln in enumerate(lines)
+            if ln.lstrip().startswith("%PY%")
+            and "tools\\check_db_integrity.py" in ln
+            and not ln.lstrip().upper().startswith("REM")]
+    assert idxs, "未找到 db_integrity 执行步，定点证伪模式失效"
+    i = idxs[0]
+    assert i + 1 < len(lines), "db_integrity 步之后没有守卫行"
+    guard_ln = lines[i + 1].rstrip("\r")
+    assert guard_ln == _FASTFAIL_LINE, \
+        f"db_integrity 步的下一行不是守卫行，实为 {guard_ln!r}"
+
+    broken_lines = list(lines)
+    broken_lines[i + 1] = "REM guard removed"
+    broken = "\n".join(broken_lines)
+    assert broken != text, "定点证伪未改动任何内容"
     probs = check_sync_daily_text(broken)
     assert any("check_db_integrity" in p for p in probs), probs
 
