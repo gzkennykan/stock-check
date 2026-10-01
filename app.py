@@ -233,8 +233,13 @@ def _startup_qfq_refresh():
 
 def _startup_fund_flow_sync():
     """
-    启动时后台抓取当日全市场资金流快照（同花顺源）。
+    启动时后台抓取全市场资金流快照（同花顺源）。
     使用 daemon 线程不阻塞启动，结果就绪后自动写入 session_state。
+
+    ⚠️ 启动时（尤其盘中打开应用）抓到的可能是**不完整快照**（未收盘数据）。
+    归属与写入时点由 data.fund_flow.sync_fund_flow_snapshot 把关：归属日取库内最新
+    交易日，且仅在判定「已收盘」时写入；**权威快照由每日链路在收盘后写入**，
+    届时同归属日的覆盖写入会把启动时的脏快照刷成收盘版。
     """
     import threading
 

@@ -226,6 +226,31 @@ def _ensure_tables(conn) -> None:
         CREATE INDEX IF NOT EXISTS idx_ff_date ON fund_flow_daily(trade_date)
     """)
 
+    # ── 东财资金流（一次性回补最近 120 交易日，**物理隔离**于 fund_flow_daily）──
+    # 🔴 为什么要独立表：同花顺与东财对「主力」的定义不同（口径不一致），
+    #    混源拼成一条序列在语义上是错的。用户已拍板「双源并行、物理隔离、绝不拼接」：
+    #    * fund_flow_daily      = 同花顺源，往后累积的主源（列全、可续、口径统一）；
+    #    * fund_flow_daily_em   = 东财源，一次性回补近 120 交易日，仅用于初版 IC。
+    #    任何下游**不得**把两张表 join / union 成单一序列。
+    # 单位说明：东财接口返回的净额单位是**元**（超大单/大单/中单/小单净额同）。
+    # ⚠️ 不建任何二级索引：本仓 M9 定论（DuckDB 1.5.4 扫描从不使用二级 ART 索引，
+    #    一律 SEQ_SCAN + zone-map），主键 (symbol, trade_date) 的 PK 前缀已足够。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS fund_flow_daily_em (
+            symbol      VARCHAR(10)   NOT NULL,
+            trade_date  DATE          NOT NULL,
+            close       DOUBLE,
+            pct_change  DOUBLE,
+            main_net    DOUBLE,        -- 主力净流入-净额(元)
+            xl_net      DOUBLE,        -- 超大单净流入-净额(元)
+            l_net       DOUBLE,        -- 大单净流入-净额(元)
+            m_net       DOUBLE,        -- 中单净流入-净额(元)
+            s_net       DOUBLE,        -- 小单净流入-净额(元)
+            updated_at  TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (symbol, trade_date)
+        )
+    """)
+
     # ── ML 因子缓存（compute_all_factors 结果落库，按日期+版本复用）──
     conn.execute("""
         CREATE TABLE IF NOT EXISTS ml_factor_cache (
