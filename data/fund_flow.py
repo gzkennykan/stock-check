@@ -5,6 +5,9 @@
 策略: 抓取全市场排名快照存入 DuckDB fund_flow_daily 表，日积月累形成个股历史资金流档案。
       🔴 归属日 = 「库内最新交易日」(daily_kline.MAX(trade_date))，**不是** wall-clock；
       🔴 且仅在判定「已收盘」时写入（见 sync_fund_flow_snapshot / decide_snapshot_write）。
+      🔴 写库前经两道无条件守卫：守卫(a) 归属日须在 daily_kline 日历内；守卫(d) 若本批与
+         库内最近交易日**整日完全相同**（同花顺盘后未刷新返回的整日陈旧副本）则拒写
+         （``data/database.py::_reject_stale_snapshot``，见 runbook §9.5）。
 
 优势: 离线可用，历史越长分析越有价值。
 """
@@ -15,6 +18,7 @@ from utils import retry
 from data.database import (
     insert_fund_flow_snapshot, get_fund_flow_history,
     get_latest_trading_date, get_fund_flow_latest_date, invalidate_cache,
+    StaleSnapshotError,
 )
 
 
@@ -124,9 +128,14 @@ def sync_fund_flow_snapshot(force: bool = False) -> dict:
        判定为 skip，传 ``force=True`` 也会抓取并按归属日覆盖写入；这是给运维在**确知已收盘**
        时手动补数据的逃生口，默认 ``False``（安全）。但 ``force`` **不能**在库内无交易日基准
        （``base_date is None``，daily_kline 为空）时凭空造出归属日：此时一律不写、返回 skipped。
+    4. **守卫(d)（陈旧副本拒写）**：即便归属日与 ``force`` 都通过，写库前仍会比对「本批 vs
+       库内最近交易日」。若两者整日完全相同（同花顺盘后未刷新，原样返回上一交易日数据），
+       ``insert_fund_flow_snapshot`` 抛 ``StaleSnapshotError``，此处捕获后返回 ``status="error"``
+       且 ``count=0``、**一行不落库**。``force`` **不能**绕过该守卫（它只决定是否抓取）。
 
     返回: {"status": "ok", "count": N, "date": "...", "message": ""}
-          status ∈ {"ok", "skipped", "error"}；ok 时 message 区分「新增/覆盖」。
+          status ∈ {"ok", "skipped", "error"}；ok 时 message 区分「新增/覆盖」，
+          error 时 message 区分「抓取失败 / 写入失败 / 拒写陈旧快照」。
     """
     today = datetime.now().strftime("%Y-%m-%d")
     base_date = get_latest_trading_date()
@@ -163,6 +172,12 @@ def sync_fund_flow_snapshot(force: bool = False) -> dict:
 
     try:
         n = insert_fund_flow_snapshot(df, trade_date=target_date)
+    except StaleSnapshotError as e:
+        # 守卫(d)：同花顺盘后未刷新，整日返回上一交易日数据 → 拒写，未落库。
+        # status="error" 是刻意选择：tools/sync_fund_flow_snapshot.py 将 error 映射为
+        # rc=4 → 可被 grep 的 [WARN] 行；sync_daily.bat 的 (3.5) 步本就不阻塞。
+        return {"status": "error", "count": 0, "date": target_date,
+                "message": f"拒写陈旧快照（未写库）: {e}"}
     except Exception as e:
         return {"status": "error", "count": 0, "date": target_date,
                 "message": f"写入DB失败: {e}"}

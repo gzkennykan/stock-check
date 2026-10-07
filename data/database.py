@@ -959,8 +959,99 @@ def _ensure_trade_dates_are_trading_days(conn, trade_dates) -> None:
             f"以下日期不在日历中（非交易日 / 不在 daily_kline 日历内）：{', '.join(bad)}")
 
 
+class StaleSnapshotError(ValueError):
+    """拒写异常：待写入的资金流快照与库内最近交易日**整日完全相同**（陈旧副本）。
+
+    继承自 :class:`ValueError`，语义为「写入被拒绝」，而非数据本身错误。当上游
+    （同花顺）页面盘后尚未刷新、原样返回上一交易日的数据、而归属日却取到了新的
+    交易日时，本异常会在 ``insert_fund_flow_snapshot`` 落库**之前**抛出，保证一行不写。
+    """
+
+
+# 判定「整日陈旧副本」的实测依据（2026-10-07，生产库 data_cache/stock_system.duckdb，27 个日期）：
+#   逐相邻日配对，计算「两日共同个股中 7 个值字段全等」的比例 identical/compared ——
+#   * 6 个真实陈旧对 = 1.0000（5191/5191、5200/5200、5204/5204、5204/5204、5207/5207、
+#     5209/5209），日期 2026-06-24 / 08-07 / 08-14 / 08-20 / 09-10 / 09-18，
+#     均为前一交易日的原样拷贝；
+#   * 其余 20 个真实日对 <= 0.0002（最多 1 只/5210 只相同）。
+#   两者相差约 5000 倍，故阈值 0.90 绝对安全（既不漏杀陈旧，也不误杀真数据）。
+_STALE_COMPARE_COLS = ("price", "pct_change", "turnover_rate",
+                       "capital_inflow", "capital_outflow", "main_net", "turnover")
+STALE_IDENTICAL_FRACTION = 0.90
+STALE_MIN_COMPARABLE = 100
+
+
+def _reject_stale_snapshot(conn, w: pd.DataFrame) -> None:
+    """守卫(d)：拒绝写入「与库内最近交易日整日完全相同」的陈旧快照。
+
+    机制（见 ``docs/fund_flow_backfill_runbook.md`` §9.5）：``(3.5)`` 步的归属日取
+    ``daily_kline.MAX(trade_date)``，把「日线已入库」当作「资金流已更新」；但同花顺页面
+    在盘后某时点前仍返回**上一交易日**的数据，于是「新日期 + 旧数据」被静默写入 ——
+    这是一种守卫(a) 拦不住的脏（归属日确为真实交易日）。
+
+    判定（只读、不写库）：
+      * 本批归属日不唯一（含多个日期）→ 无「前一天」概念，放行；
+      * 库内无更早日期（首个快照）→ 无证据，放行；
+      * 两日共同个股 < :data:`STALE_MIN_COMPARABLE` → 证据不足，放行；
+      * 共同个股中 7 个值字段**全等**的比例 >= :data:`STALE_IDENTICAL_FRACTION`
+        → 抛 :class:`StaleSnapshotError`（点名两个日期、比例、阈值与计数）。
+
+    🔴 比较在 **pandas** 中进行（不在 SQL 里）：待写批次 ``w`` 是调用方局部变量，
+    DuckDB 的 replacement scan 无法跨函数看到它，故先在 SQL 侧取基线、再在内存侧比对。
+
+    :param conn: 已打开的 DuckDB 连接（与写入同一条）。
+    :param w: 已规整列名、含 ``symbol`` 与 7 个值字段的待写批次。
+    :raises StaleSnapshotError: 判定为前一交易日的整日陈旧副本。
+    """
+    dates = sorted({str(d)[:10] for d in w["trade_date"].tolist()})
+    if len(dates) != 1:
+        return                       # 多日期批次无「前一天」概念，不判
+    target = dates[0]
+
+    row = conn.execute(
+        "SELECT MAX(trade_date) FROM fund_flow_daily WHERE trade_date < ?::DATE",
+        [target]).fetchone()
+    if row is None or row[0] is None:
+        return                       # 首个快照：无基线可判
+    prev_str = str(row[0])[:10]
+
+    base = conn.execute(
+        "SELECT symbol, " + ", ".join(_STALE_COMPARE_COLS)
+        + " FROM fund_flow_daily WHERE trade_date = ?::DATE", [prev_str]).df()
+    if base is None or base.empty:
+        return
+
+    new = w[["symbol"] + list(_STALE_COMPARE_COLS)].copy()
+    new["symbol"] = new["symbol"].astype(str)
+    base["symbol"] = base["symbol"].astype(str)
+    merged = new.merge(base, on="symbol", how="inner", suffixes=("_n", "_o"))
+    if len(merged) < STALE_MIN_COMPARABLE:
+        return                       # 共同个股太少，证据不足
+
+    same = None
+    for c in _STALE_COMPARE_COLS:
+        eq = merged[f"{c}_n"].eq(merged[f"{c}_o"])
+        both_na = merged[f"{c}_n"].isna() & merged[f"{c}_o"].isna()
+        same = (eq | both_na) if same is None else (same & (eq | both_na))
+    n_identical = int(same.sum())
+    frac = n_identical / len(merged)
+    if frac >= STALE_IDENTICAL_FRACTION:
+        raise StaleSnapshotError(
+            f"拒写陈旧快照：本批归属日 {target} 与库内最近交易日 {prev_str} 的"
+            f"共同个股中 {frac * 100:.2f}% 完全一致（{n_identical}/{len(merged)}），"
+            f"达到陈旧阈值 {STALE_IDENTICAL_FRACTION * 100:.0f}%，"
+            f"判定为前一交易日的整日陈旧副本，未写入任何数据")
+
+
 def insert_fund_flow_snapshot(df: pd.DataFrame, trade_date: str = None) -> int:
-    """将每日资金流向快照写入 fund_flow_daily 表（upsert）。"""
+    """将每日资金流向快照写入 fund_flow_daily 表（upsert）。
+
+    写前经两道**无条件**守卫：
+      * 守卫(a) —— 归属日必须落在 ``daily_kline`` 交易日历内；
+      * 守卫(d) —— 若本批与库内最近交易日**整日完全相同**（同花顺盘后未刷新返回的
+        整日陈旧副本），抛 :class:`StaleSnapshotError` 拒写。
+    ``force`` 只决定「是否抓取」，绝不授权写陈旧数据，故守卫不可被 force 绕过。
+    """
     if df is None or df.empty:
         return 0
     conn = get_connection()
@@ -987,6 +1078,10 @@ def insert_fund_flow_snapshot(df: pd.DataFrame, trade_date: str = None) -> int:
 
         # 🔴 守卫(a)：归属日必须是真实交易日 —— 在此拦下所有非交易日（含 wall-clock 兜底）。
         _ensure_trade_dates_are_trading_days(conn, w["trade_date"])
+        # 🔴 守卫(d)：拒绝写入与库内最近交易日整日完全相同的陈旧快照。
+        #    无条件生效（force 只决定「是否抓取」，绝不能授权写陈旧数据），
+        #    且在 BEGIN 之前，故一旦拒写则一行不落库。
+        _reject_stale_snapshot(conn, w)
 
         began = False
         try:

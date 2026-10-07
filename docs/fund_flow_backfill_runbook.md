@@ -272,7 +272,30 @@ REM ③ 全量回补（5872 只 × 约 1.1s/只 ≈ 2 小时）
 
 **机制推断**：`(3.5)` 步的归属日取 `daily_kline.MAX(trade_date)`，即「日线已入库」当作「资金流已更新」；
 但同花顺页面在盘后某时点前仍返回**上一交易日**的数据，于是「新日期 + 旧数据」被静默写入。
-**现有守卫拦不住**（该日期确实是真实交易日）。→ 需要一条新守卫：**若整日数据与前一交易日完全相同则拒写**。
+守卫(a)（归属日须为真实交易日）拦不住（该日期确实是真实交易日）。→ 需要一条新守卫：
+**若整日数据与前一交易日完全相同则拒写**。
+
+#### 9.5.1 ✅ 守卫(d) 已实现（写侧拒写 + 读侧哨兵）
+
+| 位置 | 形态 | 行为 |
+|---|---|---|
+| `data/database.py::_reject_stale_snapshot` | 写侧守卫 | 落库前（`BEGIN` 之前）比对「本批 vs 库内最近交易日」 |
+| `data/database.py::insert_fund_flow_snapshot` | 接入点 | 守卫(a) 之后、`BEGIN` 之前调用；**无条件**，`force` 不可绕过 |
+| `data/fund_flow.py::sync_fund_flow_snapshot` | 流向透出 | 捕获 `StaleSnapshotError` → `status="error"`、`count=0`、`拒写陈旧快照（未写库）` |
+| `tools/check_data_freshness.py::find_stale_snapshot_days` | 只读哨兵 | 纯 SQL 窗口函数找「整日与前一交易日重复」的存量日期；`inspect_db` 抬升退出码到 `4` |
+
+判定口径（两侧**逐值一致**，`tests/test_stale_snapshot_guard.py` 钉住跨模块常量）：
+
+* 比较字段：`price, pct_change, turnover_rate, capital_inflow, capital_outflow, main_net, turnover`（7 列）；
+* 最小可比数 `STALE_MIN_COMPARABLE = 100`（共同个股少于 100 只 → 证据不足，放行）；
+* 陈旧阈值 `STALE_IDENTICAL_FRACTION = 0.90`（共同个股中 7 字段**全等**比例 ≥ 90% → 判为陈旧副本）；
+* 首个快照（库内无更早日期）无基线 → 放行（不误杀首日）；多日期批次无「前一天」概念 → 不判。
+
+**阈值裕度**：实测 6 个陈旧对全等比例 = **1.0000**，其余 20 个真实日对 ≤ **0.0002**（最多 1 只/5210 只），
+两者相差约 **5000 倍**，故 0.90 既不漏杀陈旧、也不误杀真数据。
+
+**遗留（不追溯）**：上表 6 个存量陈旧日期仍留在库内 —— 守卫(d) 只防**新增**、不清理存量；
+如需清理请另行走一次性回填/删除脚本（守卫与哨兵本身**只读 / 拒写**，不删任何行）。
 
 **对下游的影响**：任何基于 `fund_flow_daily` 的因子/评分，都会吃到 22.94% 的陈旧行与 47% 的自相矛盾行。
 （另注：按项目记忆，`data/factors.py` / `data/ml_factors.py` 至今对 `fund_flow_daily` **零引用** ——
