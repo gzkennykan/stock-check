@@ -121,14 +121,19 @@ def decision_card() -> tuple[str, list[str]]:
         f"来回成本 {a['round_trip_cost'] * 100:.3f}% = alpha 的 {a['cost_multiple']} 倍"
         f" → 极薄，覆盖不住成本，不具备实盘条件。"
     )
+    # ⚠️ 此处刻意**不**直接搬 CONTROL_MODES 的原值：那三句是为「枚举定义」写的，
+    # 嵌进卡片会与 DECISION_MODE / 标签名重复（曾出现「唯一决策口径 = universe：
+    # 组合层 universe：…（唯一决策口径）」这种同句三遍 universe 的啰嗦句）。
+    # 卡片只讲**差别**——是否换了股票池，那才是三个口径唯一的功能性分野。
     others = "、".join(
         control_label(k) for k in CONTROL_MODES if k != DECISION_MODE
     )
     points = [
-        f"唯一决策口径 = {DECISION_MODE}：{CONTROL_MODES[DECISION_MODE]}。",
-        f"⚠️ 另两条口径（{others}）测的是别的事，不得当作选股结论；尤其 "
-        f"{control_label('score_rank')} 的对照仍买信号股，只测打分排序增量，"
-        f"不可读成「选股无 alpha」。",
+        f"唯一决策口径 = {DECISION_MODE}：只有它换了股票池（信号股 → 全市场随机股），"
+        f"也只有它能回答「选股有没有 alpha」。",
+        f"⚠️ 另两条口径（{others}）测的是别的事，不得当作选股结论 —— "
+        f"它们都没换股票池，回答不了「选一只信号股 vs 随便买一只」；"
+        f"其中打分排序那条最易被误读成「选股无 alpha」（它仍买信号股，只测排序增量）。",
         f"宇宙 {a['universe_size']}；出处 {a['source']}。",
     ]
     return verdict, points
