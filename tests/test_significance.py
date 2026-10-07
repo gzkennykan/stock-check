@@ -26,6 +26,10 @@
     → ``test_validation_pages_render_significance_card`` 变红。
 * ``decision_card()`` 与 ``decision_banner()`` 各写一套文案
     → ``test_decision_banner_derives_from_card`` 变红。
+* ``significance_card()`` 少渲染要点（如改成 ``points[:1]``）或丢掉 theme token 色
+    → ``test_significance_card_renders_all_points_with_theme_tokens`` 变红。
+    该例是**唯一**真正走渲染路径的守卫：其余源码级断言只证明「代码里出现了这些
+    名字」，证不到「渲染出来确实是那三段话 + 主题色」。
 
 残留清理守卫（2026-10-07 第二轮）—— 把上一轮漏标的裸 z / 错名改坏即变红
 --------------------------------------------------------------------
@@ -313,3 +317,36 @@ def test_validation_pages_render_significance_card(rel, anchor):
     assert anchor in src
     # 必须存在「调用」（带括号），import 行不算
     assert src.index("significance_card()") > src.index(anchor)
+
+
+def test_significance_card_renders_all_points_with_theme_tokens(monkeypatch):
+    """行为级（唯一走渲染路径的守卫）：把 st.markdown 拦下来看真实产物。
+
+    源码级断言只能证明「文件里出现了 significance_card」，证不到「渲染出来
+    确实是 verdict + 全部 3 条要点 + 主题 token 描边」。故此处真跑一次
+    ``significance_card()``，并检查：
+      - 只产出 1 个 markdown 块，且开 unsafe_allow_html；
+      - verdict 与 3 条要点**逐条**都在（防 ``points[:1]`` 这类静默截断）；
+      - 描边色 = ``ui.theme.WARN``（防有人改成硬编码色值）。
+    """
+    import ui.components as uic
+    from ui.theme import WARN
+
+    captured: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        uic.st, "markdown", lambda body, **kw: captured.append((body, kw))
+    )
+
+    uic.significance_card()
+
+    assert len(captured) == 1, f"应只渲染 1 个 markdown 块，实际 {len(captured)}"
+    body, kw = captured[0]
+    assert kw.get("unsafe_allow_html") is True
+
+    verdict, points = S.decision_card()
+    assert len(points) == 3                       # conclusion_card 只渲染前 3 条
+    assert verdict in body
+    for p in points:
+        assert p in body, f"要点被漏渲：{p}"
+    assert WARN in body                           # tone="warn" 的色来自 theme token
+    assert "决策口径裁定" in body                  # 默认标题
