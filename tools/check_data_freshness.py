@@ -27,7 +27,9 @@
 ------
 * ``0`` —— 全部在阈内。
 * ``4`` —— 需要人工关注：有 ``daily`` 类表超期；**或** ``fund_flow_daily`` 存在落在
-  ``daily_kline`` 交易日历之外（非交易日）的行；**或**库无法只读打开（被应用独占 / 缺失）。
+  ``daily_kline`` 交易日历之外（非交易日）的行；**或** ``fund_flow_daily`` 存在「整日与
+  前一交易日完全相同」的陈旧副本（守卫(d) 的只读镜像，见 :func:`find_stale_snapshot_days`）；
+  **或**库无法只读打开（被应用独占 / 缺失）。
   （不使用 1/2/3：``tools/check_db_integrity.py`` 已占用 0/2/3。本工具与 ``sync_daily.bat``
   的 fail-fast **无关**，不要接进去。）
 
@@ -55,7 +57,18 @@ if str(_ROOT) not in sys.path:
 
 # ─────────────────────────── 退出码 ───────────────────────────
 EXIT_OK = 0        # 全部在阈内
-EXIT_STALE = 4     # 有 daily 表超期；或库无法只读打开（需人工关注）
+EXIT_STALE = 4     # 有 daily 表超期 / 有非交易日行 / 有整日陈旧副本；或库无法只读打开
+
+
+# ──────────────── 「整日陈旧副本」哨兵参数 ────────────────
+# 🔴 必须与 ``data/database.py`` 的 ``_STALE_COMPARE_COLS`` / ``STALE_IDENTICAL_FRACTION`` /
+#    ``STALE_MIN_COMPARABLE`` **逐值一致**（tests/test_stale_snapshot_guard.py 会钉住）。
+# 实测依据（2026-10-07，runbook §9.5）：6 个真实陈旧对的 identical/compared = 1.0000，
+# 其余 20 个真实日对 <= 0.0002（最多 1 只/5210），相差约 5000 倍 → 阈值 0.90 绝对安全。
+STALE_COMPARE_COLS = ("price", "pct_change", "turnover_rate",
+                      "capital_inflow", "capital_outflow", "main_net", "turnover")
+STALE_IDENTICAL_FRACTION = 0.90
+STALE_MIN_COMPARABLE = 100
 
 # ─────────────────────────── 类别 ───────────────────────────
 CATEGORY_DAILY = "daily"
@@ -349,6 +362,57 @@ def find_off_calendar_dates(con, table: str = "fund_flow_daily"):
     return off
 
 
+def find_stale_snapshot_days(con, table: str = "fund_flow_daily") -> list[dict]:
+    """找出 ``table`` 中「整日与前一交易日完全相同」的陈旧副本（守卫(d) 的只读镜像）。
+
+    🔴 与守卫(d) 同源：判定口径完全一致（同 7 个值字段、同 ``0.90`` 阈值、同 ``100`` 最小
+    可比数，见本模块顶部常量）。这是「同花顺盘后未刷新、整日原样返回上一交易日数据」这类
+    脏写入的**只读哨兵**：它不修复、不删除，只如实报出「哪些日期是前一日的整日拷贝」。
+
+    🔴 交易日历**取自表自身**（``DISTINCT trade_date`` 前推一位），**不使用** ``date.today()``
+    / wall-clock —— 与 :func:`find_off_calendar_dates` 同规矩（不许破坏 ``tests/test_data_freshness.py``
+    里「源码不得出现 ``.today()``」的 AST 守卫）。
+
+    :param con: 已打开的 DuckDB 连接（只读即可）。
+    :param table: 待检表名（须有 ``trade_date`` / ``symbol`` 与 7 个值字段）。
+    :return: ``[{"date": <iso str>, "prev": <iso str>, "compared": int,
+             "identical": int, "frac": float}, ...]``，按日期升序；
+             表 / 列缺失 → ``[]``（按「无陈旧副本」处理，不误报）。
+    """
+    cols_sql = " AND ".join(
+        f'a."{c}" IS NOT DISTINCT FROM b."{c}"' for c in STALE_COMPARE_COLS)
+    sql = (
+        f'WITH d AS (SELECT DISTINCT trade_date FROM "{table}" WHERE trade_date IS NOT NULL), '
+        "p AS (SELECT trade_date AS cur, lag(trade_date) OVER (ORDER BY trade_date) AS prev "
+        "FROM d) "
+        "SELECT p.cur, p.prev, count(*) AS compared, "
+        f"sum(CASE WHEN {cols_sql} THEN 1 ELSE 0 END) AS identical "
+        f'FROM p JOIN "{table}" a ON a.trade_date = p.cur '
+        f'JOIN "{table}" b ON b.trade_date = p.prev AND b.symbol = a.symbol '
+        "WHERE p.prev IS NOT NULL "
+        "GROUP BY p.cur, p.prev ORDER BY p.cur")
+    try:
+        rows = con.execute(sql).fetchall()
+    except Exception:  # noqa: BLE001 - 表/列缺失时按「无陈旧副本」处理
+        return []
+    findings = []
+    for cur, prev, compared, identical in rows:
+        compared = int(compared)
+        identical = int(identical)
+        if compared < STALE_MIN_COMPARABLE:
+            continue
+        frac = identical / compared
+        if frac >= STALE_IDENTICAL_FRACTION:
+            findings.append({
+                "date": str(cur)[:10],
+                "prev": str(prev)[:10],
+                "compared": compared,
+                "identical": identical,
+                "frac": frac,
+            })
+    return findings
+
+
 def _read_last(con, spec):
     """读取某表 ``spec.date_col`` 的 max 值；表/列不存在返回 ``None``。"""
     try:
@@ -403,6 +467,8 @@ def inspect_db(db_path):
             raw_rows.append(row)
         # 只读哨兵：fund_flow_daily 是否被写入了非交易日（不在 daily_kline 日历内的日期）。
         off_calendar = find_off_calendar_dates(con)
+        # 只读哨兵：fund_flow_daily 是否存在「整日与前一交易日完全相同」的陈旧副本（守卫(d) 镜像）。
+        stale_snapshot = find_stale_snapshot_days(con)
     finally:
         con.close()
 
@@ -411,6 +477,8 @@ def inspect_db(db_path):
     violations = collect_violations(rows)
     exit_code = evaluate_exit_code(rows)
     if off_calendar:                    # 非交易日脏数据 → 同样需人工关注（沿用 EXIT_STALE=4）
+        exit_code = EXIT_STALE
+    if stale_snapshot:                  # 整日陈旧副本 → 同样需人工关注（沿用 EXIT_STALE=4）
         exit_code = EXIT_STALE
     return {
         "db": str(db_path),
@@ -423,11 +491,13 @@ def inspect_db(db_path):
         "violations": [{"table": v["table"], "lag": v["lag"], "max_lag": v["max_lag"]}
                        for v in violations],
         "off_calendar": [{"date": d.isoformat(), "rows": n} for d, n in off_calendar],
+        "stale_snapshot": stale_snapshot,
         "exit_code": exit_code,
         "summary": {
             "n_tables": len(rows),
             "n_violations": len(violations),
             "n_off_calendar": len(off_calendar),
+            "n_stale_snapshot": len(stale_snapshot),
             "n_ok": sum(1 for r in rows if r["status"] == "ok"),
             "n_info": sum(1 for r in rows if r["status"] == "info"),
             "n_no_data": sum(1 for r in rows if r["status"] == "no_data"),
@@ -483,14 +553,22 @@ def print_report(report):
               f"{len(off)} 个日期，合计 {total_rows} 行")
         for o in off:
             print(f"     - {o['date']}: {o['rows']} 行（该日不在交易日历内）")
-    if report["violations"] or off:
+    stale = report.get("stale_snapshot") or []
+    if stale:
+        total_stale = sum(s["identical"] for s in stale)
+        print(f"  ⛔ 陈旧资金流快照（整日与前一交易日重复）："
+              f"{len(stale)} 个日期，合计 {total_stale} 行")
+        for s in stale:
+            print(f"     - {s['date']} ← {s['prev']} "
+                  f"({s['identical']}/{s['compared']}, {s['frac'] * 100:.2f}%)")
+    if report["violations"] or off or stale:
         if report["violations"]:
             print("  ⚠️ 超期表（daily 类）：")
             for v in report["violations"]:
                 print(f"     - {v['table']}: lag={v['lag']} > 阈值 {v['max_lag']}")
         print(f"  结论：退出码 {report['exit_code']}（需要人工关注）")
     else:
-        print("  结论：全部 daily 表在阈内，且无落在非交易日的行。退出码 0（健康）")
+        print("  结论：全部 daily 表在阈内，且无落在非交易日的行、无整日陈旧副本。退出码 0（健康）")
 
 
 # ─────────────────────────── CLI ───────────────────────────
