@@ -92,6 +92,23 @@ def conclusion_card(verdict: str, points: list[str], *, tone: str = "info",
     )
 
 
+# ─────────────────────────── 决策口径裁定卡 ───────────────────────────
+
+def significance_card(*, title: str = "决策口径裁定") -> None:
+    """置换检验「决策口径」裁定卡。
+
+    文案与数字由 ``analysis.significance.decision_card()`` 提供（唯一事实来源），
+    本函数**只渲染**，不硬编码任何数值 —— 保证 UI 与 CLI 工具口径一致。
+
+    用途：挂在任何展示「信号 / 规则有效性」结论的页面顶部，防止把
+    ``score_rank`` 对照的 z 误读成「选股无 alpha」。
+    """
+    from analysis.significance import decision_card
+
+    verdict, points = decision_card()
+    conclusion_card(verdict=verdict, points=points, tone="warn", title=title)
+
+
 # ─────────────────────────── 四分区诊断卡 ───────────────────────────
 
 def _items_html(items) -> str:

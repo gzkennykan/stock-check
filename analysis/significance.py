@@ -35,6 +35,7 @@ __all__ = [
     "UnknownControlMode",
     "control_label",
     "format_z_line",
+    "decision_card",
     "decision_banner",
 ]
 
@@ -106,16 +107,37 @@ def format_z_line(mode: str, z, better=None, n=None) -> str:
     return line
 
 
+def decision_card() -> tuple[str, list[str]]:
+    """裁定卡的文案：``(verdict, points)``，供 UI 组件直接渲染。
+
+    与 ``decision_banner()`` 同源（后者由本函数的 verdict 派生），因此
+    **UI 与 CLI 的措辞、数字永远一致**，不会各说各话。
+    数字全部由 ``CANONICAL_ALPHA`` / ``CONTROL_MODES`` 拼出，无字面量。
+    """
+    a = CANONICAL_ALPHA
+    verdict = (
+        f"决策口径（唯一）= {DECISION_MODE}：选股 alpha "
+        f"{a['per_trade'] * 100:+.4f}%/笔，z={a['z']:+.2f}（{a['better']}）；"
+        f"来回成本 {a['round_trip_cost'] * 100:.3f}% = alpha 的 {a['cost_multiple']} 倍"
+        f" → 极薄，覆盖不住成本，不具备实盘条件。"
+    )
+    others = "、".join(
+        control_label(k) for k in CONTROL_MODES if k != DECISION_MODE
+    )
+    points = [
+        f"唯一决策口径 = {DECISION_MODE}：{CONTROL_MODES[DECISION_MODE]}。",
+        f"⚠️ 另两条口径（{others}）测的是别的事，不得当作选股结论；尤其 "
+        f"{control_label('score_rank')} 的对照仍买信号股，只测打分排序增量，"
+        f"不可读成「选股无 alpha」。",
+        f"宇宙 {a['universe_size']}；出处 {a['source']}。",
+    ]
+    return verdict, points
+
+
 def decision_banner() -> str:
     """固定的对照结论行，供各工具在打印 z 之后附上。
 
-    含 ``CANONICAL_ALPHA`` 的权威数字与出处；数字全部由常量拼出，不硬编码字符串。
+    由 ``decision_card()`` 的 verdict 派生（UI 与 CLI 同源），再补出处。
     """
-    a = CANONICAL_ALPHA
-    return (
-        f"决策口径（唯一）= {DECISION_MODE}：选股 alpha "
-        f"{a['per_trade'] * 100:+.4f}%/笔，z={a['z']:+.2f}（{a['better']}）；"
-        f"来回成本 {a['round_trip_cost'] * 100:.3f}% = alpha 的 {a['cost_multiple']} 倍 "
-        f"→ 极薄，覆盖不住成本。口径表见 analysis/significance.py；"
-        f"来源：{a['source']}"
-    )
+    verdict, _ = decision_card()
+    return f"{verdict}口径表见 analysis/significance.py；来源：{CANONICAL_ALPHA['source']}"

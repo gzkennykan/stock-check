@@ -8,7 +8,7 @@ from data.database import get_signal_records
 from data.factors import compute_composite_ic_series, suggest_weights_from_ic
 from data.ml_factors import build_as_of_dates
 from utils import round_df
-from ui.components import conclusion_card, loading_state
+from ui.components import conclusion_card, loading_state, significance_card
 from ui.theme import UP, DOWN, FLAT, WARN, rgba
 
 
@@ -232,6 +232,10 @@ def _render_composite_ic_section() -> None:
 def render():
     st.title("📊 信号后验证")
     st.caption("记录每日选股信号 → T+N 交易日后统计真实命中率与超额收益（vs 沪深300）")
+
+    # 口径裁定卡：本页会出现「命中率 / 超额 / IC」等有效性结论，最易被误读成
+    # 「选股有没有 alpha」——故在正文第 1 行先把唯一决策口径钉死。
+    significance_card()
 
     # ── 评分有效性验证（多期 IC + 权重再定权）── 始终渲染，独立于下方信号记录 ──
     _render_composite_ic_section()

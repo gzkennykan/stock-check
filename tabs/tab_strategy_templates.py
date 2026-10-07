@@ -8,7 +8,7 @@ from data.strategy_templates import (
 )
 from data.database import get_signal_records
 from utils import round_df
-from ui.components import conclusion_card
+from ui.components import conclusion_card, significance_card
 
 
 def _render_params(tmpl: dict) -> dict:
@@ -102,6 +102,10 @@ def render():
     st.title("📡 策略模板 & 历史验证")
     st.caption("把选股规则固化为模板 → 在历史各交易日回放 → 用信号验证闭环统计命中率/超额收益")
     st.caption("⚠️ 事件研究式验证：不含交易成本与仓位管理，反映「选股规则」本身的有效性，而非完整策略收益")
+
+    # 口径裁定卡：本页会出现「命中率 / 超额 / IC」等有效性结论，最易被误读成
+    # 「选股有没有 alpha」——故在正文第 1 行先把唯一决策口径钉死。
+    significance_card()
 
     col_t, col_desc = st.columns([1, 2])
     with col_t:

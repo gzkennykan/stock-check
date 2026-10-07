@@ -20,6 +20,12 @@
     → ``test_p0_no_longer_claims_no_alpha``、``test_p0_disclaimer_renders_correct_claim`` 变红。
 * 四个工具删掉 ``format_z_line`` 调用（z 又变成裸引）
     → ``test_tools_route_z_through_formatter`` 变红。
+* ``ui/components.py`` 的裁定卡自带硬编码数字 / 不再调用 ``decision_card()``
+    → ``test_ui_card_renders_from_source_of_truth`` 变红。
+* 两个「验证」页删掉 ``significance_card()`` 调用
+    → ``test_validation_pages_render_significance_card`` 变红。
+* ``decision_card()`` 与 ``decision_banner()`` 各写一套文案
+    → ``test_decision_banner_derives_from_card`` 变红。
 
 残留清理守卫（2026-10-07 第二轮）—— 把上一轮漏标的裸 z / 错名改坏即变红
 --------------------------------------------------------------------
@@ -262,3 +268,48 @@ def test_walk_forward_no_hardcoded_alpha():
     assert "0.0818" not in src
     assert "2.48" not in src
     assert "analysis.significance" in src                   # 数字由唯一事实来源提供
+
+
+# ── UI 裁定卡：渲染层单向依赖口径唯一事实来源 ─────────────────────
+
+def test_decision_card_pins_values_and_modes():
+    """证伪点：裁定卡文案丢掉权威数字/口径名 → 变红。"""
+    verdict, points = S.decision_card()
+    assert isinstance(verdict, str) and verdict
+    assert isinstance(points, list) and 1 <= len(points) <= 3   # conclusion_card 只渲染前 3 条
+    blob = verdict + "\n" + "\n".join(points)
+    assert S.DECISION_MODE in blob
+    assert f"{S.CANONICAL_ALPHA['per_trade'] * 100:+.4f}%" in blob
+    assert f"z={S.CANONICAL_ALPHA['z']:+.2f}" in blob
+    assert f"{S.CANONICAL_ALPHA['cost_multiple']} 倍" in blob
+    assert S.CANONICAL_ALPHA["source"] in blob
+    assert "选股无 alpha" in blob          # 显式点出历史误读
+    assert "score_rank" in blob
+
+
+def test_decision_banner_derives_from_card():
+    """证伪点：banner 与 card 各写一套 → 措辞漂移，此断言变红。"""
+    verdict, _ = S.decision_card()
+    assert S.decision_banner().startswith(verdict)
+
+
+def test_ui_card_renders_from_source_of_truth():
+    """证伪点：UI 卡片自带硬编码数字 / 不再走 decision_card → 变红。"""
+    src = _read("ui/components.py")
+    assert "def significance_card" in src
+    assert "decision_card" in src
+    assert "conclusion_card(" in src
+    for literal in ("0.0818", "2.48", "0.312", "3.8"):
+        assert literal not in src, f"ui/components.py 不得硬编码 {literal}"
+
+
+@pytest.mark.parametrize("rel,anchor", [
+    ("tabs/tab_signal_validation.py", 'st.title("📊 信号后验证")'),
+    ("tabs/tab_strategy_templates.py", 'st.title("📡 策略模板 & 历史验证")'),
+])
+def test_validation_pages_render_significance_card(rel, anchor):
+    """证伪点：把裁定卡从验证页删掉 → 变红。"""
+    src = _read(rel)
+    assert anchor in src
+    # 必须存在「调用」（带括号），import 行不算
+    assert src.index("significance_card()") > src.index(anchor)
