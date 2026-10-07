@@ -20,6 +20,15 @@
     → ``test_p0_no_longer_claims_no_alpha``、``test_p0_disclaimer_renders_correct_claim`` 变红。
 * 四个工具删掉 ``format_z_line`` 调用（z 又变成裸引）
     → ``test_tools_route_z_through_formatter`` 变红。
+
+残留清理守卫（2026-10-07 第二轮）—— 把上一轮漏标的裸 z / 错名改坏即变红
+--------------------------------------------------------------------
+* ``tools/diag_market_regime.py`` 把 regime 差值改回「选股 alpha」/「真 alpha」/「选股有效」
+    → ``test_diag_market_regime_no_selection_alpha_misnomer`` 变红。
+* ``tools/walk_forward.py`` 把 alpha/z 改回硬编码 ``0.0818``/``2.48``
+    → ``test_walk_forward_no_hardcoded_alpha`` 变红。
+* 其余各文件（cost_sensitivity / check_fill_time / gen_daily_orders docstring /
+  alpha_screen / daily_pullback / 两份文档）删掉口径标注 → 对应 ``test_*`` 变红。
 """
 from __future__ import annotations
 
@@ -144,3 +153,92 @@ def test_tools_route_z_through_formatter(rel):
     src = (_ROOT / rel).read_text(encoding="utf-8")
     assert "format_z_line" in src
     assert "decision_banner" in src
+
+
+# ── 残留清理（第二轮）：把上一轮漏标的裸 z / 错名钉死 ───────────────
+
+def _read(rel: str) -> str:
+    return (_ROOT / rel).read_text(encoding="utf-8")
+
+
+def test_diag_market_regime_no_selection_alpha_misnomer():
+    """regime 差值曾被叫「选股 alpha」，z=5.8 被叫「真 alpha / 选股有效」。
+
+    证伪点：把差值命名改回「选股 alpha」（或把 z=5.8 说成选股）→ 变红。
+    """
+    src = _read("tools/diag_market_regime.py")
+    # 旧错名（regime 差值 = 选股 alpha）一律不得再出现
+    assert "差值 = 该状态下的选股 alpha" not in src
+    assert "选股alpha" not in src                      # 表头旧写法
+    assert "选股 alpha 为正的市场状态" not in src
+    # z=5.8（stock_timing）不得再说成「真 alpha / 选股有效」
+    assert "真 alpha" not in src
+    assert "选股有效" not in src
+    # 新口径措辞在场
+    assert "信号股超额" in src
+    assert "stock_timing" in src
+    assert "非置换" in src                              # 明确「非置换对照」
+
+
+def test_cost_sensitivity_no_selection_alpha_misnomer():
+    """那句数字属 stock_timing 口径，不得叫「选股 alpha」。"""
+    src = _read("tools/cost_sensitivity.py")
+    assert "选股 alpha 本身也不够" not in src
+    assert "个股择时口径" in src
+    assert "stock_timing" in src
+
+
+def test_check_fill_time_states_conventions():
+    """「面板诊断 vs 置换检验」的矛盾 —— 两处各自口径必须写明。"""
+    src = _read("tools/check_fill_time.py")
+    assert "面板诊断说负 alpha" not in src
+    assert "stock_timing" in src
+    assert "非置换" in src
+
+
+def test_gen_daily_orders_docstring_has_score_rank_label():
+    """模块 docstring 的「排序无 alpha」是 score_rank 结论，须带口径 + 指向 universe。"""
+    src = _read("tools/gen_daily_orders.py")
+    assert "score_rank" in src
+    assert "universe" in src
+    assert "CONTROL_MODES" in src
+
+
+def test_alpha_screen_thresholds_are_mode_qualified():
+    """z>3 / |z|<2 阈值只在 stock_timing 口径下解读；决策以 universe 为准。"""
+    src = _read("tools/alpha_screen.py")
+    assert "z > 3 才算真信号；z 在 [-2, 2] 之间等价于随机。" not in src
+    assert "按 z 分数排序（判据：z>3 有真信号；|z|<2 等价于随机）" not in src
+    assert "stock_timing" in src
+    assert "z > 3 的信号（stock_timing 口径）" in src       # 打印行也带口径
+
+
+def test_daily_pullback_z_minus_117_marked_stock_timing():
+    """证伪放量上涨那一版的 z=−1.17 必须标 stock_timing 口径。"""
+    src = _read("strategies/daily_pullback.py")
+    assert "置换检验：随机 +0.7998%" not in src
+    assert "置换检验（**stock_timing**" in src
+
+
+def test_runbook_alpha_has_convention_and_source():
+    """runbook 的 +0.08%/笔 必须标 universe 口径并给出权威出处。"""
+    src = _read("docs/fund_flow_backfill_runbook.md")
+    assert "信号 alpha 约 +0.08%/笔" not in src
+    assert "universe 口径" in src
+    assert "backtest/_portfolio_conclusion.md:36,80-86" in src
+
+
+def test_order_doc_filter_z_marked():
+    """下单说明里市场过滤的 z 必须补口径标注状态 + 出处。"""
+    src = _read("下单计划使用说明.md")
+    assert "z 都不过关，z 过关的配置都亏钱" in src          # 结论保留
+    assert "口径未标注" in src
+    assert "backtest/_portfolio_conclusion.md:68-76" in src
+
+
+def test_walk_forward_no_hardcoded_alpha():
+    """证伪点：alpha/z 改回硬编码字面量 → 变红。"""
+    src = _read("tools/walk_forward.py")
+    assert "0.0818" not in src
+    assert "2.48" not in src
+    assert "analysis.significance" in src                   # 数字由唯一事实来源提供

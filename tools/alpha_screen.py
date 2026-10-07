@@ -12,7 +12,10 @@ Alpha 筛选器：把"猜策略"变成"系统性搜索 + 强制置换检验"。
 
 结论：**唯一可信的判据是置换检验**，不是样本外收益。
 本脚本对一批候选信号逐个跑「真实 1 次 + 随机 N 次」，输出 z 分数排行。
-z > 3 才算真信号；z 在 [-2, 2] 之间等价于随机。
+
+⚠️ 口径：本脚本的 z 是 **stock_timing**（打乱该股自己的信号日期，测个股择时）——
+   因此「z > 3 才算真信号、|z| < 2 基本等同于随机」这个阈值**只在本口径下解读**；
+   决策结论以 **universe** 口径为准（见 analysis/significance.py）。
 
 信号库（每个都是"猜"，但判据是硬的）
 ------------------------------------
@@ -264,7 +267,8 @@ def main() -> int:
     df.to_csv(csv, index=False, encoding="utf-8-sig")
 
     print("\n" + "=" * 96)
-    print("按 z 分数排序（判据：z>3 有真信号；|z|<2 等价于随机）")
+    print("按 z 分数排序（判据 z>3 有真信号、|z|<2 等价于随机 —— 仅在 stock_timing 口径"
+          "下成立；决策以 universe 为准）")
     print("=" * 96)
     show = df.copy()
     for c in ["real", "rand_mean", "rand_sd", "real_in", "real_out"]:
@@ -279,7 +283,7 @@ def main() -> int:
     print(decision_banner())
 
     good = df[df["z"] > 3]
-    print(f"\nz > 3 的信号：{len(good)}/{len(df)}"
+    print(f"\nz > 3 的信号（stock_timing 口径）：{len(good)}/{len(df)}"
           + (f"  → {', '.join(good['signal'])}" if len(good) else "  → 无一通过"))
     return 0
 

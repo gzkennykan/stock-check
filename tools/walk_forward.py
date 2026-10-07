@@ -45,6 +45,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 from analysis.metrics import compute_information_ratio, compute_sharpe  # noqa: E402
+from analysis.significance import CANONICAL_ALPHA, DECISION_MODE
 from backtest.daily_engine import DailyConfig, backtest_daily, prepare_daily, summarize  # noqa: E402
 from backtest.walk_forward import (  # noqa: E402
     aggregate_windows, make_windows, mask_signals, permutation_z,
@@ -390,8 +391,10 @@ def _print_report(res: dict, a, bm_note: str) -> None:
     print(f"  基准说明          : {bm_note}")
 
     print("\n=== 与全样本结论对照 ===")
-    print("  全样本（组合层 universe 对照）alpha = +0.0818%/笔，z = +2.48（8/8）")
-    print("  出处：backtest/_portfolio_conclusion.md:17,36-37")
+    _a = CANONICAL_ALPHA
+    print(f"  全样本（组合层 {DECISION_MODE} 对照）alpha = "
+          f"{_a['per_trade'] * 100:+.4f}%/笔，z = {_a['z']:+.2f}（{_a['better']}）")
+    print(f"  出处：{_a['source']}")
     if agg["n_windows"] and agg["net_per_trade_median"] is not None:
         print(f"  本验证 OOS：窗口 {agg['n_windows']} 个，正窗占比 "
               f"{agg['oos_positive_fraction']:.0%}，单笔净中位 "
