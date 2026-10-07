@@ -232,8 +232,28 @@ def test_order_doc_filter_z_marked():
     """下单说明里市场过滤的 z 必须补口径标注状态 + 出处。"""
     src = _read("下单计划使用说明.md")
     assert "z 都不过关，z 过关的配置都亏钱" in src          # 结论保留
-    assert "口径未标注" in src
+    assert "score_rank" in src                              # 口径已命名（不再是裸 z）
+    assert "此为推断" in src                                # 且显式标注是推断，不是确证
     assert "backtest/_portfolio_conclusion.md:68-76" in src
+
+
+def test_order_doc_ranking_not_misread_as_selection_alpha():
+    """证伪点：排序结论必须标 score_rank，且与 universe 选股 alpha 显式区分。
+
+    旧文案「实测选股没有排序 alpha」把 score_rank 结论写成了「选股」措辞，
+    正是 `_portfolio_conclusion.md:8-20` 自我更正的那个误读。
+    """
+    src = _read("下单计划使用说明.md")
+    assert "实测选股没有排序 alpha" not in src
+    assert "score_rank 口径" in src
+    assert "universe 口径" in src
+
+
+def test_daily_pullback_no_selection_alpha_overreach():
+    """证伪点：负 z 属 stock_timing 口径，不得据此断言「选股条件本身是负 alpha」。"""
+    src = _read("strategies/daily_pullback.py")
+    assert "选股条件本身是**负 alpha**" not in src
+    assert "口径越界" in src
 
 
 def test_walk_forward_no_hardcoded_alpha():
