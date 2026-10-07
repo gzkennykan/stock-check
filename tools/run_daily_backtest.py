@@ -27,6 +27,7 @@ import duckdb  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from analysis.significance import control_label, decision_banner, format_z_line  # noqa: E402
 from backtest.daily_data import load_book, load_names  # noqa: E402
 from backtest.daily_engine import DailyConfig, backtest_daily, summarize  # noqa: E402
 from strategies import daily_momentum, daily_pullback  # noqa: E402
@@ -139,7 +140,8 @@ def main() -> int:
     real = summarize(results, a.init_cash)
 
     if a.random_control > 0:
-        print(f"=== 置换检验（随机信号 {a.random_control} 次）===")
+        print(f"=== 置换检验（随机信号 {a.random_control} 次）"
+              f"[{control_label('stock_timing')}] ===")
         rnd = []
         for rep in range(a.random_control):
             rr = run(randomize=True, rep=rep + 1, tag=f"[随机{rep+1}] ")
@@ -152,9 +154,12 @@ def main() -> int:
         print(f"\n  随机组 单笔净 {mu:+.4%} ± {sd:.4%}")
         print(f"  真实   单笔净 {real['net_per_trade']:+.4%}")
         if sd > 0:
-            print(f"  z = {(real['net_per_trade'] - mu) / sd:+.2f}")
+            print("  " + format_z_line(
+                "stock_timing", (real["net_per_trade"] - mu) / sd))
         better = int((arr < real["net_per_trade"]).sum())
         print(f"  百分位 {better}/{len(arr)}")
+        print("  口径：本对照打乱**该股自己的**信号日期，测个股择时，不是决策口径。")
+        print("  " + decision_banner())
 
     frames = [r["trades"] for r in results if len(r["trades"])]
     if frames:

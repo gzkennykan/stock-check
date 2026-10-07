@@ -30,6 +30,7 @@ import duckdb  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from analysis.significance import control_label, decision_banner, format_z_line  # noqa: E402
 from backtest.minute_engine import MinuteConfig, backtest_symbol, summarize  # noqa: E402
 from backtest.universe import load_names, load_universe  # noqa: E402
 from strategies.minute_close_momentum import generate_signals  # noqa: E402
@@ -177,7 +178,8 @@ def main() -> int:
 
     # ── 置换检验：随机信号对照 ──
     if a.random_control > 0:
-        print(f"\n=== 置换检验（随机信号 {a.random_control} 次，同一尾盘时段、同样信号数量）===")
+        print(f"\n=== 置换检验（随机信号 {a.random_control} 次，同一尾盘时段、同样信号数量）"
+              f"[{control_label('stock_timing')}] ===")
         rnd = []
         for rep in range(a.random_control):
             res_r, _, _ = run_pass(randomize=True, rep=rep + 1, tag=f"[随机{rep+1}] ")
@@ -192,12 +194,16 @@ def main() -> int:
         print(f"  真实策略 avg_ret：{real['avg_ret']:+.4%}")
         if sd > 0:
             z = (real["avg_ret"] - mu) / sd
-            print(f"  z = {z:+.2f}   （|z| < 2 基本等同于随机，|z| > 3 才算有真信号）")
+            print(f"  {format_z_line('stock_timing', z, better=None)}"
+                  "   （|z| < 2 基本等同于随机，|z| > 3 才算有真信号）")
         better = int((arr < real["avg_ret"]).sum())
         print(f"  随机组中有 {better}/{len(arr)} 次比真实策略更差"
               f"  → 百分位 {better / len(arr):.0%}")
         print("  注：随机组与真实策略承受完全相同的摩擦成本，"
-              "因此差值就是纯粹的选股 alpha（不含大盘涨跌）。")
+              "因此差值不含大盘涨跌。")
+        print(f"  口径：{control_label('stock_timing')} —— 在同一尾盘时段、同样信号"
+              "数量下随机重排信号日期，测的是**个股择时**，不是决策口径。")
+        print("  " + decision_banner())
 
     frames = [r["trades"] for r in results if len(r["trades"])]
     if frames:

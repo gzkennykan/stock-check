@@ -41,6 +41,7 @@ import duckdb  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from analysis.significance import control_label, decision_banner, format_z_line  # noqa: E402
 from backtest.daily_data import load_book, load_names  # noqa: E402
 from backtest.minute_model import buy_cost, sell_cost, lot_size  # noqa: E402
 from strategies.daily_pullback import PRESETS, compute_features, generate_signals  # noqa: E402
@@ -365,6 +366,11 @@ def main() -> int:
                          "universe=对照买全市场随机股（测信号本身，决定性）")
     a = ap.parse_args()
 
+    # 置换对照口径随 --random-mode 变（见 analysis/significance.py）：
+    #   shuffle   → score_rank：仍买信号股，只打乱排序 = 测打分排序有无增量
+    #   universe  → universe  ：改买全市场随机股     = 测信号本身有无 alpha（唯一决策口径）
+    ctrl_mode = "universe" if a.random_mode == "universe" else "score_rank"
+
     sl = None if (a.no_exit or a.stop_loss <= 0) else a.stop_loss
     tp = None if (a.no_exit or a.take_profit <= 0) else a.take_profit
 
@@ -445,7 +451,12 @@ def main() -> int:
               f"外 {m_out.get('avg_ret', np.nan):+.4%}  "
               f"总收益 {real.get('total_ret', np.nan):+.2%}  "
               f"CAGR {real.get('cagr', np.nan):+.2%}  回撤 {real.get('max_dd', np.nan):+.2%}"
-              + (f"  | 随机 {mu:+.4%} z={z:+.2f} ({pct})" if a.random_control > 0 else ""))
+              + (f"  | 随机 {mu:+.4%} " + format_z_line(ctrl_mode, z, pct)
+                 if a.random_control > 0 else ""))
+
+    if a.random_control > 0:
+        print(f"  对照口径：{control_label(ctrl_mode)}（--random-mode {a.random_mode}）")
+        print("  " + decision_banner())
 
     if len(mode_list) > 1:
         df = pd.DataFrame(results_table).sort_values("avg_ret", ascending=False)

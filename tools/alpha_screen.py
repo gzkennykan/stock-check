@@ -42,6 +42,7 @@ import duckdb  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from analysis.significance import decision_banner, format_z_line  # noqa: E402
 from backtest.daily_data import load_book, load_names  # noqa: E402
 from backtest.daily_engine import DailyConfig, backtest_daily, summarize  # noqa: E402
 
@@ -255,7 +256,8 @@ def main() -> int:
         })
         print(f"  {name:<20} 真实 {v:+.3%}（内 {rows[-1]['real_in']:+.3%} "
               f"外 {rows[-1]['real_out']:+.3%}）  随机 {mu:+.3%}±{sd:.3%}  "
-              f"z={z:+6.2f}  百分位 {better}/{len(arr)}  ({time.time()-t0:.0f}s)")
+              f"{format_z_line('stock_timing', z, better, len(arr))}"
+              f"  ({time.time()-t0:.0f}s)")
 
     df = pd.DataFrame(rows).sort_values("z", ascending=False)
     csv = ROOT / "backtest" / "_alpha_screen.csv"
@@ -272,6 +274,9 @@ def main() -> int:
     show["win"] = show["win"].map(lambda v: f"{v:.3f}")
     print(show.to_string(index=False))
     print(f"\n完整结果 {csv}")
+    print("\n口径：本脚本 z 为「个股择时」对照（打乱该股自己的信号日期），"
+          "非选股 alpha 决策口径。")
+    print(decision_banner())
 
     good = df[df["z"] > 3]
     print(f"\nz > 3 的信号：{len(good)}/{len(df)}"

@@ -78,6 +78,7 @@ from data.database import (  # noqa: E402
     reconstruct_positions,
     settle_pending_orders,
 )
+from analysis.significance import CANONICAL_ALPHA, DECISION_MODE  # noqa: E402
 from strategies.daily_pullback import PRESETS, compute_features, generate_signals  # noqa: E402
 from tools.portfolio_backtest import SCORERS  # noqa: E402
 
@@ -95,6 +96,24 @@ MODE = "paper"          # 台账模式：纸面
 # 每日信号数 中位 38 / 均值 74.6 / P10 8 / P90 169 —— 波动极大，
 # 少的时候只有个位数。用于估算稳态持仓，别当作每天都有这么多。
 SIGNALS_PER_DAY = {"median": 38, "mean": 74.6, "p10": 8, "p90": 169}
+
+
+def ranking_disclaimer() -> str:
+    """买入清单排序提示。
+
+    口径加固（2026-10-07）：旧文案断言「选股没有 alpha」（该论断是错的）——它是把
+    **score_rank** 对照误读成 **universe** 结论（见 ``analysis/significance.py``）——
+    score_rank 仍买信号股，只能测打分排序；真正测「信号股 vs 随机股」的是 universe。
+    排序确实只用于截断，但选股 alpha 是**真实而极薄**的，不可说成「无」。
+    数字一律取自 ``CANONICAL_ALPHA``，不硬编码。
+    """
+    a = CANONICAL_ALPHA
+    return (
+        "⚠️ 排序仅用于截断，不代表优先级 —— 信号选股 alpha 真实但极薄"
+        f"（{a['per_trade'] * 100:+.4f}%/笔，{DECISION_MODE} 对照 z={a['z']:+.2f}），"
+        f"且单次来回成本 {a['round_trip_cost'] * 100:.3f}% 是其 {a['cost_multiple']} 倍；"
+        "清单内任意子集效果相当。"
+    )
 
 
 def _next_ledger_id(seq_counter: dict, side: str, plan_date: str, symbol: str) -> str:
@@ -335,8 +354,7 @@ def main() -> int:
         print(f"\n合计需用资金 {need:,.0f}   （可用现金 {cash:,.0f}，"
               f"剩余 {cash - need:,.0f}）")
         print(f"平均单仓 {need / len(buy_rows):,.0f} 元")
-        print("⚠️ 排序仅用于截断，不代表优先级 —— 实测选股无 alpha，"
-              "清单内任意子集效果相当。")
+        print(ranking_disclaimer())
         print("⚠️ 次日开盘若遇涨停（一字板）则买不进，该笔放弃即可，不必追。")
     else:
         print("  （无）")
