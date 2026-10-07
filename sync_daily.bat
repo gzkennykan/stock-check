@@ -116,6 +116,16 @@ set "STEP=(1) data.sync tdx"
 %PY% -m data.sync --source tdx 2>&1
 if errorlevel 1 goto :SYNC_FAIL
 
+REM (1.5) 基准指数日线（index_daily）：从本地通达信 vipdoc 离线补齐
+REM     根因：index_daily 从未接进每日链路（data/fetcher.py 库优先、有数据即 return，
+REM     表填满后永久冻结），本次把它接上。指数 .day 与个股 .day 同源、由通达信
+REM     客户端一起更新，故必须排在 (1) 之后、任何依赖基准的步骤之前。
+REM     符号必须是市场限定形式（如 sh000300）；绝不能走 resolve_day_file，它会按
+REM     is_target_stock 把指数过滤掉，并可能撞上同码个股（历史污染事故）。
+set "STEP=(1.5) build_index_daily tdx"
+%PY% tools\build_index_daily.py --source tdx 2>&1
+if errorlevel 1 goto :SYNC_FAIL
+
 REM (2) 券商端没有新数据时，用 AKShare 在线补；取数基准=库内最新日（日历无关，周末自然空集）
 REM     --skip-closed：周六/周日直接跳过，省掉 5000+ 只的空转 HTTP 请求
 set "STEP=(2) data.sync akshare"

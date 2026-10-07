@@ -56,6 +56,7 @@ _STEP_SIGNATURES = (
     "tools\\preflight_db.py",
     "tools\\check_db_integrity.py",
     "-m data.sync --source tdx",
+    "tools\\build_index_daily.py",
     "-m data.sync --source akshare",
     "tools\\refresh_qfq.py",
     "tools\\sync_fund_flow_snapshot.py",
@@ -260,6 +261,56 @@ def test_nonblocking_exemption_table_is_load_bearing():
 
     # 还原后必须重新合规
     assert check_sync_daily_text(text) == []
+
+
+# ─────────────────── (a3) (1.5) index_daily 步：顺序 + fail-fast 承重 ───────────────────
+
+INDEX_DAILY_SIG = "tools\\build_index_daily.py"
+
+
+def test_index_daily_step_exists_after_tdx_and_before_akshare():
+    """(1.5) 指数日线离线补齐步必须存在，且**顺序**为 (1) data.sync tdx 之后、
+    (2) data.sync akshare 之前；该步 fail-fast，且其守卫**承重**。
+
+    顺序不是审美：index_daily 的 .day 与个股 .day 同源、由通达信客户端一起更新，
+    故必须排在 (1) 之后；排在 (2)（联网兜底）之前，保证「本地已有就先离线补齐」。
+
+    证伪力：把该步的下一行守卫改成 REM → check_sync_daily_text 必须点名报红；
+    若有人把该签名从 _STEP_SIGNATURES 删掉，本用例的 `in _STEP_SIGNATURES` 断言
+    会失败 —— 保证新签名真正承重，而非橡皮图章。
+    """
+    text = SYNC_BAT.read_bytes().decode("gbk")
+    assert INDEX_DAILY_SIG in text, "sync_daily.bat 缺少 (1.5) 指数日线补齐步"
+    assert INDEX_DAILY_SIG in _STEP_SIGNATURES, \
+        "(1.5) 步未登记进 _STEP_SIGNATURES，守卫不承重"
+    assert check_sync_daily_text(text) == []
+
+    # 顺序：tdx < index < akshare
+    i_tdx = text.index("-m data.sync --source tdx")
+    i_idx = text.index(INDEX_DAILY_SIG)
+    i_ak = text.index("-m data.sync --source akshare")
+    assert i_tdx < i_idx < i_ak, \
+        f"指数日线步顺序错：tdx={i_tdx} index={i_idx} akshare={i_ak}"
+
+    # 该步必须是 fail-fast（不得进非阻断豁免表）
+    assert INDEX_DAILY_SIG not in _NON_BLOCKING_STEPS
+
+    # 定点证伪：只把该步《下一行》守卫改成 REM → 必须点名报红
+    lines = text.split("\n")
+    idxs = [i for i, ln in enumerate(lines)
+            if ln.lstrip().startswith("%PY%")
+            and INDEX_DAILY_SIG in ln
+            and not ln.lstrip().upper().startswith("REM")]
+    assert idxs, "未找到指数日线执行步，定点证伪模式失效"
+    i = idxs[0]
+    assert i + 1 < len(lines), "指数日线步之后没有守卫行"
+    assert lines[i + 1].rstrip("\r") == _FASTFAIL_LINE, \
+        f"指数日线步的下一行不是守卫行，实为 {lines[i + 1]!r}"
+
+    broken_lines = list(lines)
+    broken_lines[i + 1] = "REM guard removed"
+    probs = check_sync_daily_text("\n".join(broken_lines))
+    assert any(INDEX_DAILY_SIG in p for p in probs), probs
 
 
 # ─────────────────────── (b)/(c) 真实 gen_daily_orders.main() harness ───────────────────────
