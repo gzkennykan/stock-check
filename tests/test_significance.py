@@ -30,6 +30,10 @@
     → ``test_significance_card_renders_all_points_with_theme_tokens`` 变红。
     该例是**唯一**真正走渲染路径的守卫：其余源码级断言只证明「代码里出现了这些
     名字」，证不到「渲染出来确实是那三段话 + 主题色」。
+* 在裁定卡之前插入 ``return`` / ``st.stop()``（卡片运行时不可见）
+    → ``test_no_early_exit_before_significance_card`` 变红。
+    ⚠️ 该例是**独立验证者实测出缺口后补的**：在此之前 4 条守卫对
+    「卡前 ``if True: return``」**全绿** —— 字符串下标断言够不着运行时可达性。
 
 残留清理守卫（2026-10-07 第二轮）—— 把上一轮漏标的裸 z / 错名改坏即变红
 --------------------------------------------------------------------
@@ -350,3 +354,44 @@ def test_significance_card_renders_all_points_with_theme_tokens(monkeypatch):
         assert p in body, f"要点被漏渲：{p}"
     assert WARN in body                           # tone="warn" 的色来自 theme token
     assert "决策口径裁定" in body                  # 默认标题
+
+
+@pytest.mark.parametrize("rel", [
+    "tabs/tab_signal_validation.py",
+    "tabs/tab_strategy_templates.py",
+])
+def test_no_early_exit_before_significance_card(rel):
+    """证伪点：在卡之前插入 ``return`` / ``st.stop()`` → 变红。
+
+    🔴 为什么必须用 AST：``test_validation_pages_render_significance_card`` 是
+    **纯字符串下标**断言，只比文本先后，完全够不着「函数还没走到卡片就 return 了」
+    这种回归 —— 独立验证者实测：在 ``render()`` 里卡前插一句 ``if True: return``，
+    当时 4 条守卫**全绿**。
+
+    此处取 ``render()`` 的**顶层语句序列**，断言卡片调用之前不存在任何
+    ``Return`` / ``Raise`` / ``st.stop()``（任一都会让卡片在某些路径下永不渲染）。
+    用 ``ast.walk`` 递归，故嵌套在 ``if`` 里的 ``return`` 同样能被抓到。
+    """
+    import ast
+
+    tree = ast.parse(_read(rel))
+    fn = next((n for n in tree.body
+               if isinstance(n, ast.FunctionDef) and n.name == "render"), None)
+    assert fn is not None, f"{rel}: 未找到 render()"
+
+    def _is_card_call(node) -> bool:
+        return (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "significance_card")
+
+    idx = next((i for i, s in enumerate(fn.body) if _is_card_call(s)), None)
+    assert idx is not None, f"{rel}: render() 顶层未调用 significance_card()"
+
+    for stmt in fn.body[:idx]:
+        for sub in ast.walk(stmt):
+            assert not isinstance(sub, (ast.Return, ast.Raise)), (
+                f"{rel}: 裁定卡之前存在 {type(sub).__name__} → 卡片可能不可见")
+            assert not (isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "stop"), (
+                f"{rel}: 裁定卡之前存在 st.stop() → 卡片可能不可见")
