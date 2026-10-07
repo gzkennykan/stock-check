@@ -917,6 +917,48 @@ def get_signal_records(source: str = None, start: str = None, end: str = None) -
 
 # ────────────────────────── 资金流向快照 ──────────────────────────
 
+def _ensure_trade_dates_are_trading_days(conn, trade_dates) -> None:
+    """守卫(a)：校验待写入的每个归属日都落在 ``daily_kline`` 交易日历内。
+
+    资金流快照的归属日与日线同源，**只允许真实交易日**。任何落在非交易日
+    （周末 / 节假日，或 wall-clock 兜底产生的日期）的归属日都说明上游判定失效，
+    必须**响亮失败**而非静默写入脏数据。
+
+    响度要求（本函数灵魂）：
+      * ``daily_kline`` 表不存在 → ``ValueError``（配置错误不能静默放行）；
+      * 任一日期的 ``SELECT 1 FROM daily_kline WHERE trade_date = ?`` 查不到 →
+        ``ValueError``，消息中**点名具体日期**。
+      * **不做**「日历为空就放行」的宽容分支（那等于把洞留着）。
+
+    :param conn: 已打开的 DuckDB 连接（与写入同一条）。
+    :param trade_dates: 待写入归属日序列（``str`` / ``datetime.date`` 皆可）。
+    :raises ValueError: 日历表缺失，或存在非交易日归属日。
+    """
+    table = conn.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema='main' AND table_name='daily_kline'").fetchone()
+    if not table:
+        raise ValueError(
+            "无法校验资金流快照归属日：daily_kline 交易日历表不存在（配置错误，拒绝写入）")
+
+    normalized = []
+    for v in trade_dates:
+        if v is None:
+            raise ValueError("资金流快照归属日存在空值（trade_date 不得为空），拒绝写入")
+        s = str(v).strip()[:10]
+        if s not in normalized:
+            normalized.append(s)
+
+    bad = [d for d in sorted(normalized)
+           if conn.execute(
+               "SELECT 1 FROM daily_kline WHERE trade_date = ? LIMIT 1", [d]
+           ).fetchone() is None]
+    if bad:
+        raise ValueError(
+            "资金流快照归属日必须是真实交易日（须在 daily_kline 日历内），"
+            f"以下日期不在日历中（非交易日 / 不在 daily_kline 日历内）：{', '.join(bad)}")
+
+
 def insert_fund_flow_snapshot(df: pd.DataFrame, trade_date: str = None) -> int:
     """将每日资金流向快照写入 fund_flow_daily 表（upsert）。"""
     if df is None or df.empty:
@@ -943,20 +985,27 @@ def insert_fund_flow_snapshot(df: pd.DataFrame, trade_date: str = None) -> int:
         w = w[needed]
         w["updated_at"] = datetime.now()
 
-        conn.execute("BEGIN")
-        conn.execute("""
-            INSERT OR REPLACE INTO fund_flow_daily
-                (symbol, trade_date, price, pct_change, turnover_rate,
-                 capital_inflow, capital_outflow, main_net, turnover, updated_at)
-            SELECT symbol, trade_date::DATE, price, pct_change, turnover_rate,
-                   capital_inflow, capital_outflow, main_net, turnover, updated_at
-            FROM w
-        """)
-        conn.execute("COMMIT")
-        return len(w)
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+        # 🔴 守卫(a)：归属日必须是真实交易日 —— 在此拦下所有非交易日（含 wall-clock 兜底）。
+        _ensure_trade_dates_are_trading_days(conn, w["trade_date"])
+
+        began = False
+        try:
+            conn.execute("BEGIN")
+            began = True
+            conn.execute("""
+                INSERT OR REPLACE INTO fund_flow_daily
+                    (symbol, trade_date, price, pct_change, turnover_rate,
+                     capital_inflow, capital_outflow, main_net, turnover, updated_at)
+                SELECT symbol, trade_date::DATE, price, pct_change, turnover_rate,
+                       capital_inflow, capital_outflow, main_net, turnover, updated_at
+                FROM w
+            """)
+            conn.execute("COMMIT")
+            return len(w)
+        except Exception:
+            if began:                   # 未开启事务（如校验前抛错）时不得回滚，否则掩盖真实异常
+                conn.execute("ROLLBACK")
+            raise
     finally:
         conn.close()
 

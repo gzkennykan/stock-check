@@ -8,8 +8,9 @@
     **收盘后也刷不回来**。
 
 新实现把「是否应写入」「归属日取哪天」抽成纯函数 :func:`decide_snapshot_write`，
-本文件只测这个纯函数（不碰库、不联网）。集成行为（覆盖写入）由
-``insert_fund_flow_snapshot`` 的 ``INSERT OR REPLACE`` 保证，本仓已有守卫。
+本文件主测这个纯函数；另补一个 ``force`` 无基准日的守卫用例（同样不碰库、不联网：
+``get_latest_trading_date`` 被钉成 ``None``，抓取/写入换成会抛错的哨兵）。集成行为
+（覆盖写入）由 ``insert_fund_flow_snapshot`` 的 ``INSERT OR REPLACE`` 保证，本仓已有守卫。
 
 🔴 证伪力映射（把被测实现改坏，下列断言必变红）
 ------------------------------------------------
@@ -36,6 +37,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from data.fund_flow import decide_snapshot_write
+import data.fund_flow as ff
 
 
 def test_close_writes_when_base_is_today():
@@ -80,3 +82,25 @@ def test_future_base_does_not_write():
 def test_decision_matrix(base, today, expected):
     """判定矩阵（边界三态）：相等写、早于不写、晚于不写。"""
     assert decide_snapshot_write(base, today)[0] is expected
+
+
+def test_force_without_base_date_skips(monkeypatch):
+    """B3 守卫：``force=True`` 且库内**无交易日基准** → 不写库、status=skipped。
+
+    ``force`` 是「强制重算」逃生口，但**不能**在 daily_kline 为空时凭空用 wall-clock
+    造归属日（那正是非交易日脏数据的来源）。本用例把 ``get_latest_trading_date`` 钉成
+    ``None``、并把抓取/写入都换成会抛错的哨兵——若实现退化回 ``target_date = today``，
+    就会走到抓取/写入而触发哨兵 AssertionError，断言必红。
+    """
+    monkeypatch.setattr(ff, "get_latest_trading_date", lambda: None)
+
+    def _boom(*_a, **_k):
+        raise AssertionError("force 且无基准日时不得抓取或写库")
+
+    monkeypatch.setattr(ff, "_fetch_daily_ranking_from_10jqka", _boom)
+    monkeypatch.setattr(ff, "insert_fund_flow_snapshot", _boom)
+
+    result = ff.sync_fund_flow_snapshot(force=True)
+    assert result["status"] == "skipped"
+    assert result["count"] == 0
+    assert "force" in result["message"] or "基准" in result["message"]

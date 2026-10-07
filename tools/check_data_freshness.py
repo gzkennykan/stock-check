@@ -26,7 +26,8 @@
 退出码
 ------
 * ``0`` —— 全部在阈内。
-* ``4`` —— 需要人工关注：有 ``daily`` 类表超期；**或**库无法只读打开（被应用独占 / 缺失）。
+* ``4`` —— 需要人工关注：有 ``daily`` 类表超期；**或** ``fund_flow_daily`` 存在落在
+  ``daily_kline`` 交易日历之外（非交易日）的行；**或**库无法只读打开（被应用独占 / 缺失）。
   （不使用 1/2/3：``tools/check_db_integrity.py`` 已占用 0/2/3。本工具与 ``sync_daily.bat``
   的 fail-fast **无关**，不要接进去。）
 
@@ -317,6 +318,37 @@ def load_trading_days(con):
     return [r[0] for r in rows if isinstance(r[0], date)]
 
 
+def find_off_calendar_dates(con, table: str = "fund_flow_daily"):
+    """找出 ``table`` 中**落在非交易日**的日期（即不在 ``daily_kline`` 日历内的日期）。
+
+    🔴 与新鲜度基准日同源：交易日历**只**取自库内 ``daily_kline``（:func:`load_trading_days`），
+    **不使用** ``date.today()`` / wall-clock —— 否则假期会误判。本函数是「快照被写到周末 /
+    节假日」这类脏数据的**只读哨兵**：它不修复、不删除，只如实报出「哪些日期不该存在」。
+
+    :param con: 已打开的 DuckDB 连接（只读即可）。
+    :param table: 待检表名（须有 ``trade_date`` 列）。
+    :return: ``[(datetime.date, row_count), ...]``，按日期升序；表不存在 / 无数据 / 日历为空 → ``[]``。
+    """
+    trading_days = load_trading_days(con)
+    if not trading_days:
+        # 没有任何日历基准 → 无法判定「非交易日」，宁可空报也不误杀全部日期。
+        return []
+    calendar = set(trading_days)
+    try:
+        rows = con.execute(
+            f'SELECT trade_date, COUNT(*) FROM "{table}" '
+            "WHERE trade_date IS NOT NULL "
+            "GROUP BY trade_date ORDER BY trade_date").fetchall()
+    except Exception:  # noqa: BLE001 - 表/列缺失时按「无脏数据」处理
+        return []
+    off = []
+    for value, count in rows:
+        day = parse_date_value(value)
+        if day is not None and day not in calendar:
+            off.append((day, int(count)))
+    return off
+
+
 def _read_last(con, spec):
     """读取某表 ``spec.date_col`` 的 max 值；表/列不存在返回 ``None``。"""
     try:
@@ -369,6 +401,8 @@ def inspect_db(db_path):
             else:
                 row = _build_row(spec, _read_last(con, spec), trading_days)
             raw_rows.append(row)
+        # 只读哨兵：fund_flow_daily 是否被写入了非交易日（不在 daily_kline 日历内的日期）。
+        off_calendar = find_off_calendar_dates(con)
     finally:
         con.close()
 
@@ -376,6 +410,8 @@ def inspect_db(db_path):
     rows = evaluate_freshness(raw_rows)
     violations = collect_violations(rows)
     exit_code = evaluate_exit_code(rows)
+    if off_calendar:                    # 非交易日脏数据 → 同样需人工关注（沿用 EXIT_STALE=4）
+        exit_code = EXIT_STALE
     return {
         "db": str(db_path),
         "checked_at": datetime.now().isoformat(timespec="seconds"),
@@ -386,10 +422,12 @@ def inspect_db(db_path):
         "rows": rows,
         "violations": [{"table": v["table"], "lag": v["lag"], "max_lag": v["max_lag"]}
                        for v in violations],
+        "off_calendar": [{"date": d.isoformat(), "rows": n} for d, n in off_calendar],
         "exit_code": exit_code,
         "summary": {
             "n_tables": len(rows),
             "n_violations": len(violations),
+            "n_off_calendar": len(off_calendar),
             "n_ok": sum(1 for r in rows if r["status"] == "ok"),
             "n_info": sum(1 for r in rows if r["status"] == "info"),
             "n_no_data": sum(1 for r in rows if r["status"] == "no_data"),
@@ -438,13 +476,21 @@ def print_report(report):
     s = report["summary"]
     print(f"  汇总：共 {s['n_tables']} 表；正常 {s['n_ok']}，超期 {s['n_violations']}，"
           f"仅展示 {s['n_info']}")
-    if report["violations"]:
-        print("  ⚠️ 超期表（daily 类）：")
-        for v in report["violations"]:
-            print(f"     - {v['table']}: lag={v['lag']} > 阈值 {v['max_lag']}")
+    off = report.get("off_calendar") or []
+    if off:
+        total_rows = sum(o["rows"] for o in off)
+        print(f"  ⛔ 非交易日脏数据（fund_flow_daily 落在 daily_kline 日历外）："
+              f"{len(off)} 个日期，合计 {total_rows} 行")
+        for o in off:
+            print(f"     - {o['date']}: {o['rows']} 行（该日不在交易日历内）")
+    if report["violations"] or off:
+        if report["violations"]:
+            print("  ⚠️ 超期表（daily 类）：")
+            for v in report["violations"]:
+                print(f"     - {v['table']}: lag={v['lag']} > 阈值 {v['max_lag']}")
         print(f"  结论：退出码 {report['exit_code']}（需要人工关注）")
     else:
-        print("  结论：全部 daily 表在阈内。退出码 0（健康）")
+        print("  结论：全部 daily 表在阈内，且无落在非交易日的行。退出码 0（健康）")
 
 
 # ─────────────────────────── CLI ───────────────────────────

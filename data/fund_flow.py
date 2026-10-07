@@ -122,7 +122,8 @@ def sync_fund_flow_snapshot(force: bool = False) -> dict:
     3. ``force`` 语义：本函数**不再**用 force 绕过日期判定（那会让 wall-clock 脏数据回来）。
        ``force`` 仅影响「是否抓取」——保留其为**强制重算**开关：即便当前正处盘中/非交易日
        判定为 skip，传 ``force=True`` 也会抓取并按归属日覆盖写入；这是给运维在**确知已收盘**
-       时手动补数据的逃生口，默认 ``False``（安全）。
+       时手动补数据的逃生口，默认 ``False``（安全）。但 ``force`` **不能**在库内无交易日基准
+       （``base_date is None``，daily_kline 为空）时凭空造出归属日：此时一律不写、返回 skipped。
 
     返回: {"status": "ok", "count": N, "date": "...", "message": ""}
           status ∈ {"ok", "skipped", "error"}；ok 时 message 区分「新增/覆盖」。
@@ -135,10 +136,16 @@ def sync_fund_flow_snapshot(force: bool = False) -> dict:
         return {"status": "skipped", "count": 0, "date": base_date or "",
                 "message": reason}
 
-    # 归属日：优先库内最新交易日；force 且无基准日时退化为今日（显式逃生口，非静默）。
-    target_date = base_date or today
-    if force and base_date is None:
-        reason = (f"force=True 且库内无基准日，退化为按今日({today})写入（显式强制，非静默）")
+    # 🔴 守卫(c)：force 不得凭空造归属日。库内无交易日基准（daily_kline 为空）时，
+    # ``today`` 是 wall-clock，可能是周末/节假日；用它当归属日正是本次要治的病，
+    # 故此时**不写库**、返回 skipped（与 decide_snapshot_write 的 base_date is None 分支同源）。
+    if base_date is None:
+        return {"status": "skipped", "count": 0, "date": "",
+                "message": "force=True 但库内无交易日基准（daily_kline 为空），"
+                           "无法凭空造出归属日，跳过"}
+
+    # 归属日 = 库内最新交易日（base_date 此处必非空；force 仅影响「是否抓取」，不改变归属日口径）。
+    target_date = base_date
 
     # 该归属日是否已有数据 —— 仅用于区分「新增」与「覆盖」，不用于 skip。
     existing = get_fund_flow_latest_date()
