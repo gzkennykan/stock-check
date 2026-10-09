@@ -2,9 +2,10 @@
 
 背景
 ----
-本库 21 张表**全部非空**，但其中一批是「一次性回填、无常驻更新链路」，
-正在**静默变旧**（实测：``northbound_flow`` 停更 38 个交易日、``stock_news`` 7 个、
-``margin_data`` 3 个）。对量化系统而言，「看着有数据、其实过期」比空表更危险。
+本库 23 张业务表（含交易台账 ``trade_ledger`` 与一次性回填的 ``fund_flow_daily_em``），
+其中一批是「一次性回填、无常驻更新链路」，正在**静默变旧**（实测：``northbound_flow``
+停更 38 个交易日、``stock_news`` 7 个、``margin_data`` 3 个）。对量化系统而言，
+「看着有数据、其实过期」比空表更危险。
 本工具做一次**能长期跑**的巡检：对每张表报「最新业务日期 / 滞后(交易日) / 阈值 / 状态」。
 
 🔴 核心设计（本任务的灵魂）：基准日取「库内最新交易日」，**绝不用 `date.today()`**
@@ -35,7 +36,7 @@
 
 用法
 ----
-    python tools/check_data_freshness.py            # 21 张表巡检（人读表）
+    python tools/check_data_freshness.py            # 23 张表巡检（人读表）
     python tools/check_data_freshness.py --list     # 同上（显式）
     python tools/check_data_freshness.py --json     # 机器可读完整结果
     python tools/check_data_freshness.py --db path.duckdb   # 体检指定库
@@ -134,6 +135,11 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
     TableSpec("stock_info", "updated_at", CATEGORY_STATIC, None,
               "股票基本信息（listed_date 是上市日，判不了新鲜度）"),
     TableSpec("watchlist", "added_at", CATEGORY_STATIC, None, "用户自选（用户数据，不判）"),
+    TableSpec("trade_ledger", "trade_date", CATEGORY_STATIC, None,
+              "交易台账（用户纸面/实盘数据，类比 watchlist）。日期列取 trade_date（实际成交日 = "
+              "台账最新真实事件）：每日链路 (6) 跑 gen_daily_orders.py **不带 --commit**，只自动结算"
+              "上一批 PENDING（写 trade_date）；新计划须人工 --commit 才落库（写 plan_date）→ "
+              "更新由用户交易活动驱动，停更≠系统故障，故归 static 只展示不报警"),
     # ── event（只展示不报警） ──
     TableSpec("xdxr_event", "ex_date", CATEGORY_EVENT, None,
               "除权除息事件：ex_date 为（含未来的）除权日，用 max 判新鲜度会完全错；"
@@ -143,6 +149,11 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
     # ── internal（只展示不报警） ──
     TableSpec("qfq_state", "updated_at", CATEGORY_INTERNAL, None, "前复权水位线（内部状态），只报不判"),
     TableSpec("qfq_backfill_log", "done_at", CATEGORY_INTERNAL, None, "前复权回填日志（内部），只报不判"),
+    TableSpec("fund_flow_daily_em", "trade_date", CATEGORY_INTERNAL, None,
+              "东财一次性回填源（tools/backfill_fund_flow_em.py 需人工手动跑）：无常驻更新链路，"
+              "0 行属常态（当前 0 行），且未进任何因子链路（data/factors.py 零引用）→ 陈旧/为空"
+              "不影响正确性（类比 ml_factor_cache）。归 internal 只展示不报警 —— 若归 daily，"
+              "0 行会恒判 no_data → violation，把退出码永久钉在 4（狼来了会让真告警失敏）"),
 )
 
 
@@ -526,7 +537,7 @@ def _fmt(value):
 
 
 def print_report(report):
-    """打印人读表（21 张表的 表名 / 日期列 / 最新值 / lag / 阈值 / 状态）。"""
+    """打印人读表（23 张表的 表名 / 日期列 / 最新值 / lag / 阈值 / 状态）。"""
     print("=== 数据新鲜度巡检（基准日 = 库内最新交易日）===")
     print(f"  数据库     : {report['db']}")
     print(f"  巡检时间   : {report['checked_at']}")

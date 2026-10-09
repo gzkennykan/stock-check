@@ -1,0 +1,363 @@
+"""一次性串行刷新「只靠人手点 UI 页面才更新」的市场附件表（每日链路调用）。
+
+问题背景
+--------
+下列 5 张表的**唯一刷新入口**是「用户手动打开某个 UI 页面」：没人点就永远不更新。
+实测（基准 = 库内最新交易日 2026-10-09）库内最新值：
+
+    northbound_flow  2026-08-06     margin_data  2026-09-24
+    lhb_daily        2026-09-30     industry_spot 2026-09-28
+    stock_news       2026-09-18
+
+而上游数据源全部活着。本工具把「点 UI 才更新」变成「命令行一次性串行刷新」，
+供 ``sync_daily.bat`` 以**非阻断**方式调用。
+
+设计要点
+--------
+* **串行**刷新，**每项独立 try/except**：某一项失败不中断其余项。
+* 每项完成后打印一行：``表名 | pre=<MAX> | post=<MAX> | written=<n|n/a> | <s>s | OK|SKIP|FAIL(原因)``。
+* ``--only`` 只跑指定项；``--dry-run`` 只取数不写库；``--db`` 覆盖 ``data.database.DB_PATH``。
+* 🔴 一切 DataFrame 操作**按列名**，绝不按位置/序号（仓库守卫 ``tests/test_no_positional_insert.py``）。
+* 🔴 幂等：底层 ``insert_*`` 均为「去重追加 / upsert」，同一天重复跑不产生重复行。
+* 🔴 退出码：全部成功（含合法 skip）→ ``0``；任一项失败 → ``4``（语义 =「需人工关注」）。
+
+非交易日行为
+------------
+参照 ``data/fund_flow.py::decide_snapshot_write`` 的范式：**归属日 = 库内最新交易日**
+（``daily_kline.MAX(trade_date)``），不是 wall-clock。
+
+* ``lhb_daily`` / ``industry_spot`` 的日期**由 wall-clock 决定**（``lhb._today_str()`` /
+  ``industry.fetch_industry_spot`` 的 ``date.today()``）→ 非交易日跑会写出「非交易日快照」。
+  故本工具对这两项加守卫：``date.today() != base_date`` 时 **不调用、直接 skip**（不算失败）。
+* ``northbound_flow`` / ``margin_data`` / ``stock_news`` 的日期来自数据源（真实交易日）→ 无此风险。
+* 若某项跑完「一行没写、MAX 日期也没前进」→ 记为 ``SKIP``（理由「无新数据」），不算失败。
+
+为什么 dry-run 真的不写一行
+---------------------------
+5 个 fetcher 都在**函数体内** ``from data.database import insert_xxx``，因此在
+``data.database`` 模块属性上替换 ``insert_*`` 即可被 fetcher 读到。``--dry-run`` 时把
+6 个 ``insert_*`` 换成不落库的记录桩（并返回 0）；真实模式下换成「调用原函数 + 记录返回行数」
+的包装器，从而顺带拿到「本次写入行数」。
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+EXIT_OK = 0        # 全部成功（含合法 skip）
+EXIT_USAGE = 2     # 参数错误（未知 --only / --db 不存在）
+EXIT_FAILED = 4    # 有任一项失败（= 需人工关注）
+
+# 会被包装/计数的写库函数（fetcher 在函数体内按名 import，故替换模块属性即可生效）。
+_INSERT_FNS = (
+    "insert_northbound_flow",
+    "insert_margin_data",
+    "insert_lhb_daily",
+    "insert_industry_spot",
+    "insert_stock_news",
+    "insert_industry_stocks",
+)
+
+
+# ────────────────────────── 每项的 fetch 动作 ──────────────────────────
+# 这些函数在**调用时**才解析 ``data.<mod>`` 的属性，保证测试可 monkeypatch。
+
+def _run_northbound(base_date: str | None, today: str) -> object:
+    import data.northbound as m
+    return m.fetch_northbound_flow(force_refresh=True)
+
+
+def _run_margin(base_date: str | None, today: str) -> object:
+    import data.margin as m
+    return m.get_margin_market(force_refresh=True)
+
+
+def _run_lhb(base_date: str | None, today: str) -> object:
+    import data.lhb as m
+    return m.get_lhb_daily(force_refresh=True)
+
+
+def _run_industry_spot(base_date: str | None, today: str) -> object:
+    import data.industry as m
+    return m.fetch_industry_spot()
+
+
+def _run_stock_news(base_date: str | None, today: str) -> object:
+    import data.sentiment as m
+    out = []
+    for sym in _news_symbols():
+        out.append(m.fetch_stock_news(sym))
+    return out
+
+
+@dataclass(frozen=True)
+class RefreshItem:
+    """一个刷新项。"""
+    key: str                                   # 规范短名（报告用）
+    table: str                                 # DB 表名
+    date_col: str                              # 日期列名
+    insert_names: tuple[str, ...]              # 该项会用到的 insert_* 名
+    runner: Callable[[str | None, str], object]
+    requires_trading_day: bool = False         # True → today != base_date 时 skip
+    aliases: tuple[str, ...] = field(default=())
+
+
+ITEMS: tuple[RefreshItem, ...] = (
+    RefreshItem("northbound", "northbound_flow", "trade_date",
+                ("insert_northbound_flow",), _run_northbound,
+                aliases=("northbound_flow",)),
+    RefreshItem("margin", "margin_data", "trade_date",
+                ("insert_margin_data",), _run_margin,
+                aliases=("margin_data",)),
+    RefreshItem("lhb", "lhb_daily", "trade_date",
+                ("insert_lhb_daily",), _run_lhb,
+                requires_trading_day=True, aliases=("lhb_daily",)),
+    RefreshItem("industry", "industry_spot", "snapshot_date",
+                ("insert_industry_spot",), _run_industry_spot,
+                requires_trading_day=True, aliases=("industry_spot",)),
+    RefreshItem("news", "stock_news", "pub_date",
+                ("insert_stock_news",), _run_stock_news,
+                aliases=("stock_news",)),
+)
+
+
+def _item_lookup() -> dict[str, RefreshItem]:
+    out: dict[str, RefreshItem] = {}
+    for it in ITEMS:
+        out[it.key] = it
+        for a in it.aliases:
+            out[a] = it
+    return out
+
+
+# ────────────────────────── 写库桩 / 计数包装 ──────────────────────────
+
+def install_insert_recorders(dry_run: bool) -> dict[str, list]:
+    """把 ``data.database`` 的 6 个 ``insert_*`` 换成包装器，返回 ``{名字: [返回行数...]}``。
+
+    * ``dry_run=True``：包装器**不调用原函数**、返回 0，只在记录里追加 ``None``（表示未写）。
+    * ``dry_run=False``：调用原函数并记录其返回行数。
+
+    幂等：包装器带 ``_sync_extras_original`` 指回其未包装的原函数；重复调用会先「拆包」
+    再包装（避免同一进程内二次 install 时套娃导致 dry-run 开关错乱）。
+    🔴 必须在**任何 fetch 之前**调用。
+    """
+    import data.database as dbmod
+
+    records: dict[str, dict] = {n: {"counts": [], "errors": []} for n in _INSERT_FNS}
+    for name in _INSERT_FNS:
+        # 拆包：若当前已是本工具的包装器，取其原函数，避免二次 install 套娃。
+        original = getattr(getattr(dbmod, name), "_sync_extras_original", getattr(dbmod, name))
+
+        def _make(_name=name, _original=original):
+            def _wrapper(*args, **kwargs):
+                if dry_run:
+                    return 0
+                try:
+                    n = _original(*args, **kwargs)
+                except Exception as exc:
+                    # 🔴 记录异常后再原样抛出：fetcher 往往自己 try/except 吞掉写库失败
+                    # （如 data/lhb.py 的 insert_lhb_daily 泄漏主键冲突），此处留痕以便判 FAIL。
+                    records[_name]["errors"].append(repr(exc)[:300])
+                    raise
+                try:
+                    records[_name]["counts"].append(int(n))
+                except (TypeError, ValueError):
+                    records[_name]["counts"].append(0)
+                return n
+            _wrapper._sync_extras_original = _original
+            return _wrapper
+
+        setattr(dbmod, name, _make())
+    return records
+
+
+def _written_count(records: dict[str, dict], names: tuple[str, ...], dry_run: bool):
+    """本次该项写入的行数；dry-run 或取不到 → ``None``（报告为 n/a）。"""
+    if dry_run:
+        return None
+    vals = [v for n in names for v in records.get(n, {}).get("counts", []) if v is not None]
+    return sum(vals) if vals else 0
+
+
+def _insert_errors(records: dict[str, dict], names: tuple[str, ...]) -> list[str]:
+    """本次该项中**被 fetcher 吞掉的写库异常**（如主键冲突），用于判 FAIL 而非 SKIP。"""
+    return [e for n in names for e in records.get(n, {}).get("errors", [])]
+
+
+# ────────────────────────── DB 覆盖与探针 ──────────────────────────
+
+def apply_db_override(db_path: str | None) -> None:
+    """在**首次连接之前**把 ``data.database.DB_PATH`` 覆盖为 ``--db`` 指定的库。
+
+    ``get_connection()`` 是进程级单例且引用模块全局 ``DB_PATH`` → 先改全局再连接即生效。
+    覆盖后断言属性确实已变（防「以为覆盖了其实没生效」）。
+    """
+    if not db_path:
+        return
+    import data.database as dbmod
+
+    p = Path(db_path)
+    if not p.exists():
+        raise ValueError(f"--db 指定的数据库不存在: {p}")
+    dbmod.DB_PATH = p
+    assert str(dbmod.DB_PATH) == str(p), "DB_PATH 覆盖失败"
+    dbmod.invalidate_cache()   # 清掉可能已缓存的 base_date 等
+
+
+def _get_base_date() -> str | None:
+    """库内最新交易日（``daily_kline.MAX(trade_date)``）。"""
+    import data.database as dbmod
+    return dbmod.get_latest_trading_date()
+
+
+def _db_probe(table: str, date_col: str) -> tuple[int, str | None]:
+    """返回 ``(行数, MAX(日期列))``；表不存在 / 查询失败 → ``(0, None)``。"""
+    import data.database as dbmod
+    conn = dbmod.get_connection(read_only=True)
+    try:
+        if not dbmod._table_exists(conn, table):
+            return 0, None
+        row = conn.execute(f"SELECT COUNT(*), MAX({date_col}) FROM {table}").fetchone()
+        if not row:
+            return 0, None
+        n = int(row[0]) if row[0] is not None else 0
+        mx = str(row[1]) if row[1] is not None else None
+        return n, mx
+    except Exception:
+        return 0, None
+
+
+def _news_symbols() -> list[str]:
+    """``stock_news`` 表里已有新闻的股票代码（刷新的目标集合，有界）。"""
+    import data.database as dbmod
+    conn = dbmod.get_connection(read_only=True)
+    try:
+        if not dbmod._table_exists(conn, "stock_news"):
+            return []
+        rows = conn.execute("SELECT DISTINCT symbol FROM stock_news").fetchall()
+        return sorted({str(r[0]).strip() for r in rows if r and r[0] is not None})
+    except Exception:
+        return []
+
+
+# ────────────────────────── 主流程 ──────────────────────────
+
+def _one_line(key: str, pre, post, written, secs: float, status: str, reason: str) -> str:
+    w = "n/a" if written is None else str(written)
+    tail = f"{status}" + (f": {reason}" if reason else "")
+    return f"{key} | pre={pre} | post={post} | written={w} | {secs:.2f}s | {tail}"
+
+
+def run(selected: list[RefreshItem], dry_run: bool, db_path: str | None) -> int:
+    """串行刷新 ``selected``；返回退出码（0 成功 / 4 有失败）。"""
+    apply_db_override(db_path)          # 🔴 必须早于任何连接
+    base_date = _get_base_date()
+    today = date.today().isoformat()
+
+    print(f"[sync_market_extras] base_date={base_date} today={today} "
+          f"dry_run={dry_run} items={[it.key for it in selected]}")
+
+    records = install_insert_recorders(dry_run)
+
+    failed: list[str] = []
+    for it in selected:
+        pre_n, pre_max = _db_probe(it.table, it.date_col)
+        t0 = time.perf_counter()
+        written = None
+        post_n, post_max = pre_n, pre_max
+        status, reason = "OK", ""
+        try:
+            if it.requires_trading_day and (base_date is None or today != base_date):
+                status = "SKIP"
+                reason = (f"非交易日或无基准日（base_date={base_date} today={today}）；"
+                          f"该项日期取自 wall-clock，跳过以避开非交易日快照")
+            else:
+                it.runner(base_date, today)
+                post_n, post_max = _db_probe(it.table, it.date_col)
+                written = _written_count(records, it.insert_names, dry_run)
+                swallowed = _insert_errors(records, it.insert_names)
+                if dry_run:
+                    status, reason = "OK", "dry-run 未写库"
+                elif swallowed:
+                    # 写库失败被 fetcher 吞掉（如主键冲突）→ 判 FAIL，绝不谎报 SKIP。
+                    status = "FAIL"
+                    reason = "写库失败（被 fetcher 吞掉）: " + " | ".join(swallowed)
+                elif written == 0 and post_max == pre_max and post_n == pre_n:
+                    status, reason = "SKIP", "无新数据（MAX 与行数均未变）"
+                else:
+                    status, reason = "OK", ""
+        except Exception as exc:                     # 单项失败不中断其余项
+            status = "FAIL"
+            reason = repr(exc)[:300]
+            # 失败后仍重探一次（_db_probe 内部已兜底，不会抛）——
+            # 若写入部分成功也可如实反映 post 状态。
+            post_n, post_max = _db_probe(it.table, it.date_col)
+
+        if status == "FAIL" and it.key not in failed:
+            failed.append(it.key)
+        secs = time.perf_counter() - t0
+        print(_one_line(it.key, pre_max, post_max, written, secs, status, reason))
+
+    if failed:
+        print(f"[sync_market_extras] FAILED items: {', '.join(failed)}")
+        return EXIT_FAILED
+    print("[sync_market_extras] all items OK (skips are normal)")
+    return EXIT_OK
+
+
+def _parse_only(values: list[str]) -> list[str]:
+    keys: list[str] = []
+    for v in values:
+        for part in str(v).split(","):
+            part = part.strip()
+            if part:
+                keys.append(part)
+    return keys
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sync_market_extras",
+        description="串行刷新只靠 UI 点击才更新的市场附件表（northbound/margin/lhb/industry_spot/stock_news）",
+    )
+    parser.add_argument("--only", action="append", default=[],
+                        help="只跑指定项，可多次或逗号分隔：northbound,margin,lhb,industry,news")
+    parser.add_argument("--dry-run", action="store_true", help="只取数不写库")
+    parser.add_argument("--db", default=None, help="覆盖 data.database.DB_PATH（用于副本自测）")
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+
+    lookup = _item_lookup()
+    keys = _parse_only(args.only)
+    if keys:
+        unknown = [k for k in keys if k not in lookup]
+        if unknown:
+            print(f"[sync_market_extras] 未知 --only 项: {unknown}；"
+                  f"可用: {sorted({it.key for it in ITEMS})}")
+            return EXIT_USAGE
+        selected: list[RefreshItem] = []
+        for k in keys:
+            it = lookup[k]
+            if it not in selected:
+                selected.append(it)
+    else:
+        selected = list(ITEMS)
+
+    try:
+        return run(selected, args.dry_run, args.db)
+    except ValueError as exc:                        # --db 不存在等用法错误
+        print(f"[sync_market_extras] 用法错误: {exc}")
+        return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

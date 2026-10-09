@@ -189,6 +189,28 @@ REM     想临时改仓位上限：用 gen_orders.bat --slots N，不要在每日链路里硬编码。
 set "STEP=(6) gen_daily_orders"
 %PY% tools\gen_daily_orders.py 2>&1
 if errorlevel 1 goto :SYNC_FAIL
+REM ============================================================
+REM  The two steps below are deliberately NON-BLOCKING.
+REM ============================================================
+REM (7) 市场附件表刷新：北向 / 两融 / 龙虎榜 / 行业快照 / 个股新闻
+REM     背景：这批表的刷新入口原本只在 UI 页面里（用户手动点开页面才取数），
+REM     没人点就永远不更新 —— 实测 northbound_flow 曾停更 40 个交易日、
+REM     margin_data 5 个、industry_spot 4 个。本步把它们接进每日链路。
+REM     全部是外部 HTTP；失败【不】阻断整条链路，理由同 (3.5)：一次上游
+REM     抽风不应让 (5)(6) 的选股与下单清单全不跑。
+REM     退出码 0 = 全部完成；4 = 有项失败（下行只告警，不跳转）。
+set "STEP=(7) sync_market_extras"
+%PY% tools\sync_market_extras.py 2>&1
+if errorlevel 1 echo [WARN] sync_market_extras had failures (non-fatal, chain continues)
+
+REM (8) 数据新鲜度巡检：把「看着有数据、其实过期」变成日志里看得见的一行
+REM     只读、不写库；基准日取库内最新交易日（与日历无关，长假不误报）。
+REM     注意：历史陈旧表会让它恒返回 4（EXIT_STALE）。这里**必须**只告警 ——
+REM     若把它改成阻断式，日链会每天失败，告警反而彻底失敏。
+set "STEP=(8) check_data_freshness"
+%PY% tools\check_data_freshness.py 2>&1
+if errorlevel 1 echo [WARN] data freshness: stale tables detected (non-fatal, chain continues)
+
 echo [OK] all sync steps finished
 exit /b 0
 

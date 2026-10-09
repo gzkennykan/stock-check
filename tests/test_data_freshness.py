@@ -26,6 +26,11 @@
     → ``test_ml_factor_cache_is_show_only`` 变红。
 * ``index_daily`` 不再报警（它是信号闭环超额收益的基准，停更要报）
     → ``test_inspect_db_missing_daily_table_is_violation`` 变红。
+* 删掉 ``trade_ledger`` / ``fund_flow_daily_em`` 任一条 spec（重建覆盖盲区）
+    → ``test_table_specs_include_ledger_and_em_backfill``、
+      ``test_table_specs_cover_23_unique_tables`` 变红。
+* 把 ``trade_ledger`` / ``fund_flow_daily_em`` 改回 daily（空表恒报 → 退出码永久钉 4）
+    → ``test_ledger_and_em_backfill_are_show_only`` 变红。
 """
 from __future__ import annotations
 
@@ -181,11 +186,11 @@ def test_non_judged_categories_never_violate(category):
     assert fresh.evaluate_exit_code([row]) == fresh.EXIT_OK
 
 
-def test_table_specs_cover_21_unique_tables():
-    """表清单恰为 21 张、无重复。"""
+def test_table_specs_cover_23_unique_tables():
+    """表清单恰为 23 张、无重复（补齐 trade_ledger / fund_flow_daily_em 两张盲区表后）。"""
     names = [s.table for s in fresh.TABLE_SPECS]
-    assert len(names) == 21
-    assert len(set(names)) == 21
+    assert len(names) == 23
+    assert len(set(names)) == 23
 
 
 def test_daily_have_threshold_others_none():
@@ -212,6 +217,63 @@ def test_ml_factor_cache_is_show_only():
         "last_value": "2026-09-10", "lag": 13, "max_lag": spec.max_lag, "note": ""}])[0]
     assert row["status"] == "info"
     assert row["is_violation"] is False
+
+
+def test_table_specs_include_ledger_and_em_backfill():
+    """两张覆盖盲区表（``trade_ledger`` / ``fund_flow_daily_em``）必须真的在 ``TABLE_SPECS`` 里。
+
+    证伪力：删掉任一 TableSpec → 本用例立刻变红（覆盖盲区重新出现，
+    这两张表既不报警也不展示）。
+    """
+    names = {s.table for s in fresh.TABLE_SPECS}
+    assert "trade_ledger" in names
+    assert "fund_flow_daily_em" in names
+
+
+def test_ledger_and_em_backfill_are_show_only():
+    """``trade_ledger`` 归 static、``fund_flow_daily_em`` 归 internal —— 两者都「只展示不报警」。
+
+    语义（按 ``TableSpec`` 字段名/属性取，**禁止位置索引**）：
+      * ``trade_ledger`` —— 用户纸面/实盘台账，新计划须人工 ``--commit`` 才落库
+        （每日链路 (6) 不带 --commit，仅自动结算）→ 停更≠系统故障，类比 ``watchlist`` → static。
+      * ``fund_flow_daily_em`` —— 东财一次性回填源、无常驻更新链路、当前 0 行，
+        类比 ``ml_factor_cache`` → internal。
+
+    证伪力（本用例不是恒真）：把任一 category 改成 ``daily`` → 第一段断言（须等于选定的
+    非 daily 值）变红；同时第二段功能性断言也变红 —— 0 行（lag=None）会被
+    ``evaluate_freshness`` 判成 ``no_data`` + ``is_violation=True``，退出码永久钉在 4。
+    这正是要防的「每天恒报警 → 真告警失敏」。
+    """
+    specs = {s.table: s for s in fresh.TABLE_SPECS}
+    ledger = specs["trade_ledger"]
+    em = specs["fund_flow_daily_em"]
+
+    # 1) 类别语义锚点：非 daily、max_lag=None。
+    assert ledger.category == fresh.CATEGORY_STATIC
+    assert em.category == fresh.CATEGORY_INTERNAL
+    for spec in (ledger, em):
+        assert spec.category != fresh.JUDGED_CATEGORY
+        assert spec.max_lag is None
+
+    # 2) 功能性佐证：空表（lag=None）也必须判「仅展示」，绝不产生 violation。
+    for spec in (ledger, em):
+        row = fresh.evaluate_freshness([{
+            "table": spec.table, "date_col": spec.date_col,
+            "category": spec.category, "last_value": None,
+            "lag": None, "max_lag": spec.max_lag, "note": ""}])[0]
+        assert row["status"] == "info"
+        assert row["is_violation"] is False
+        assert fresh.evaluate_exit_code([row]) == fresh.EXIT_OK
+
+    # 3) 判别性反例：同样的空输入若归 daily，就立刻变 no_data + violation（要防的坏情形）。
+    for spec in (ledger, em):
+        bad = fresh.evaluate_freshness([{
+            "table": spec.table, "date_col": spec.date_col,
+            "category": fresh.CATEGORY_DAILY, "last_value": None,
+            "lag": None, "max_lag": 1, "note": ""}])[0]
+        assert bad["status"] == "no_data"
+        assert bad["is_violation"] is True
+        assert fresh.evaluate_exit_code([bad]) == fresh.EXIT_STALE
 
 
 def test_thresholds_flag_stale_but_pass_on_demand():
@@ -297,7 +359,7 @@ def test_inspect_db_synthetic(tmp_path):
     # event 类别（未来除权日）不得报警
     assert rows["xdxr_event"]["status"] == "info"
     assert rows["xdxr_event"]["is_violation"] is False
-    assert report["summary"]["n_tables"] == 21
+    assert report["summary"]["n_tables"] == 23
 
 
 def test_inspect_db_missing_daily_table_is_violation(tmp_path):

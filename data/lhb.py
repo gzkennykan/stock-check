@@ -127,6 +127,13 @@ def _fetch_lhb_jgmx_sina() -> pd.DataFrame:
     # 过滤当天
     today_match = datetime.now().strftime("%Y-%m-%d")
     df = df[df["date"] == today_match]
+    # 同 (code) 去重：与 _fetch_lhb_daily_sina(:77) / _fetch_lhb_ggtj_sina(:105) 同口径。
+    # 该源对同一只股票同一日会重复返回（实测 2026-10-09 有 000678/002487/002866/300981），
+    # 不去重 → 下游 merge(code) 笛卡尔膨胀 → (symbol, trade_date) 撞主键 → 整批 0 行入库。
+    # keep="first"（非 "last"）：与兄弟函数完全一致——两者都是「先按重要度排序、再保留第一条」，
+    # 本文件统一约定 keep="first"；同一 (code, date) 的重复行对应同一只票同一日的同一事件，
+    # 保留 API 原始首行即可。
+    df = df.drop_duplicates(subset="code", keep="first")
     return df.drop(columns=["date"])
 
 
@@ -241,10 +248,22 @@ def get_lhb_daily(date: str | None = None, force_refresh: bool = False) -> pd.Da
 
     merged["date"] = date
 
+    # 兜底去重：此刻列名是 code/date，insert_lhb_daily 内部会重命名为 symbol/trade_date
+    # （data/database.py:2540-2542），故等价于按主键 (symbol, trade_date) 去重
+    # （PK 定义见 data/database.py:508）。
+    # 这不是「用去重掩盖症状」：jgmx 的重复 code 是**源数据脏**（同一只票同一日被上游
+    # 重复返回），merge(code) 只是把同一条真实事件复制了 N 份；去重是收回复制品、而非
+    # 丢弃任何真实事件。它保护的是「任一上游源将来再次返回重复 code」这一情形。
+    merged = merged.drop_duplicates(subset=["code", "date"], keep="first")
+
     # 3) 写入 DB
     try:
         insert_lhb_daily(merged)
     except Exception as e:
+        # 🔴 静默吞掉写库失败正是 lhb_daily 长期陈旧的机制（异常被吞成 logger.warning，
+        # 调用方以为写过了）。改为可见输出，但仍不中断：取数成功、写库失败不应崩掉整个调用。
+        _msg = str(e).replace("\n", " ")[:300]
+        print(f"[lhb] 写入 lhb_daily 失败 date={date}: {_msg}")
         logger.warning("写入 lhb_daily 失败 date=%s: %s", date, e)
 
     return merged
