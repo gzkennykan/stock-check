@@ -18,9 +18,15 @@
     → ``test_window_excess_table_row_count_matches_windows`` 变红。
 * CLI `--dry-run` 连库 / 崩溃
     → ``test_cli_dry_run_smoke`` 变红。
+* CLI 落盘 JSON 把「窗口元数据」与「逐窗结果」写成同一键（跑完结果行覆盖元数据）
+    → ``test_checkpoint_keeps_window_meta_after_run`` 变红（``windows_meta`` 丢失 /
+      不再含 ``test_start``）。
+* `_load_checkpoint` 不再识别旧的「元数据写在 windows」格式
+    → ``test_load_checkpoint_backcompat_migrates_old_windows`` 变红。
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -192,6 +198,88 @@ def test_cli_dry_run_smoke():
     assert r.returncode == 0, r.stderr
     assert "dry-run" in r.stdout
     assert "超额" in r.stdout
+
+
+# ────────────────────────── checkpoint 键语义（windows_meta vs windows） ──────────────────────────
+
+def test_load_checkpoint_backcompat_migrates_old_windows(tmp_path):
+    """🔴 旧 checkpoint（窗口元数据写在 ``windows``、无 ``windows_meta``）载入即迁移。
+
+    证伪力：去掉 ``_load_checkpoint`` 的兼容分支 → ``windows_meta`` 不存在 → 变红。
+    """
+    import tools.walk_forward_portfolio as wfp
+
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({
+        "cal": ["2021-08-02", "2021-08-03"],
+        "windows": [{"index": 0, "test_start": "2021-08-02", "test_end": "2021-08-03"}],
+        "runs": {},
+    }), encoding="utf-8")
+    d = wfp._load_checkpoint(old)
+    assert d is not None
+    assert d["windows_meta"] == [
+        {"index": 0, "test_start": "2021-08-02", "test_end": "2021-08-03"}]
+    assert "windows" not in d                      # 旧键已迁移，不留歧义
+
+    # 新格式（结果行在 windows、元数据在 windows_meta）不得被误迁移
+    new = tmp_path / "new.json"
+    new.write_text(json.dumps({
+        "cal": [], "runs": {},
+        "windows": [{"index": 0, "span_start": "2021-08-02", "span_end": "2021-08-03"}],
+        "windows_meta": [{"index": 0, "test_start": "2021-08-02", "test_end": "2021-08-03"}],
+    }), encoding="utf-8")
+    d2 = wfp._load_checkpoint(new)
+    assert d2["windows_meta"][0]["test_start"] == "2021-08-02"
+    assert d2["windows"][0]["span_start"] == "2021-08-02"
+
+
+def test_checkpoint_keeps_window_meta_after_run(monkeypatch, tmp_path):
+    """🔴 跑完后 ``windows_meta``（含 test_start/test_end）仍在、``windows`` 是结果行。
+
+    不连库：monkeypatch 掉取数与回测重活，只驱动 ``main()`` 的落盘链路。
+    证伪力：把落盘改回「结果行覆盖窗口元数据」→ ``windows_meta`` 丢失 / 不再含
+    ``test_start`` → 本测试变红。
+    """
+    import backtest.daily_data as dd
+    import tools.portfolio_backtest as pb
+    import tools.walk_forward_portfolio as wfp
+
+    days = pd.bdate_range("2021-08-02", periods=120)
+
+    class _DummyCon:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(wfp, "_open_db", lambda db: (_DummyCon(), False))
+    monkeypatch.setattr(dd, "load_names", lambda con: {})
+    monkeypatch.setattr(dd, "load_book", lambda con, ma, f, names: {"AAA": {"x": 1}})
+    monkeypatch.setattr(pb, "build_panel",
+                        lambda book, params, scorer: {"AAA": {"dates": list(days)}})
+
+    def _fake_run(panel, all_dates, *args, **kwargs):
+        bd = pd.to_datetime(all_dates[:30])
+        return {"trades": pd.DataFrame({
+            "buy_date": bd, "ret": [0.01] * len(bd), "pnl": [100.0] * len(bd)})}
+
+    monkeypatch.setattr(pb, "run_portfolio", _fake_run)
+
+    out = tmp_path / "wf.json"
+    rc = wfp.main(["--out", str(out), "--train", "20", "--test", "10", "--step", "10",
+                   "--random-control", "2"])
+    assert rc == 0
+
+    d = json.loads(out.read_text(encoding="utf-8"))
+    assert "windows_meta" in d, "窗口元数据键被结果行覆盖（键语义冲突回归）"
+    meta = d["windows_meta"]
+    assert meta and all("test_start" in w and "test_end" in w for w in meta)
+    assert d.get("windows")
+    assert all("span_start" in r and "test_start" not in r for r in d["windows"])
+
+    cal = [pd.Timestamp(x).date() for x in days]
+    exp = make_windows(cal, 20, 10, 10)
+    assert [m["test_start"] for m in meta] == [str(w["test_start"]) for w in exp]
+    assert [m["test_end"] for m in meta] == [str(w["test_end"]) for w in exp]
+    assert [m["index"] for m in meta] == [w["index"] for w in exp]
 
 
 if __name__ == "__main__":       # pragma: no cover - 手动自检入口

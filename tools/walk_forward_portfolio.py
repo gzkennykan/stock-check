@@ -8,6 +8,21 @@ equity**（见该文件 :312-313）。因此**一次 `split_date=None` 的运行
 trades**，之后在内存里按 `buy_date` 切任意 test 区间即可 —— **不要为每个窗口重跑
 一次回测**。
 
+落盘 JSON 的键语义（改动前必读）
+--------------------------------
+`--out` 的增量 JSON 用**不同键**承载「窗口元数据」与「逐窗结果」，二者语义不同、
+**不得复用同一键**：
+
+* ``windows_meta``：``make_windows`` 产出的窗口**元数据**
+  （``index/test_start/test_end``），每次 ``_save`` 都写；
+* ``windows``：跑完后 ``window_excess_table`` 产出的**结果行**
+  （``index/span_start/span_end/n_real/...``），仅在 ``main`` 结尾随其它汇总一起写；
+* ``runs`` / ``cal``：已完成运行与交易日历，供续跑。
+
+（历史陷阱：旧版曾把窗口元数据也写在 ``windows`` 键下，跑完又被结果行覆盖，导致
+``windows`` 的含义随运行阶段漂移、丢掉 ``test_start``。``_load_checkpoint`` 对旧文件
+向后兼容——若 ``windows[0]`` 含 ``test_start`` 且无 ``windows_meta``，即视为旧格式迁移。）
+
 流程：
     1) `load_book` → `build_panel` 一次（约 42s）；
     2) 跑 **1 次真实**（`randomize=False`）+ **N 次 universe 对照**
@@ -89,6 +104,13 @@ def _load_checkpoint(path):
             return None
         d = json.loads(Path(path).read_text(encoding="utf-8"))
         if isinstance(d, dict) and "runs" in d and "cal" in d:
+            ws = d.get("windows")
+            # 向后兼容旧 checkpoint：旧文件把**窗口元数据**放在 "windows"（行含
+            # test_start）；新文件 "windows" 是结果行（行含 span_start）、元数据在
+            # "windows_meta"。把旧格式迁移到 windows_meta，调用方只见一种语义。
+            if (isinstance(ws, list) and ws and isinstance(ws[0], dict)
+                    and "test_start" in ws[0] and "windows_meta" not in d):
+                d["windows_meta"] = d.pop("windows")
             return d
     except Exception:                          # noqa: BLE001, S110  坏 JSON 视为无 checkpoint
         pass
@@ -308,9 +330,9 @@ def main(argv=None) -> int:
             return
         data = {
             "cal": [str(d) for d in cal],
-            "windows": [{"index": w["index"],
-                         "test_start": str(w["test_start"]),
-                         "test_end": str(w["test_end"])} for w in windows],
+            "windows_meta": [{"index": w["index"],
+                              "test_start": str(w["test_start"]),
+                              "test_end": str(w["test_end"])} for w in windows],
             "runs": {k: _df_to_records(df) for k, df in runs.items()},
         }
         if extra:

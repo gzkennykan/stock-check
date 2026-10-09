@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 组合层回测：每天从全市场信号里按打分取前 N 只，等权分散、真实仓位约束。
 
@@ -30,26 +29,37 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import duckdb  # noqa: E402
-import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
+import duckdb
+import numpy as np
+import pandas as pd
 
-from analysis.significance import control_label, decision_banner, format_z_line  # noqa: E402
-from backtest.daily_data import load_book, load_names  # noqa: E402
-from backtest.minute_model import buy_cost, sell_cost, lot_size  # noqa: E402
-from strategies.daily_pullback import PRESETS, compute_features, generate_signals  # noqa: E402
+from analysis.significance import (
+    control_label,
+    decision_banner,
+    format_z_line,
+)
+from backtest.daily_data import load_book, load_names
+from backtest.minute_model import buy_cost, lot_size, sell_cost
+from config import TRADING_DAYS_PER_YEAR
+from strategies.daily_pullback import (
+    PRESETS,
+    compute_features,
+    generate_signals,
+)
 
 DAILY_DB = ROOT / "data_cache" / "stock_system.duckdb"
 SLIPPAGE = 0.001
 
-__all__ = ["SCORERS", "run_portfolio", "metrics"]
+__all__ = ["SCORERS", "metrics", "run_portfolio", "write_artifact_meta"]
 
 
 def _expand_z(x) -> np.ndarray:
@@ -323,11 +333,11 @@ def metrics(res: dict, init_cash: float) -> dict:
     e = eq["equity"].to_numpy(float)
     days = len(e)
     total_ret = e[-1] / init_cash - 1.0
-    cagr = (e[-1] / init_cash) ** (250.0 / days) - 1.0 if e[-1] > 0 else np.nan
+    cagr = (e[-1] / init_cash) ** (TRADING_DAYS_PER_YEAR / days) - 1.0 if e[-1] > 0 else np.nan
     peak = np.maximum.accumulate(e)
     mdd = float((e / peak - 1.0).min())
     return {
-        "trades": int(len(t)),
+        "trades": len(t),
         "total_ret": round(float(total_ret), 4),
         "cagr": round(float(cagr), 4) if np.isfinite(cagr) else np.nan,
         "max_dd": round(mdd, 4),
@@ -338,6 +348,34 @@ def metrics(res: dict, init_cash: float) -> dict:
         "median_ret": round(float(t["ret"].median()), 6) if len(t) else np.nan,
         "avg_hold": round(float(t["hold_days"].mean()), 2) if len(t) else np.nan,
     }
+
+
+def write_artifact_meta(csv_path, trades, config: dict, n_runs: int) -> Path:
+    """在 ``csv_path`` 旁写 ``<名>.meta.json``，记录该产物的**配置口径**（自证新鲜度）。
+
+    存在的理由：``backtest/_*.csv`` 每次运行覆盖，却不带任何配置信息 —— 一份陈旧
+    CSV（实测 headline 69287 笔 vs 文件 70659 笔）无法自证是哪种 ``top_n/slots/...``
+    跑出来的，极易误导后续分析。落盘时同步写 meta 即可让任何产物自证口径。
+
+    :param csv_path: CSV 落盘路径；meta 写在其同目录、同名、后缀换成 ``.meta.json``。
+    :param trades: 落盘用的 trades DataFrame（含 ``ret`` 列）。
+    :param config: 配置戳键值（``top_n/slots/init_cash/preset/score/random_mode`` 等）。
+    :param n_runs: 本次运行执行的回测次数。
+    :return: meta 文件路径。
+    """
+    meta_path = Path(csv_path).with_suffix(".meta.json")
+    meta = dict(config)
+    if trades is not None and len(trades):
+        ret = pd.to_numeric(trades["ret"], errors="coerce")
+        meta["pooled_avg_ret"] = float(ret.mean()) if ret.notna().any() else None
+    else:
+        meta["pooled_avg_ret"] = None
+    meta["n_trades"] = len(trades) if trades is not None else 0
+    meta["n_runs"] = int(n_runs)
+    meta["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2),
+                         encoding="utf-8")
+    return meta_path
 
 
 def main() -> int:
@@ -401,6 +439,7 @@ def main() -> int:
     market_ok = None       # 在首个 panel 就绪后填充
     all_dates = None
     results_table = []
+    n_runs = 0             # 本次进程内实际执行的回测次数（写入产物 meta）
 
     for name in mode_list:
         panel = get_panel(name)
@@ -416,7 +455,10 @@ def main() -> int:
                       f"mode={a.filter_mode}  可开仓 {int(market_ok.sum())}/"
                       f"{len(market_ok)} 天 ({market_ok.mean():.1%})\n")
 
-        def go(split=None, rnd=False, sd=a.seed):
+        def go(split=None, rnd=False, sd=a.seed,
+               panel=panel, all_dates=all_dates, name=name, market_ok=market_ok):
+            nonlocal n_runs
+            n_runs += 1
             r = run_portfolio(panel, all_dates, a.top_n, a.slots, a.init_cash,
                               a.max_hold, sl, tp, randomize=(rnd or name == "random"),
                               seed=sd, split_date=split,
@@ -466,11 +508,16 @@ def main() -> int:
 
     # 用最后一个 panel 的结果落盘（all 模式下以首个正式打分为准）
     if len(rr["trades"]):
-        rr["trades"].to_csv(ROOT / "backtest" / "_portfolio_trades.csv",
-                            index=False, encoding="utf-8-sig")
+        trades_csv = ROOT / "backtest" / "_portfolio_trades.csv"
+        rr["trades"].to_csv(trades_csv, index=False, encoding="utf-8-sig")
         rr["equity"].to_csv(ROOT / "backtest" / "_portfolio_equity.csv",
                             index=False, encoding="utf-8-sig")
-        print(f"交易/净值明细已落盘")
+        # 同名 .meta.json：让陈旧的 _*.csv 能自证配置口径（top_n/slots/...）。
+        write_artifact_meta(trades_csv, rr["trades"], {
+            "top_n": a.top_n, "slots": a.slots, "init_cash": a.init_cash,
+            "preset": a.preset, "score": a.score, "random_mode": a.random_mode,
+        }, n_runs)
+        print("交易/净值明细已落盘（含 .meta.json 配置戳）")
     return 0
 
 
