@@ -37,9 +37,13 @@
 
 * （2026-10-09 稳健性）删掉 ``CANONICAL_ALPHA["top_n"]`` / ``["stability"]``
     → ``test_canonical_alpha_has_top_n_and_stability`` 变红；
-    裁定卡稳健性文案里硬编码数字（不可溯源）
-    → ``test_stability_clause_has_no_hardcoded_numbers`` 变红；
-    ``decision_card()`` 卡前插 early ``return``（稳健性要点永不生成）
+    删掉 ``stability["drift"]``（漂移归因）或改回「regime 依赖 / 择时开关」说法
+    → ``test_canonical_alpha_records_drift_attribution`` 变红；
+    裁定卡**任一**要点里出现硬编码数字（不可溯源）
+    → ``test_decision_card_points_have_no_hardcoded_numbers`` 变红；
+    裁定卡上限被收到 ``points[:4]``（截掉第 5 条「漂移归因」）
+    → ``test_significance_card_renders_all_points_with_theme_tokens`` 变红；
+    ``decision_card()`` 卡前插 early ``return``（稳健性 / 归因要点永不生成）
     → ``test_decision_card_stability_clause_reachable`` 变红。
 
 残留清理守卫（2026-10-07 第二轮）—— 把上一轮漏标的裸 z / 错名改坏即变红
@@ -291,7 +295,7 @@ def test_decision_card_pins_values_and_modes():
     """证伪点：裁定卡文案丢掉权威数字/口径名 → 变红。"""
     verdict, points = S.decision_card()
     assert isinstance(verdict, str) and verdict
-    assert isinstance(points, list) and 1 <= len(points) <= 4   # conclusion_card 渲染前 4 条
+    assert isinstance(points, list) and 1 <= len(points) <= 5   # conclusion_card 渲染前 5 条
     blob = verdict + "\n" + "\n".join(points)
     assert S.DECISION_MODE in blob
     assert f"{S.CANONICAL_ALPHA['per_trade'] * 100:+.4f}%" in blob
@@ -334,10 +338,10 @@ def test_significance_card_renders_all_points_with_theme_tokens(monkeypatch):
     """行为级（唯一走渲染路径的守卫）：把 st.markdown 拦下来看真实产物。
 
     源码级断言只能证明「文件里出现了 significance_card」，证不到「渲染出来
-    确实是 verdict + 全部 3 条要点 + 主题 token 描边」。故此处真跑一次
+    确实是 verdict + 全部 5 条要点 + 主题 token 描边」。故此处真跑一次
     ``significance_card()``，并检查：
       - 只产出 1 个 markdown 块，且开 unsafe_allow_html；
-      - verdict 与 3 条要点**逐条**都在（防 ``points[:1]`` 这类静默截断）；
+      - verdict 与 5 条要点**逐条**都在（防 ``points[:1]`` 这类静默截断）；
       - 描边色 = ``ui.theme.WARN``（防有人改成硬编码色值）。
     """
     import ui.components as uic
@@ -355,7 +359,7 @@ def test_significance_card_renders_all_points_with_theme_tokens(monkeypatch):
     assert kw.get("unsafe_allow_html") is True
 
     verdict, points = S.decision_card()
-    assert len(points) == 4                       # conclusion_card 渲染前 4 条
+    assert len(points) == 5                       # conclusion_card 渲染前 5 条
     assert verdict in body
     for p in points:
         assert p in body, f"要点被漏渲：{p}"
@@ -434,6 +438,31 @@ def test_canonical_alpha_has_top_n_and_stability():
     assert "walk_forward_portfolio.py" in st["source"]
 
 
+def test_canonical_alpha_records_drift_attribution():
+    """证伪点：删掉 ``stability['drift']`` 或改回「regime 依赖 / 择时开关」说法 → 变红。
+
+    2026-10-09 实测结论：漂移**不在**宇宙构造 / 流动性前视 / 组合引擎，
+    而在**信号自身的原始前瞻收益**上 —— 纯数据层（绕开整个组合引擎，只算
+    「信号股 N 日前瞻收益 − 当日全市场等权均值」）复现出同一符号序列。
+    本字典是裁定卡「漂移归因」要点的**唯一数字来源**，必须钉死。
+    """
+    st = S.CANONICAL_ALPHA["stability"]
+    drift = st.get("drift")
+    assert isinstance(drift, dict), "stability 缺 drift 归因字典"
+    assert drift["localized_to"] == "raw_signal_edge"
+    assert drift["horizon_days"] == 20
+    assert drift["raw_edge_corr"] == 0.799
+    assert drift["raw_edge_early"] == -0.004300
+    assert drift["raw_edge_late"] == 0.008196
+    assert drift["raw_edge_full"] == 0.001092
+    # 三种伪影必须**都被显式排除** —— 少一个就说明归因缩水（不许静默降级）
+    assert set(drift["artifacts_ruled_out"]) == {
+        "universe_composition", "liquidity_lookahead_2026", "portfolio_engine"}
+    # 前段为负 / 后段为正，且分段窗口数与 stability 一致（防两处各说各话）
+    assert drift["raw_edge_early"] < 0 < drift["raw_edge_late"]
+    assert st["early_windows"] == 8 and st["late_windows"] == 7
+
+
 def _canonical_number_tokens() -> set:
     """把 CANONICAL_ALPHA（含 stability）所有数值/字符串展开成可搜索 token 集合。"""
     import re
@@ -467,22 +496,27 @@ def _canonical_number_tokens() -> set:
     return toks
 
 
-def test_stability_clause_has_no_hardcoded_numbers():
-    """证伪点：稳健性文案里出现 CANONICAL_ALPHA 里查不到的数字 → 变红（防硬编码）。
+def test_decision_card_points_have_no_hardcoded_numbers():
+    """证伪点：**任一**要点里出现 CANONICAL_ALPHA 里查不到的数字 → 变红（防硬编码）。
 
-    逐条数字（含 ``9/15`` 的 9、15，日期里的 2026/04/10/07/13，以及百分号换算后的
-    0.3025 / 0.4218）都必须能追溯到 ``CANONICAL_ALPHA``（含 ``stability`` 及其字符串值）。
+    逐条数字（含 ``9/15`` 的 9、15，日期里的 2026/04/10/07/13，百分号换算后的
+    0.3025 / 0.4218，以及归因要点里的 0.4300 / 0.8196）都必须能追溯到
+    ``CANONICAL_ALPHA``（含 ``stability`` / ``stability['drift']`` 及其字符串值）。
+
+    2026-10-09 扩面：原断言只扫「稳健性」那一条，新增「漂移归因」要点后会**漏查**，
+    现改为扫**全部**要点 —— 覆盖面只增不减。
     """
     import re
 
     _, points = S.decision_card()
-    note = next((p for p in points if "稳健性" in p), None)
-    assert note is not None, "裁定卡缺少稳健性限定语要点"
+    assert any("稳健性" in p for p in points), "裁定卡缺少稳健性限定语要点"
+    assert any("漂移归因" in p for p in points), "裁定卡缺少漂移归因要点"
 
     allowed = _canonical_number_tokens()
-    for tok in re.findall(r"\d+(?:\.\d+)?", note):
-        assert tok in allowed, (
-            f"稳健性文案出现无法溯源的数字 {tok!r}（疑似硬编码）：{note}")
+    for p in points:
+        for tok in re.findall(r"\d+(?:\.\d+)?", p):
+            assert tok in allowed, (
+                f"裁定卡出现无法溯源的数字 {tok!r}（疑似硬编码）：{p}")
 
 
 def test_decision_card_stability_clause_reachable():

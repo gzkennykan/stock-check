@@ -78,9 +78,12 @@ def metric_cn(label: str, value, *, delta: float = None, good: str = "up",
 
 def conclusion_card(verdict: str, points: list[str], *, tone: str = "info",
                     title: str = "结论") -> None:
-    """每个结果页正文第 1 行：一句判断 + 最多 4 条支撑点。"""
+    """每个结果页正文第 1 行：一句判断 + 最多 5 条支撑点。"""
     color = _BADGE.get(tone, _BADGE["info"])[1]
-    dots = "".join(f'<li style="margin:3px 0">{p}</li>' for p in points[:4])
+    # ⚠️ 上限必须 >= decision_card() 的要点数，否则尾部要点被静默截断
+    # （2026-10-09 新增第 5 条「漂移归因」时，靠 test_significance_card_renders_
+    #  all_points_with_theme_tokens 的「逐条都在」断言才发现该风险）。
+    dots = "".join(f'<li style="margin:3px 0">{p}</li>' for p in points[:5])
     st.markdown(
         f'<div style="border:1px solid {BORDER};border-left:4px solid {color};'
         f'border-radius:{RADIUS}px;background:{BG};padding:14px 16px;margin-bottom:12px">'

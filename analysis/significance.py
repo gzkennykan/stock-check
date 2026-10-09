@@ -61,7 +61,8 @@ CANONICAL_ALPHA: dict = {
     "round_trip_cost": 0.00312,     # 来回摩擦 0.312%（全额口径，含已计入 ret 的滑点）
     "cost_multiple": 3.8,           # 成本 / alpha = 3.8 倍（全额 vs 毛额口径）
     "source": "backtest/_portfolio_conclusion.md:36,80-86",
-    "universe_size": "4917 只 / 1251 交易日",
+    "universe_size": ("canonical 源 4917 只 / 1251 交易日（2021-08-02~2026-09-28）；"
+                      "当前库 4922 只 / 1254 交易日（2026-10-08）"),
     "top_n": 500,                   # 🔴 一阶敏感参数：此前漏记导致复现不出本表
     # ⚠️ 成本口径注（**不改** cost_multiple 数值，只标口径；UI 文案随它走）：
     # ``round_trip_cost`` 0.312% 是「**全额 vs 毛额**」口径 —— 其中 0.2pp 是滑点，
@@ -88,6 +89,23 @@ CANONICAL_ALPHA: dict = {
         "best_split_p": 0.0399,               # 切点扫描 + 2 万次置换（已校正多重比较）
         "pooled_excess": 0.000828,            # 2026-10-09 复算全样本池化 +0.0828%
         "pooled_z": 2.49,                     # 2026-10-09 复算全样本池化 z=+2.49
+        # 🔴 漂移归因（2026-10-09 实测）：漂移**不在**宇宙构造 / 流动性前视 / 组合引擎，
+        # 而在**信号自身的原始前瞻收益**上 —— 纯数据层检验（绕开整个组合引擎，只算
+        # 「信号股 20 日前瞻收益 − 当日全市场等权均值」）复现出同一符号序列。
+        "drift": {
+            "localized_to": "raw_signal_edge",   # 漂移定位在信号原始前瞻收益
+            "horizon_days": 20,                  # 前瞻口径 = 20 个交易日（与 max_hold 一致）
+            "raw_edge_corr": 0.799,              # 纯数据层 corr(edge, 时间)
+            "raw_edge_early": -0.004300,         # 前 8 窗 −0.4300%/20 日
+            "raw_edge_late": 0.008196,           # 后 7 窗 +0.8196%/20 日
+            "raw_edge_full": 0.001092,           # 全样本 +0.1092%
+            "engine_excess_corr": 0.695,         # 组合层 corr（对照）
+            "artifacts_ruled_out": [             # 以下三种伪影解释已被实验排除
+                "universe_composition",          # 固定宇宙 4922→4032 只，corr 0.692→0.671
+                "liquidity_lookahead_2026",      # 门槛 2e7→0 只多进 32 只票，符号序列不变
+                "portfolio_engine",              # 纯数据层复现同一符号序列
+            ],
+        },
         "source": ("tools/walk_forward_portfolio.py 2026-10-09："
                    "top_n=500 slots=1500 init_cash=1e9 preset=allowup "
                    "score=composite random_mode=universe，15 个 63 日 OOS 窗口"),
@@ -177,6 +195,20 @@ def decision_card() -> tuple[str, list[str]]:
         f"呈与市场涨跌无关的时变漂移（与市场代理相关 {stab['market_corr']:+.2f}）。"
         f"→ 不应把全样本 z 读作「稳定的选股 alpha」。"
     )
+    # ⚠️ 归因要点：数字全部取自 ``stab['drift']``（与稳健性要点同源，无硬编码）。
+    # 缺 ``drift`` 时整条**不加**（降级），而不是拼出半句空话。
+    drift = stab.get("drift")
+    if drift:
+        points.append(
+            f"⚠️ 漂移归因：该漂移已排除宇宙构造 / 流动性前视 / 组合引擎三种伪影，"
+            f"定位在**信号自身的原始前瞻收益**上 —— 绕开整个组合引擎，只算"
+            f"「信号股 {drift['horizon_days']} 日前瞻收益 − 当日全市场等权均值」，"
+            f"即复现出同一符号序列（corr={drift['raw_edge_corr']:+.3f}；"
+            f"前 {stab['early_windows']} 窗 {drift['raw_edge_early'] * 100:+.4f}% / "
+            f"后 {stab['late_windows']} 窗 {drift['raw_edge_late'] * 100:+.4f}%）。"
+            f"机制未明 → 更像结构性/数据层面的变化，而不是可交易的稳定 alpha，"
+            f"故应压低信心，而非寻找择时开关。"
+        )
     return verdict, points
 
 
