@@ -13,7 +13,7 @@
   |---------------|------------------------------------------|---------------------|-----------------------------|
   | ``stock_timing`` | 打乱**该股自己的**信号日期              | 个股**择时**        | z=+19.68，+0.79%/笔         |
   | ``score_rank``   | 组合层打乱**信号股排序**（仍买信号股）  | 打分排序有无**增量**| z=+0.55 → **无**            |
-  | ``universe``     | 组合层改买**全市场随机股**              | 信号本身有无 **alpha** | **z=+2.48（8/8），+0.0818%/笔** |
+  | ``universe``     | 组合层改买**全市场随机股**              | 信号本身有无 **alpha** | **z=+2.48（8/8），+0.0818%/笔**；⚠️ 但**不稳健**（逐窗 9/15、留一区间跨零、去一窗即转负，见 ``stability``） |
 
 🔴 关键教训（`_portfolio_conclusion.md:19-20`）：
 ``score_rank`` 对照组买的**仍然是信号股**，只把打分排序打乱 —— 它只能测
@@ -58,10 +58,40 @@ CANONICAL_ALPHA: dict = {
     "per_trade": 0.000818,          # +0.0818%/笔
     "z": 2.48,                      # universe 对照 z（8/8 方向稳定）
     "better": "8/8",                # 8 次置换全部比真实策略更差
-    "round_trip_cost": 0.00312,     # 来回摩擦 0.312%
-    "cost_multiple": 3.8,           # 成本 / alpha = 3.8 倍
+    "round_trip_cost": 0.00312,     # 来回摩擦 0.312%（全额口径，含已计入 ret 的滑点）
+    "cost_multiple": 3.8,           # 成本 / alpha = 3.8 倍（全额 vs 毛额口径）
     "source": "backtest/_portfolio_conclusion.md:36,80-86",
     "universe_size": "4917 只 / 1251 交易日",
+    "top_n": 500,                   # 🔴 一阶敏感参数：此前漏记导致复现不出本表
+    # ⚠️ 成本口径注（**不改** cost_multiple 数值，只标口径；UI 文案随它走）：
+    # ``round_trip_cost`` 0.312% 是「**全额 vs 毛额**」口径 —— 其中 0.2pp 是滑点，
+    # 而滑点**已含在** ``ret``（价差比，tools/portfolio_backtest.py:232）内；两者之差
+    # （ret 与 pnl 的差 = 0.1303%/笔）里真正未扣的只剩**规费 ~0.112pp/笔**。
+    # 因此拿 0.312% 去扣 alpha 是**滑点重复计**，倍数被夸大约 3 倍；按同口径
+    # （只扣规费）倍数约 ~1.4。「alpha < 成本」的结论不变，只是倍数要改。
+    "stability": {
+        "windows": 15,                        # 15 个 63 交易日 OOS 窗口
+        "window_len": 63,                     # 每个窗口 63 交易日
+        "positive_windows": "9/15",           # 逐窗只有 9/15 超额为正
+        "binomial_p_one_sided": 0.3036,       # Binom(15,0.5) 单侧 p
+        "binomial_p_two_sided": 0.6072,       # 双侧 p → 与「无 alpha」无法区分
+        "loo_z_min": -0.41,                   # 留一窗口 z 区间下沿
+        "loo_z_max": 4.31,                    # 留一窗口 z 区间上沿
+        "drop_window": "2026-04-10~2026-07-13",   # 只去这一窗
+        "drop_window_z": -0.41,               # 去掉该窗后池化 z 转负
+        "early_excess": -0.003025,            # 前 8 窗超额 −0.3025%/笔
+        "late_excess": 0.004218,              # 后 7 窗超额 +0.4218%/笔
+        "early_windows": 8,                   # 前段窗口数
+        "late_windows": 7,                    # 后段窗口数
+        "trend_corr": 0.695,                  # 逐窗超额与时间序号相关（有漂移）
+        "market_corr": -0.170,                # 超额与市场代理相关（几乎无关）
+        "best_split_p": 0.0399,               # 切点扫描 + 2 万次置换（已校正多重比较）
+        "pooled_excess": 0.000828,            # 2026-10-09 复算全样本池化 +0.0828%
+        "pooled_z": 2.49,                     # 2026-10-09 复算全样本池化 z=+2.49
+        "source": ("tools/walk_forward_portfolio.py 2026-10-09："
+                   "top_n=500 slots=1500 init_cash=1e9 preset=allowup "
+                   "score=composite random_mode=universe，15 个 63 日 OOS 窗口"),
+    },
 }
 
 
@@ -119,7 +149,7 @@ def decision_card() -> tuple[str, list[str]]:
         f"决策口径（唯一）= {DECISION_MODE}：选股 alpha "
         f"{a['per_trade'] * 100:+.4f}%/笔，z={a['z']:+.2f}（{a['better']}）；"
         f"来回成本 {a['round_trip_cost'] * 100:.3f}% = alpha 的 {a['cost_multiple']} 倍"
-        f" → 极薄，覆盖不住成本，不具备实盘条件。"
+        f" → 极薄且时变不稳，覆盖不住成本，不具备实盘条件。"
     )
     # ⚠️ 此处刻意**不**直接搬 CONTROL_MODES 的原值：那三句是为「枚举定义」写的，
     # 嵌进卡片会与 DECISION_MODE / 标签名重复（曾出现「唯一决策口径 = universe：
@@ -136,6 +166,17 @@ def decision_card() -> tuple[str, list[str]]:
         f"其中打分排序那条最易被误读成「选股无 alpha」（它仍买信号股，只测排序增量）。",
         f"宇宙 {a['universe_size']}；出处 {a['source']}。",
     ]
+    stab = a["stability"]
+    points.append(
+        f"⚠️ 稳健性：逐窗（{stab['windows']} 个 {stab['window_len']} 日 OOS）"
+        f"仅 {stab['positive_windows']} 为正（p={stab['binomial_p_one_sided']:.2f}）；"
+        f"留一窗口后 z ∈ [{stab['loo_z_min']:+.2f}, {stab['loo_z_max']:+.2f}]，"
+        f"去掉 {stab['drop_window']} 一窗即转负；"
+        f"前 {stab['early_windows']} 窗 {stab['early_excess'] * 100:+.4f}% / "
+        f"后 {stab['late_windows']} 窗 {stab['late_excess'] * 100:+.4f}%，"
+        f"呈与市场涨跌无关的时变漂移（与市场代理相关 {stab['market_corr']:+.2f}）。"
+        f"→ 不应把全样本 z 读作「稳定的选股 alpha」。"
+    )
     return verdict, points
 
 

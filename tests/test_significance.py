@@ -35,6 +35,13 @@
     ⚠️ 该例是**独立验证者实测出缺口后补的**：在此之前 4 条守卫对
     「卡前 ``if True: return``」**全绿** —— 字符串下标断言够不着运行时可达性。
 
+* （2026-10-09 稳健性）删掉 ``CANONICAL_ALPHA["top_n"]`` / ``["stability"]``
+    → ``test_canonical_alpha_has_top_n_and_stability`` 变红；
+    裁定卡稳健性文案里硬编码数字（不可溯源）
+    → ``test_stability_clause_has_no_hardcoded_numbers`` 变红；
+    ``decision_card()`` 卡前插 early ``return``（稳健性要点永不生成）
+    → ``test_decision_card_stability_clause_reachable`` 变红。
+
 残留清理守卫（2026-10-07 第二轮）—— 把上一轮漏标的裸 z / 错名改坏即变红
 --------------------------------------------------------------------
 * ``tools/diag_market_regime.py`` 把 regime 差值改回「选股 alpha」/「真 alpha」/「选股有效」
@@ -284,7 +291,7 @@ def test_decision_card_pins_values_and_modes():
     """证伪点：裁定卡文案丢掉权威数字/口径名 → 变红。"""
     verdict, points = S.decision_card()
     assert isinstance(verdict, str) and verdict
-    assert isinstance(points, list) and 1 <= len(points) <= 3   # conclusion_card 只渲染前 3 条
+    assert isinstance(points, list) and 1 <= len(points) <= 4   # conclusion_card 渲染前 4 条
     blob = verdict + "\n" + "\n".join(points)
     assert S.DECISION_MODE in blob
     assert f"{S.CANONICAL_ALPHA['per_trade'] * 100:+.4f}%" in blob
@@ -348,7 +355,7 @@ def test_significance_card_renders_all_points_with_theme_tokens(monkeypatch):
     assert kw.get("unsafe_allow_html") is True
 
     verdict, points = S.decision_card()
-    assert len(points) == 3                       # conclusion_card 只渲染前 3 条
+    assert len(points) == 4                       # conclusion_card 渲染前 4 条
     assert verdict in body
     for p in points:
         assert p in body, f"要点被漏渲：{p}"
@@ -395,3 +402,123 @@ def test_no_early_exit_before_significance_card(rel):
                         and isinstance(sub.func, ast.Attribute)
                         and sub.func.attr == "stop"), (
                 f"{rel}: 裁定卡之前存在 st.stop() → 卡片可能不可见")
+
+
+# ── 稳健性事实（2026-10-09）：CANONICAL_ALPHA 补记 top_n / stability ──
+
+def test_canonical_alpha_has_top_n_and_stability():
+    """证伪点：删掉 ``top_n`` 或 ``stability`` → 变红。
+
+    ``top_n`` 是一阶敏感参数，此前漏记直接导致结论复现不出来（见
+    ``_portfolio_conclusion.md`` 顶部注）；``stability`` 承载本轮新查出的
+    显著性不稳健事实，是裁定卡稳健性文案的唯一数字来源。
+    """
+    a = S.CANONICAL_ALPHA
+    assert a["top_n"] == 500
+    assert "stability" in a
+    st = a["stability"]
+    for key in (
+        "windows", "window_len", "positive_windows", "binomial_p_one_sided",
+        "loo_z_min", "loo_z_max", "drop_window", "drop_window_z",
+        "early_excess", "late_excess", "trend_corr", "market_corr",
+        "best_split_p", "source",
+    ):
+        assert key in st, f"stability 缺键 {key}"
+    assert st["windows"] == 15 and st["window_len"] == 63
+    assert st["positive_windows"] == "9/15"
+    assert st["binomial_p_one_sided"] == 0.3036
+    assert st["loo_z_min"] == -0.41 and st["loo_z_max"] == 4.31
+    assert st["early_excess"] == -0.003025 and st["late_excess"] == 0.004218
+    assert st["market_corr"] == -0.170 and st["trend_corr"] == 0.695
+    assert st["best_split_p"] == 0.0399
+    assert "walk_forward_portfolio.py" in st["source"]
+
+
+def _canonical_number_tokens() -> set:
+    """把 CANONICAL_ALPHA（含 stability）所有数值/字符串展开成可搜索 token 集合。"""
+    import re
+
+    toks = set()
+
+    def _add(x):
+        ax = abs(x)
+        toks.add(f"{ax:g}")
+        toks.add(f"{ax:.2f}")
+        toks.add(f"{ax:.4f}")
+        toks.add(f"{ax * 100:.2f}")
+        toks.add(f"{ax * 100:.4f}")
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _walk(v)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                _walk(v)
+        elif isinstance(obj, bool):
+            return
+        elif isinstance(obj, (int, float)):
+            _add(obj)
+        elif isinstance(obj, str):
+            toks.add(obj)
+            toks.update(re.findall(r"\d+", obj))
+
+    _walk(S.CANONICAL_ALPHA)
+    return toks
+
+
+def test_stability_clause_has_no_hardcoded_numbers():
+    """证伪点：稳健性文案里出现 CANONICAL_ALPHA 里查不到的数字 → 变红（防硬编码）。
+
+    逐条数字（含 ``9/15`` 的 9、15，日期里的 2026/04/10/07/13，以及百分号换算后的
+    0.3025 / 0.4218）都必须能追溯到 ``CANONICAL_ALPHA``（含 ``stability`` 及其字符串值）。
+    """
+    import re
+
+    _, points = S.decision_card()
+    note = next((p for p in points if "稳健性" in p), None)
+    assert note is not None, "裁定卡缺少稳健性限定语要点"
+
+    allowed = _canonical_number_tokens()
+    for tok in re.findall(r"\d+(?:\.\d+)?", note):
+        assert tok in allowed, (
+            f"稳健性文案出现无法溯源的数字 {tok!r}（疑似硬编码）：{note}")
+
+
+def test_decision_card_stability_clause_reachable():
+    """AST 守卫：``decision_card()`` 的稳健性文案必须**运行时可达**，不能是死代码。
+
+    字符串/源码级断言够不着「卡前插 early ``return``」这类回归（见文件头教训）。
+    此处两项：
+      1. 函数体确实引用了 ``CANONICAL_ALPHA["stability"]``（文案确有数据来源）；
+      2. 顶层只存在**末尾那一个** ``Return``，且末尾 ``return`` 之前不存在任何
+         ``Return`` / ``Raise`` / ``st.stop()``（提前退出会让稳健性要点永不生成）。
+    """
+    import ast
+
+    tree = ast.parse(_read("analysis/significance.py"))
+    fn = next((n for n in tree.body
+               if isinstance(n, ast.FunctionDef) and n.name == "decision_card"), None)
+    assert fn is not None, "未找到 decision_card()"
+
+    refs_stability = any(
+        isinstance(n, ast.Subscript)
+        and isinstance(n.slice, ast.Constant) and n.slice.value == "stability"
+        for n in ast.walk(fn)
+    )
+    assert refs_stability, "decision_card() 未引用 CANONICAL_ALPHA['stability'] → 文案无数据来源"
+
+    returns = [i for i, s in enumerate(fn.body) if isinstance(s, ast.Return)]
+    assert returns == [len(fn.body) - 1], (
+        f"decision_card() 顶层存在提前 return（{returns}）→ 稳健性文案可能不可达")
+
+    last_return_lineno = fn.body[-1].lineno
+    for stmt in fn.body[:-1]:
+        for sub in ast.walk(stmt):
+            assert not (isinstance(sub, (ast.Return, ast.Raise))
+                        and sub.lineno < last_return_lineno), (
+                "decision_card() 在末尾 return 之前存在 Return/Raise → 文案可能不可达")
+            assert not (isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "stop"), (
+                "decision_card() 存在 st.stop() → 文案可能不可达")
