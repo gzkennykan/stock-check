@@ -32,6 +32,20 @@ _WRITE_BATCH_SIZE = 1000
 # 因此正常交易日不受影响（第 1 只有数据即清零）。
 _NO_DATA_ABORT_STREAK = 50
 
+# daily_kline 的「上游列契约」：从源 DataFrame 交给 insert_kline* 的列。
+# 🔴 不得写成只含 OHLCV 的硬编码 5 列 —— akshare 的 stock_zh_a_daily 实际返回
+#    date/open/high/low/close/volume/amount/outstanding_share/turnover，
+#    旧版在此写死 5 列，把 amount（成交额/元）整列丢掉；再经 database.insert_kline*
+#    的「df 无 amount 列 → 写 None」兜底，使所有 akshare 行 amount 恒为 NULL
+#    （2026-10-10 实测污染 2026-09-15~09-18 / 09-28 共 20,717 行，
+#      占 daily_kline 全表 NULL 的 100%）。回归守卫见
+#      tests/test_sync_akshare_amount.py 与 tools/backfill_kline_amount.py。
+_KLINE_SOURCE_COLS = ("open", "high", "low", "close", "volume", "amount")
+
+# 🔴「静默失效」告警去重标志：若上游 akshare 改了列名导致 df 缺 amount，逐只打印
+#    会刷 4700+ 行；本标志保证全进程只告警一次（这是本项目核心关切：静默失效）。
+_AMOUNT_MISSING_WARNED = False
+
 
 def _list_tracked_symbols(only_target: bool = True) -> list[str]:
     """获取数据库中已有的股票代码，默认只返回四大板块"""
@@ -74,6 +88,7 @@ def is_closed_day(dt: datetime = None) -> bool:
 
 def _fetch_latest_from_akshare(symbol: str, since_date: str) -> pd.DataFrame | None:
     """用 AKShare 获取单只股票从 since_date 至今的日线（不含 since_date 当日）"""
+    global _AMOUNT_MISSING_WARNED
     try:
         import akshare as ak
 
@@ -98,7 +113,21 @@ def _fetch_latest_from_akshare(symbol: str, since_date: str) -> pd.DataFrame | N
         df = raw.copy()
         df["date"] = pd.to_datetime(df["date"])
         df = df.set_index("date")
-        df = df[["open", "high", "low", "close", "volume"]].sort_index()
+
+        # 🔴 按「上游列契约」取交集（而不是硬编码 OHLCV 5 列）：akshare 的
+        #    stock_zh_a_daily 实际返回 date/open/high/low/close/volume/amount/
+        #    outstanding_share/turnover。旧版在此写死 5 列，把 amount（成交额/元）
+        #    整列丢掉 → 经 database.insert_kline*「无 amount 列写 None」兜底，使所有
+        #    akshare 行 amount 恒 NULL。outstanding_share/turnover 不在 daily_kline
+        #    表结构内，按契约排除。契约见 _KLINE_SOURCE_COLS。
+        df = df[[c for c in _KLINE_SOURCE_COLS if c in df.columns]].sort_index()
+
+        # 🔴「静默失效」告警（只打印一次）：上游若改了列名导致缺 amount，本批入库
+        #    amount 将全为 NULL —— 这正是要防的「沉默失效」，必须可见。
+        if "amount" not in df.columns and not _AMOUNT_MISSING_WARNED:
+            _AMOUNT_MISSING_WARNED = True
+            print("[sync][WARN] 上游 akshare 未返回 amount 列，本次入库 amount 将为 NULL；"
+                  "请检查 akshare 版本/列名变化。")
 
         # 只取 since_date 之后的数据
         cutoff = pd.to_datetime(since_date)
