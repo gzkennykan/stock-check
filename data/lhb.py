@@ -205,18 +205,71 @@ def get_lhb_seat_detail(symbol: str, date: str, force_refresh: bool = False) -> 
     return df
 
 
+# ════════════════ DB → 业务列名 契约 ════════════════
+# 🔴 get_lhb_daily_db() 返回的是 lhb_daily 的**物理列名**（symbol / trade_date），
+#    而 API 分支（_fetch_lhb_daily_sina 起）产出的是**业务列名**（code / date）。
+#    两条分支列名不一致 ⇒ 调用方按业务列名取值时 KeyError：
+#    tabs/tab9_lhb.py:117 `df_display["code"]` 就曾因此崩（2026-10-10）。
+#    该缺陷长期被掩盖，因为 lhb_daily 在 2d067de 之前**恒 0 行**，DB 分支从没被走到。
+#
+#    统一做法：DB 分支返回前用**显式输出列白名单**归一化，使
+#    「无论数据来自 DB 还是 API，本函数的输出列集合逐字相同」。
+#    同族先例：data/screener.py 的 _YJBB_FIELD_MAP/_YJBB_OUTPUT_COLUMNS（写侧）、
+#    data/sentiment.py:73 _normalize_cached_news、data/margin.py _db_rows_to_display。
+_LHB_DB_RENAME = {"symbol": "code", "trade_date": "date"}
+
+# 输出契约：列集合恒为这 16 列（与 API 分支完全一致），顺序固定。
+# 注：lhb_daily 表**不持久化** volume（见 data/database.py:491 的 DDL），
+#     故 DB 分支的 volume 恒为 NA —— 这是有意的、显式的，不是遗漏。
+#     当前 UI 只用 turnover 算成交额，不依赖 volume。
+_LHB_OUTPUT_COLUMNS = [
+    "code", "name", "close", "pct_change", "volume", "turnover", "reason",
+    "onboard_days", "accum_buy", "accum_sell", "net_buy",
+    "buy_seat_count", "sell_seat_count", "inst_buy", "inst_sell", "date",
+]
+
+
+def _normalize_lhb_db_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """把 ``get_lhb_daily_db`` 的**物理列名**结果归一为与 API 分支一致的业务列名。
+
+    Args:
+        df: ``get_lhb_daily_db`` 的原始返回（列名形如 ``symbol`` / ``trade_date``）。
+
+    Returns:
+        列顺序与集合恒为 :data:`_LHB_OUTPUT_COLUMNS` 的 DataFrame；源缺列（如
+        ``volume``）补 ``pd.NA``。**绝不**再把 ``symbol`` 原样透传给调用方 ——
+        那正是 tab9_lhb.py:117 崩溃的成因。
+    """
+    if df is None or df.empty:
+        return df
+    out = df.rename(columns=_LHB_DB_RENAME).copy()
+    # date 的类型也要对齐 API 分支：那边是 `date` 入参本身（'YYYYMMDD' 字符串），
+    # 而 DB 的 trade_date 是 DATE 类型 → 统一成 'YYYYMMDD' 字符串，避免同一列
+    # 在两条分支上出现 datetime64 / object 两种 dtype。
+    if "date" in out.columns:
+        out["date"] = pd.to_datetime(out["date"], errors="coerce").dt.strftime("%Y%m%d")
+    for col in _LHB_OUTPUT_COLUMNS:
+        if col not in out.columns:
+            out[col] = pd.NA
+    return out[_LHB_OUTPUT_COLUMNS]
+
+
 def get_lhb_daily(date: str | None = None, force_refresh: bool = False) -> pd.DataFrame:
-    """获取龙虎榜日榜聚合数据 — DB优先，API补充"""
+    """获取龙虎榜日榜聚合数据 — DB优先，API补充
+
+    输出契约：无论命中 DB 分支还是 API 分支，返回列集合恒为
+    :data:`_LHB_OUTPUT_COLUMNS`（``code`` / ``date`` … 业务列名）。
+    """
     from data.database import get_lhb_daily_db, insert_lhb_daily
 
     if date is None:
         date = _today_str()
 
-    # 1) DB 优先
+    # 1) DB 优先（归一化为业务列名后再返回，与 API 分支列集合一致）
     if not force_refresh:
         cached = get_lhb_daily_db(trade_date=date)
         if not cached.empty:
-            return cached
+            return _normalize_lhb_db_rows(cached)
 
     # 2) API
     daily = _fetch_lhb_daily_sina(date)

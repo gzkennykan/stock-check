@@ -581,15 +581,57 @@ def _map_yjbb_columns(raw: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# ── M11-B：DB 分支的「物理列名 → 业务列名」归一化 ──
+# 背景：_fetch_profitability_data 是「DB 优先、API 补充」双分支。API 分支经
+# _map_yjbb_columns 产出**业务列名**（_YJBB_OUTPUT_COLUMNS：code / roe / profit_growth /
+# gross_margin），而 DB 分支 get_profitability_db()（data/database.py，等价
+# ``SELECT * FROM stock_profitability``）产出的是**物理列名**（symbol / net_profit_growth /
+# ...，且**没有** code）。两条分支列名不一致 ⇒ 调用方按业务列名取值时 KeyError：
+# get_combined_data（data/screener.py:490）的 ``merged.merge(profit, on="code")`` 在 profit
+# 来自 DB 分支时会抛 ``KeyError: 'code'``（智能选股页链路）。该缺陷长期被掩盖，因为
+# stock_profitability 表当前为空，DB 分支从没被走到。
+#
+# 统一做法：DB 分支返回前用**显式输出列白名单**归一化，使「无论数据来自 DB 还是 API，
+# 本函数的输出列集合与顺序逐字相同」。这里能做到**严格相等**（而非像 lhb 那样补占位列），
+# 因为 API 分支已声明了四列白名单。
+# 同族先例：data/lhb.py 的 _LHB_DB_RENAME / _LHB_OUTPUT_COLUMNS / _normalize_lhb_db_rows。
+_ZJBB_DB_RENAME = {"symbol": "code", "net_profit_growth": "profit_growth"}
+
+
+def _normalize_profit_db_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """把 ``get_profitability_db()`` 的**物理列名**结果归一为 ``_YJBB_OUTPUT_COLUMNS`` 契约。
+
+    Args:
+        df: ``get_profitability_db()`` 的原始返回（列名形如 ``symbol`` /
+            ``net_profit_growth``，且**无** ``code``）。
+
+    Returns:
+        列集合与顺序恒为 :data:`_YJBB_OUTPUT_COLUMNS` 的 DataFrame。``code`` 经
+        ``astype(str).str.strip().str.zfill(6)`` 补足 6 位——必须与
+        ``_map_yjbb_columns`` 的写法**逐字一致**，否则 ``merge(on="code")`` 会因
+        ``'1' vs '000001'`` **静默匹配不上**（比崩溃更坏）。三个数值列经
+        ``pd.to_numeric(errors="coerce").fillna(0)``，同样对齐 ``_map_yjbb_columns``。
+
+    空帧（``None`` / ``empty``）原样返回（与 ``_normalize_lhb_db_rows`` 同形）。
+    """
+    if df is None or df.empty:
+        return df
+    out = df.rename(columns=_ZJBB_DB_RENAME).copy()
+    out["code"] = out["code"].astype(str).str.strip().str.zfill(6)
+    for c in ["roe", "profit_growth", "gross_margin"]:
+        out[c] = pd.to_numeric(out[c], errors="coerce").fillna(0)
+    return out[_YJBB_OUTPUT_COLUMNS]
+
+
 def _fetch_profitability_data(force_refresh: bool = False) -> pd.DataFrame:
     """获取全市场最新季度盈利能力数据（ROE、净利润增长、毛利率）— DB优先，API补充"""
     from data.database import get_profitability_db, is_profitability_fresh, insert_stock_profitability
 
-    # 1) DB 优先
+    # 1) DB 优先（归一化为业务列名后再返回，与 API 分支列集合逐字一致）
     if not force_refresh and is_profitability_fresh(max_age_hours=4):
         cached = get_profitability_db()
         if not cached.empty:
-            return cached
+            return _normalize_profit_db_rows(cached)
 
     import akshare as ak
     import random as _random
