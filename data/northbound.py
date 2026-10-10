@@ -11,13 +11,27 @@ from utils import retry, resilient_get, resilient_session
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 _NB_FLOW_CACHE = _CACHE_DIR / "northbound_flow.csv"
 
+# 🔴 东财 ``DEAL_AMT`` 的单位是**百万元**（10^6 元）；换算成**亿元**（10^8 元）要除以 100。
+# 本行曾经写成 ``/ 10000``（误当「万元」处理），使 ``northbound_flow.total_buy`` 与
+# ``fetch_northbound_flow()`` 返回的 ``deal_amt`` 全列**低估 100×**，
+# 而 ``tabs/tab12_northbound.py`` 的图表标题写着「（亿元）」→ UI 一直显示小 100 倍的数字。
+# 证据（2026-10-09 真机验收）：
+#   ① ``MUTUAL_TYPE="005"`` 的 DEAL_AMT = ``001``(沪股通) + ``003``(深股通)，通道选择正确；
+#   ② 2014-11-17（沪股通开通首日）取 1.2082，公开成交额 ≈ 120.8 亿 → 恰为 100 倍；
+#   ③ 库内交叉验证：北向 / 全市场成交额占比 ×1 = 0.12~0.16%（不可能），
+#      ×100 = 11.5~15.7%（跨 2021/2024/2026 稳定，正合历史 10~15%）。
+# ⚠️ 改动本常量必须同步 `tools/` 的 ``UPDATE northbound_flow SET total_buy = total_buy * 100``
+#   回补迁移，否则新旧行会差 100 倍。守卫见 ``tests/test_northbound_units.py``。
+_DEAL_AMT_PER_YI = 100.0
+
 
 def fetch_northbound_flow(start_date: str = None, end_date: str = None,
                           force_refresh: bool = False) -> pd.DataFrame:
     """
     获取北向资金每日总成交额历史数据（亿元）— DB优先，**DB 陈旧时自愈改走 API**。
 
-    返回 DataFrame，日期索引，含 deal_amt（总成交额，亿）。
+    返回 DataFrame，日期索引，含 deal_amt（总成交额，**亿元**）。
+    上游 ``DEAL_AMT`` 单位为百万元，按 ``_DEAL_AMT_PER_YI`` 换算（见该常量处的证据链）。
     注：每日净买入/净卖出数据已于2024年8月停止披露，不再返回。
 
     Parameters
@@ -99,7 +113,8 @@ def fetch_northbound_flow(start_date: str = None, end_date: str = None,
         df = pd.DataFrame(all_records)
         result = pd.DataFrame()
         result["date"] = pd.to_datetime(df["TRADE_DATE"])
-        result["deal_amt"] = pd.to_numeric(df["DEAL_AMT"], errors="coerce") / 10000
+        result["deal_amt"] = (pd.to_numeric(df["DEAL_AMT"], errors="coerce")
+                              / _DEAL_AMT_PER_YI)
         result = result.set_index("date").sort_index()
         result = result.dropna(subset=["deal_amt"])
 
