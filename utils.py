@@ -220,6 +220,69 @@ def search_stocks(df: pd.DataFrame, kw: str) -> pd.DataFrame:
     return df[mask]
 
 
+# ════════════════ 列重命名守卫 ════════════════
+#
+# 🔴 为什么需要这两个函数
+#    pandas 的 ``df.rename(columns={...})`` 对**不存在的键静默跳过**。于是「上游改了列名」
+#    不会报错，只会静默退化成：
+#      (a) 表格少一列（异常被掩盖，如 tab9_lhb 曾把「代码」列整列丢掉）；
+#      (b) 丢单位标注（如 ``"成交净买额"`` 漂移成 ``"成交净买额(亿)"`` → 1e8 元被读成 1e8 亿）。
+#    (b) 比 (a) 更隐蔽 —— 列还在、数字还在，只有单位悄悄没了。
+#    下面两个函数把这种**隐性契约显式化**：默认全部键必需，缺失即报错；
+#    确属「按设计可能不存在」的键，必须写进 ``optional=`` 显式声明（而不是靠静默跳过）。
+#
+#    守卫：``tests/test_no_silent_rename.py``（静态：tabs/ 与 ui/ 禁止裸 rename）
+#         ``tests/test_rename_strict.py``（动态：两函数的缺键语义 + 承重验证）
+
+
+def rename_strict(df: pd.DataFrame, mapping: dict, *, where: str = "",
+                  optional=()) -> pd.DataFrame:
+    """按 ``mapping`` 重命名列，并**校验必需键确实存在**；缺失即 ``KeyError``。
+
+    参数:
+        df:      待处理的 DataFrame（不会被修改）。
+        mapping: ``{旧列名: 新列名}``。
+        where:   出错时用于定位的调用点标识（建议写 ``"tabs/xxx.py:<行号>"``）。
+        optional: ``mapping`` 中**允许缺失**的键集合。这些键缺失时静默跳过；
+                  **未列入 optional 的键缺失一律报错**。
+
+    返回: 重命名后的**新** DataFrame。
+
+    异常: ``KeyError`` —— 必需键缺失，消息含 ``where`` 与实际列名。
+
+    用法::
+
+        display = rename_strict(display, {
+            "code": "代码", "name": "名称",
+        }, where="tabs/tab9_lhb.py:90")
+    """
+    opt = set(optional)
+    missing = [k for k in mapping if k not in df.columns]
+    hard_missing = [k for k in missing if k not in opt]
+    if hard_missing:
+        raise KeyError(
+            f"{where or 'rename_strict'}: 待重命名的列不存在 {sorted(hard_missing)}；"
+            f"实际列 = {list(df.columns)}。"
+            f"（若该列确为可选，请显式写进 optional=；不要靠 rename 静默丢列）"
+        )
+    return df.rename(columns={k: v for k, v in mapping.items() if k in df.columns})
+
+
+def rename_tolerant(df: pd.DataFrame, mapping: dict, *, where: str = ""):
+    """尽力重命名：只重命名存在的键，并**返回实际缺失的键**（不抛异常）。
+
+    返回: ``(df2, missing)`` —— ``missing`` 是 ``mapping`` 中不存在的键列表。
+
+    用于「键按设计可能不存在、且希望把缺失**暴露给用户**」的场景。调用方可把 ``missing``
+    渲染成 ``st.caption``，让「这页少了哪几列」看得见（禁止无声无息）。
+    """
+    missing = [k for k in mapping if k not in df.columns]
+    if missing:
+        print(f"[utils][WARN] {where or 'rename_tolerant'}: 列不存在，已跳过重命名 {missing}")
+    out = df.rename(columns={k: v for k, v in mapping.items() if k in df.columns})
+    return out, missing
+
+
 # 通用的列名映射：英文 → 中文
 _STOCK_COLUMN_MAP = {
     "code": "代码", "name": "名称", "price": "最新价",

@@ -12,7 +12,7 @@ from data.patterns import run_all_patterns
 from data.factors import compute_composite_ranking
 from data.industry_db import compute_industry_momentum
 from data.database import get_stock_name_map
-from utils import fmt_yuan, round_df
+from utils import fmt_yuan, round_df, rename_strict, rename_tolerant
 from ui.components import badge, diagnosis_section, conclusion_card, stepper, resolve_page
 
 
@@ -388,11 +388,12 @@ def render():
                              "seal_fund_val", "break_count", "industry"]].head(20).copy()
             show["封板时间"] = show["first_zt_time"].apply(_fmt_time)
             show["封单(万)"] = show["seal_fund_val"].apply(lambda x: f"{x:,.0f}" if pd.notna(x) else "-")
-            show = show.rename(columns={
+            # 上方用直接列索引 ``zt_data[[...]]`` 取件 → 这 6 个键必然存在，全部必需。
+            show = rename_strict(show, {
                 "code": "代码", "name": "名称", "price": "最新价",
                 "pct_change": "涨跌幅(%)", "break_count": "炸板",
                 "industry": "行业",
-            })
+            }, where="tabs/tab_workflow.py:第1步涨停板")
             st.dataframe(round_df(show[[c for c in ["代码", "名称", "最新价", "涨跌幅(%)",
                             "封板时间", "封单(万)", "炸板", "行业"] if c in show.columns]]),
                          width='stretch', hide_index=True)
@@ -424,10 +425,11 @@ def render():
             ff20["_in_overlap"] = ff20["code"].apply(
                 lambda c: "🔥" if str(c).zfill(6) in overlap else "")
             show = ff20[["_in_overlap", "code", "name", "price", "pct_change", "净额"]].copy()
-            show = show.rename(columns={
+            # 上方用直接列索引 ``ff20[[...]]`` 取件 → 这 5 个键必然存在，全部必需。
+            show = rename_strict(show, {
                 "_in_overlap": "标记", "code": "代码", "name": "名称",
                 "price": "最新价", "pct_change": "涨跌幅(%)",
-            })
+            }, where="tabs/tab_workflow.py:第2步资金流")
             st.dataframe(round_df(show), width='stretch', hide_index=True)
             st.caption("🔥 = 同时出现在涨停池和资金TOP20中")
         else:
@@ -947,7 +949,12 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
         "rsi14": "RSI(14)", "ff_today_yi": "今日主力(亿)",
         "roe": "ROE(%)", "profit_yoy": "利润增速%",
     }
-    display = display.rename(columns={k: v for k, v in rename.items() if k in display.columns})
+    # show_cols 已按存在性过滤（见上方 `if c in display.columns`），故这些键**按设计**可能缺失
+    # → 用 tolerant 并把缺失列显式提示给用户，而不是无声丢列。
+    display, _missing_cols = rename_tolerant(
+        display, rename, where="tabs/tab_workflow.py:深度诊断表")
+    if _missing_cols:
+        st.caption(f"⚠️ 本页暂缺列（上游未提供）: {', '.join(_missing_cols)}")
 
     st.dataframe(
         round_df(display),

@@ -2,7 +2,7 @@
 import streamlit as st
 import pandas as pd
 from data.lhb import get_lhb_daily, get_lhb_seat_detail
-from utils import fmt_wan, latest_trading_day, is_weekend, round_df
+from utils import fmt_wan, latest_trading_day, is_weekend, round_df, rename_strict
 
 
 def _fmt_zt_time(val):
@@ -87,12 +87,14 @@ def render():
                 tbl["5日累计买"] = tbl["accum_buy"].apply(fmt_wan)
                 tbl["5日累计卖"] = tbl["accum_sell"].apply(fmt_wan)
 
-                tbl_display = tbl.rename(columns={
+                # 🔴 契约：get_lhb_daily 的 DB/API 两分支都保证返回 _LHB_OUTPUT_COLUMNS
+                # （见 data/lhb.py），故此处全部键均为必需 → 缺任一即报错（不再静默丢列）。
+                tbl_display = rename_strict(tbl, {
                     "code": "代码", "name": "名称", "close": "收盘价",
                     "pct_change": "涨跌幅(%)", "onboard_days": "上榜天数",
                     "buy_seat_count": "买入席位", "sell_seat_count": "卖出席位",
                     "reason": "上榜原因",
-                })
+                }, where="tabs/tab9_lhb.py:龙虎榜主表")
 
                 show_cols = ["代码", "名称", "收盘价", "涨跌幅(%)", "成交额", "净买入",
                              "上榜天数", "机构买入", "机构卖出",
@@ -258,10 +260,12 @@ def render():
                 display_cols = [c for c in display_cols if c in show.columns]
 
                 show = show[display_cols]
-                show = show.rename(columns={
+                # price/pct_change/turnover_rate 由上方 L234-236 的 .get 兜底保证存在，
+                # code/name 由 zt 契约保证 → 全部必需。
+                show = rename_strict(show, {
                     "code": "代码", "name": "名称", "price": "最新价",
                     "pct_change": "涨跌幅(%)", "turnover_rate": "换手率(%)",
-                })
+                }, where="tabs/tab9_lhb.py:涨停板列表")
 
                 st.dataframe(
                     round_df(show),
@@ -290,11 +294,16 @@ def render():
                     scols.append("industry")
                 scols = [c for c in scols if c in strong_display.columns]
                 strong_display = strong_display[scols]
-                strong_display = strong_display.rename(columns={
+                # code/name 由 data/zt_pool.py 契约保证（_fetch_zt_strong 无条件写入）→ 必需；
+                # price/pct_change/turnover_rate/consecutive_days/industry 由上游按列名条件提供
+                # （_fetch_zt_strong 里 `if cn_name in raw.columns`）→ 显式声明为可选。
+                strong_display = rename_strict(strong_display, {
                     "code": "代码", "name": "名称", "price": "最新价",
                     "pct_change": "涨跌幅(%)", "turnover_rate": "换手率(%)",
                     "consecutive_days": "连板天数", "industry": "行业",
-                })
+                }, where="tabs/tab9_lhb.py:强势连板",
+                   optional={"price", "pct_change", "turnover_rate",
+                             "consecutive_days", "industry"})
                 st.dataframe(
                     round_df(strong_display),
                     width='stretch',
@@ -351,11 +360,15 @@ def render():
 
             bcols = [c for c in bcols if c in b_display.columns]
             b_display = b_display[bcols]
-            b_display = b_display.rename(columns={
+            # code/name 由 data/zt_pool.py 契约保证 → 必需；其余由 _fetch_zt_broken 按列名
+            # 条件提供 → 显式声明为可选。
+            b_display = rename_strict(b_display, {
                 "code": "代码", "name": "名称", "price": "最新价",
                 "pct_change": "涨跌幅(%)", "turnover_rate": "换手率(%)",
                 "break_count": "炸板次数", "industry": "行业",
-            })
+            }, where="tabs/tab9_lhb.py:炸板监控",
+               optional={"price", "pct_change", "turnover_rate",
+                         "break_count", "industry"})
 
             st.dataframe(
                 round_df(b_display),
