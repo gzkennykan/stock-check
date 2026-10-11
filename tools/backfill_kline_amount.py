@@ -23,13 +23,14 @@
 
 退出码
 ------
-* ``0`` —— 成功（含「无需回填 / 全部跳过」）。
-* ``4`` —— ``--check`` 命中仍有 NULL（回填未完成），或真跑后仍存在无法解释的 NULL。
+* ``0`` —— 成功（含「无需回填 / 全部跳过」；``--dry-run`` 且 unresolved 为空）。
+* ``4`` —— 仍有 NULL：``--check`` 命中仍有 NULL（回填未完成）、``--dry-run`` 存在
+  unresolved（无法从 .day 取到值）、或真跑后仍存在无法解释的 NULL。
 * ``2`` —— 自身失败（参数/环境错误；或写后自检 + trim() 全扫补做后仍对不上）。
 
 用法
 ----
-    python tools/backfill_kline_amount.py --dry-run         # 只报告将更新多少行（不写库）
+    python tools/backfill_kline_amount.py --dry-run         # 只报告将更新多少行（不写库；unresolved 非空→4）
     python tools/backfill_kline_amount.py --check           # 只读报告全表 NULL（有 NULL→退出码 4）
     python tools/backfill_kline_amount.py                   # 真跑（写库！）
     python tools/backfill_kline_amount.py --db copy.duckdb  # 指向副本库
@@ -231,16 +232,46 @@ def _write_undo(undo_path, updates) -> Path:
 
 
 def undo_from_file(conn, path) -> int:
-    """按 undo 文件登记的键，把 amount 置回 NULL（``trim()`` 全扫）。返回处理键数。"""
+    """按 undo 文件登记的键，把 amount 置回 NULL。返回处理键数。
+
+    🔴 批量 + 单事务：20,717 键逐条 UPDATE 实测 ~293s，且无事务 → 中断会留下
+    「半回滚」状态（副本上实测踩到 NULL=8490 的中间态）。现改为
+    TEMP TABLE + ``UPDATE ... FROM`` 批量置 NULL，并在**同一事务内**自检 + trim()
+    全扫兜底 —— 要么全回滚、要么不回滚，绝不半途。
+
+    undo 文件里的 ``trade_date`` 是 ``YYYY-MM-DD`` 字符串：先在 Python 侧转成
+    ``datetime.date`` 再写进 DATE 列（避免依赖 VARCHAR→DATE 的隐式转换）。
+    """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     keys = data.get("keys", [])
-    n = 0
-    for sym, iso in keys:
-        conn.execute("UPDATE daily_kline SET amount = NULL "
-                     "WHERE trim(symbol) = ? AND trade_date = ?",
-                     [str(sym).strip(), iso])
-        n += 1
-    return n
+    if not keys:
+        return 0
+    # 显式转 date（undo JSON 存的是 ISO 字符串），避免 VARCHAR→DATE 隐式转换歧义
+    norm = [(str(s).strip(), _as_date(iso)) for s, iso in keys]
+
+    conn.execute("BEGIN")
+    try:
+        conn.execute("CREATE OR REPLACE TEMP TABLE _amt_undo "
+                     "(symbol VARCHAR, trade_date DATE)")
+        conn.executemany("INSERT INTO _amt_undo VALUES (?, ?)", norm)
+        conn.execute("UPDATE daily_kline SET amount = NULL FROM _amt_undo u "
+                     "WHERE daily_kline.symbol = u.symbol "
+                     "AND daily_kline.trade_date = u.trade_date")
+
+        # 自检：本应被置 NULL 却仍非 NULL 的键（用 trim() 全扫命中带空格 symbol）
+        still = conn.execute(
+            "SELECT u.symbol, u.trade_date FROM _amt_undo u "
+            "JOIN daily_kline d ON trim(d.symbol) = u.symbol "
+            "AND d.trade_date = u.trade_date WHERE d.amount IS NOT NULL").fetchall()
+        for s, d in still:
+            conn.execute("UPDATE daily_kline SET amount = NULL "
+                         "WHERE trim(symbol) = ? AND trade_date = ?",
+                         [str(s).strip(), d])
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return len(norm)
 
 
 # ─────────────────────────── 编排 ───────────────────────────
@@ -295,6 +326,9 @@ def backfill(conn, day_reader, *, dry_run: bool = False, source: str | None = No
     }
 
     if dry_run:
+        # 🔴 --dry-run 退出码语义与 --check 对齐：存在 unresolved（无法从 .day 取到值）
+        #    即视作「仍有 NULL 无法补齐」→ 4；全部可解析 → 0。
+        result["retcode"] = EXIT_NULLS if unresolved else EXIT_OK
         return result
 
     # ── 真跑：写 amount ──
@@ -348,7 +382,8 @@ def _print_result(result: dict) -> None:
     for s, d in un[:50]:
         print(f"    [unresolved] {s} {d}")
     if result["dry_run"]:
-        print(f"{tag} 未写库。")
+        print(f"{tag} 未写库。退出码 {result['retcode']}"
+              f"（unresolved 非空 → 4，否则 0）。")
         return
     print(f"{tag} 实际写入 amount: {result['updated_rows']} 行")
     print(f"{tag} 回填后 amount IS NULL: {result['db_nulls_after']} 行")
@@ -395,7 +430,8 @@ def _parse_args(argv):
         prog="backfill_kline_amount.py",
         description="用本地 TDX .day 回填 daily_kline 中 amount IS NULL 的行（幂等；只改 amount）。",
     )
-    ap.add_argument("--dry-run", action="store_true", help="只报告将更新多少行，不写库")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="只报告将更新多少行，不写库（unresolved 非空 → 退出码 4）")
     ap.add_argument("--check", action="store_true",
                     help="只读报告全表 amount IS NULL（有 NULL → 退出码 4）")
     ap.add_argument("--db", default="", help="目标库路径（默认生产库；可指向副本）")

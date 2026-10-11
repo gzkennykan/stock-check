@@ -17,11 +17,16 @@
     → ``test_undo_restores_nulls`` 变红。
 * 去掉写后自检里的 ``trim()`` 全扫兜底（``rewrite_one_by_one``）
     → ``test_selfcheck_trim_fallback_handles_padded_symbol`` 变红（带空格 symbol 的行仍 NULL）。
+* 去掉 undo 的 trim() 全扫兜底
+    → ``test_undo_batch_and_fallback_handles_padded_symbol`` 变红。
+* 把 ``backfill`` 的 dry_run 分支改回恒返回 0
+    → ``test_dry_run_returns_4_when_unresolved`` 变红。
 * 让 ``group_null_keys`` 不去重 / 不分组
     → ``test_group_null_keys`` 变红。
 """
 from __future__ import annotations
 
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -208,7 +213,7 @@ def test_idempotent_second_run_zero_updates(tmp_path):
 
 
 def test_dry_run_writes_nothing(tmp_path):
-    """--dry-run：报告计划数，但库内 NULL 不变、不写 undo。"""
+    """--dry-run：报告计划数，但库内 NULL 不变、不写 undo；全部可解析 → 退出码 0。"""
     con = _make_conn(tmp_path)
     _seed(con, [("600000", _d(2026, 9, 15), None), ("600000", _d(2026, 9, 16), None)])
     reader = _make_reader({"600000": {"2026-09-15": 1.0, "2026-09-16": 2.0}})
@@ -218,6 +223,25 @@ def test_dry_run_writes_nothing(tmp_path):
     assert result["planned_rows"] == 2 and result["updated_rows"] == 0
     assert bf.count_nulls(con) == 2, "dry-run 不得写库"
     assert result["undo_path"] is None, "dry-run 不得写 undo 文件"
+    assert result["unresolved"] == []
+    assert result["retcode"] == bf.EXIT_OK, "unresolved 为空时 dry-run 退出码应为 0"
+    con.close()
+
+
+def test_dry_run_returns_4_when_unresolved(tmp_path):
+    """--dry-run 退出码语义对齐 --check：`unresolved` 非空（.day 缺该日）→ 退出码 4。
+
+    证伪点：把 backfill 的 dry_run 分支改回恒返回 0 → 本用例变红。
+    """
+    con = _make_conn(tmp_path)
+    _seed(con, [("600000", _d(2026, 9, 15), None)])
+    reader = _make_reader({})   # 该股整体缺 .day → 全部 unresolved
+
+    result = bf.backfill(con, reader, dry_run=True, undo_path=tmp_path / "undo.json")
+
+    assert result["unresolved"] == [("600000", "2026-09-15")]
+    assert result["retcode"] == bf.EXIT_NULLS, "有 unresolved 时 dry-run 应返回 4"
+    assert bf.count_nulls(con) == 1, "dry-run 仍不得写库"
     con.close()
 
 
@@ -254,4 +278,28 @@ def test_selfcheck_trim_fallback_handles_padded_symbol(tmp_path):
     assert bf.count_nulls(con) == 0, "trim() 兜底未补上带空格 symbol 的行"
     assert _snapshot(con) == before, "兜底补做只许改 amount，不得动其它列"
     assert con.execute("SELECT amount FROM daily_kline").fetchone()[0] == 42.0
+    con.close()
+
+
+def test_undo_batch_and_fallback_handles_padded_symbol(tmp_path):
+    """undo 的批量路径 + trim() 全扫兜底：带空格 symbol 的键也能被置回 NULL。
+
+    库内 symbol 存成 ``' 600000'``（带前导空格）→ 批量 ``UPDATE ... FROM`` 匹配不到
+    → 自检（``trim(d.symbol)=u.symbol``）发现该键仍非 NULL → trim() 兜底补做 → 置回 NULL。
+    证伪点：去掉 undo 的 trim() 兜底 → 该行 amount 仍为 42.0 → 断言变红。
+    """
+    con = _make_conn(tmp_path)
+    con.execute(
+        "INSERT INTO daily_kline "
+        "(symbol, trade_date, open, high, low, close, volume, amount, source) "
+        "VALUES (' 600000', DATE '2026-09-15', 1.0, 1.0, 1.0, 1.0, 100, 42.0, 'akshare')")
+    undo = tmp_path / "undo.json"
+    undo.write_text(json.dumps({"keys": [["600000", "2026-09-15"]]}), encoding="utf-8")
+
+    n = bf.undo_from_file(con, undo)
+
+    assert n == 1
+    assert con.execute(
+        "SELECT amount FROM daily_kline WHERE trim(symbol) = '600000'").fetchone()[0] is None, \
+        "undo 的 trim() 兜底未把带空格 symbol 的行置回 NULL"
     con.close()

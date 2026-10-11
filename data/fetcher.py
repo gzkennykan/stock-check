@@ -8,6 +8,11 @@
 import pandas as pd
 from .store import load_from_csv, save_to_csv
 from .database import get_kline, insert_kline
+# 🔴 复用 data/sync.py 的「上游列契约」（值含 amount），保证两个取数入口列口径一致：
+#    旧版此处硬编码 5 列，与 sync.py 旧版同型 —— 把 akshare 返回的 amount（成交额/元）
+#    整列丢掉，再经 database.insert_kline*「无 amount 列写 None」兜底 → 静默 NULL。
+#    data.sync 顶层只 import pandas/time/datetime，不 import 本模块，无循环导入。
+from .sync import _KLINE_SOURCE_COLS
 
 
 def _symbol_to_sina(symbol: str) -> str:
@@ -29,7 +34,9 @@ def _fetch_akshare_sina(symbol: str, start: str, end: str) -> pd.DataFrame:
     df = raw.copy()
     df["date"] = pd.to_datetime(df["date"])
     df = df.set_index("date")
-    df = df[["open", "high", "low", "close", "volume"]]
+    # 🔴 按契约取交集保留 amount（旧版硬编码 5 列会丢掉成交额，与 sync.py 同型缺陷）。
+    #    outstanding_share/turnover 不在 daily_kline 表结构内，按契约排除。
+    df = df[[c for c in _KLINE_SOURCE_COLS if c in df.columns]]
     df = df.sort_index()
     return df
 

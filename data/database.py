@@ -612,6 +612,32 @@ def _write_kline_df(conn, write_df: pd.DataFrame) -> int:
     return len(w)
 
 
+# 🔴 「写入口静默丢列」防线：这些 source 的上游本应带成交额 amount。若写进来的 df
+# 没有 amount 列，insert_kline* 会兜底写 None —— 历史上正是如此静默制造了
+# 20,717 行 NULL（2026-09-15~18 / 09-28），数周无人发现。
+# 现改为「每个 source 只警告一次」，让这类缺陷当天可见。
+# 根因修在 data/sync.py 与 data/fetcher.py（保留 amount）；本告警是纵深防御。
+# 不含 yfinance：其上游（yf.Ticker.history）本就没有成交额字段。
+_SOURCES_REQUIRING_AMOUNT = ("akshare", "tdx", "qfq")
+_AMOUNT_MISSING_WARNED: set[str] = set()
+
+
+def _warn_missing_amount(source: str) -> None:
+    """df 缺 amount 列且 source 本应带成交额时，只打印一次告警（按 source 去重）。
+
+    只做告警，**不改变任何返回值与数据行为**（兜底仍写 None）。
+    """
+    if source not in _SOURCES_REQUIRING_AMOUNT:
+        return
+    if source in _AMOUNT_MISSING_WARNED:
+        return
+    _AMOUNT_MISSING_WARNED.add(source)
+    print(f"[database][WARN] source={source!r} 写入的 df 缺少 amount 列，"
+          f"daily_kline.amount 将被写成 NULL（写入口静默丢列防线）。"
+          f"请检查上游取数是否裁掉了 amount；已污染数据可用 "
+          f"tools/backfill_kline_amount.py 回填。")
+
+
 def insert_kline(symbol: str, df: pd.DataFrame, source: str = "akshare") -> int:
     """
     将一只股票的日线数据写入 daily_kline 表（upsert 语义：主键冲突时更新）。
@@ -640,6 +666,7 @@ def insert_kline(symbol: str, df: pd.DataFrame, source: str = "akshare") -> int:
         # 兼容无 amount 的数据源（akshare），SQL 引用 amount 需要有此列
         if "amount" not in write_df.columns:
             write_df["amount"] = None
+            _warn_missing_amount(source)
         write_df["symbol"] = symbol
         write_df["source"] = source
         write_df["trade_date"] = write_df.index  # index 是 date
@@ -672,6 +699,7 @@ def insert_kline_batch(records: list[dict]) -> int:
         write_df = df[base_cols].copy()
         if "amount" not in write_df.columns:
             write_df["amount"] = None
+            _warn_missing_amount(rec.get("source", "akshare"))
         write_df["symbol"] = rec["symbol"]
         write_df["source"] = rec.get("source", "akshare")
         write_df["trade_date"] = write_df.index
