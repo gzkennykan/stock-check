@@ -4,7 +4,7 @@ import pandas as pd
 from datetime import datetime
 
 from data.database import get_latest_trading_date, get_stocks_in_db, get_stock_name_map, today_or_latest_trading_day
-from utils import round_df
+from utils import round_df, rename_strict
 from data.factors import compute_composite_ranking
 from data.correlation import (
     compute_full_correlation_matrix, find_low_correlation_pairs,
@@ -155,13 +155,17 @@ def _render_factor_ranking():
         display = df.copy()
         names = get_stock_name_map()
         display["名称"] = display["symbol"].map(names).fillna("")
-        display = display.rename(columns={
+        # compute_composite_ranking 只保证 symbol/rank/composite（data/factors.py:357-377）；
+        # 其余因子列随对应子因子是否非空而条件出现 → 显式声明为可选。
+        display = rename_strict(display, {
             "symbol": "代码", "rank": "排名", "composite": "综合分",
             "mom_score": "动量分", "mom_5d": "5日动量%", "mom_20d": "20日动量%",
             "vol_score": "波动率分", "vol_score_raw": "量能分", "vol5_ratio": "量比",
             "trend_score": "趋势分", "ma20_dist": "MA20偏离%",
             "dd_score": "回撤分", "max_dd_60d": "60日回撤%",
-        })
+        }, where="tabs/tab16_advanced.py:多因子完整排名",
+           optional={"mom_score", "mom_5d", "mom_20d", "vol_score", "vol_score_raw",
+                     "vol5_ratio", "trend_score", "ma20_dist", "dd_score", "max_dd_60d"})
         # 代码+名称排最前面
         cols = [c for c in display.columns]
         priority = ["代码", "名称"]
@@ -288,12 +292,13 @@ def _render_industry_rotation():
 
             # 完整表格
             with st.expander(f"完整行业排名 ({len(mom)} 个)"):
-                display = mom.rename(columns={
+                # compute_industry_momentum 固定产出这 7 列（data/industry_db.py:231-235）。
+                display = rename_strict(mom, {
                     "industry": "行业", "rank": "排名",
                     "composite_momentum": "综合动量",
                     "ret_5d": "5日%", "ret_10d": "10日%",
                     "ret_20d": "20日%", "ret_60d": "60日%",
-                })
+                }, where="tabs/tab16_advanced.py:行业动量完整排名")
                 st.dataframe(round_df(display), width='stretch', hide_index=True)
 
     # ── 行业轮动热力图 ──
@@ -452,13 +457,17 @@ def _render_correlation():
         st.markdown("**低相关对（最优组合）**")
         low = find_low_correlation_pairs(corr, 10)
         if not low.empty:
-            st.dataframe(round_df(low.rename(columns={"stock_a": "A", "stock_b": "B", "correlation": "相关度"})),
+            st.dataframe(round_df(rename_strict(
+                low, {"stock_a": "A", "stock_b": "B", "correlation": "相关度"},
+                where="tabs/tab16_advanced.py:低相关对")),
                          width='stretch', hide_index=True)
     with col_b:
         st.markdown("**对冲对（负相关>0.3）**")
         hedge = find_hedge_pairs(corr, 10)
         if not hedge.empty:
-            st.dataframe(round_df(hedge.rename(columns={"stock_a": "A", "stock_b": "B", "correlation": "负相关"})),
+            st.dataframe(round_df(rename_strict(
+                hedge, {"stock_a": "A", "stock_b": "B", "correlation": "负相关"},
+                where="tabs/tab16_advanced.py:对冲对")),
                          width='stretch', hide_index=True)
 
     # 聚类
@@ -562,10 +571,11 @@ def _render_batch_backtest():
     st.plotly_chart(fig, width='stretch', key="bb_chart")
 
     display = _add_names(r)
-    display = display.rename(columns={
+    # run_sector_backtest 固定产出这 7 列（data/batch_backtest.py:67-85）→ 全部必需。
+    display = rename_strict(display, {
         "symbol": "代码", "rank": "排名", "total_return": "总收益%",
         "sharpe": "夏普", "max_dd": "最大回撤%", "win_rate": "胜率%", "trades": "交易数",
-    })
+    }, where="tabs/tab16_advanced.py:批量回测排名")
     st.dataframe(round_df(display), width='stretch', hide_index=True)
 
 
@@ -641,10 +651,13 @@ def _render_quant_signals():
         fbt = st.session_state["factor_backtest_result"]
         if isinstance(fbt, pd.DataFrame) and not fbt.empty:
             st.caption("按综合评分分三组（Top 33% / Mid / Bottom 33%），对比未来收益")
-            display = fbt.rename(columns={
+            # backtest_factor_returns 恒有 period；top/bottom/spread/factor_valid 仅当
+            # 两个分组都有前向数据时才生成（data/signals.py:250-255）→ 声明为可选。
+            display = rename_strict(fbt, {
                 "period": "周期", "top": "高分组%", "bottom": "低分组%",
                 "spread": "超额收益%", "factor_valid": "有效",
-            })
+            }, where="tabs/tab16_advanced.py:因子有效性表",
+               optional={"top", "bottom", "spread", "factor_valid"})
             st.dataframe(round_df(display), width='stretch', hide_index=True)
             valid_count = fbt["factor_valid"].sum() if "factor_valid" in fbt.columns else 0
             if valid_count > 0:
@@ -772,12 +785,15 @@ def _render_fund_flow():
         if "turnover_rate" in tbl.columns:
             tbl["turnover_rate"] = tbl["turnover_rate"].round(2)
 
-        tbl = tbl.rename(columns={
+        # date/close/pct_change 在上方已被直接取用（硬必需）；其余列上游按存在性提供。
+        tbl = rename_strict(tbl, {
             "date": "日期", "close": "收盘价", "pct_change": "涨跌幅(%)",
             "主力净额": "净额(亿)", "capital_inflow": "流入(亿)",
             "capital_outflow": "流出(亿)", "turnover": "成交额(亿)",
             "turnover_rate": "换手率(%)",
-        })
+        }, where="tabs/tab16_advanced.py:个股资金流明细",
+           optional={"主力净额", "capital_inflow", "capital_outflow", "turnover",
+                     "turnover_rate"})
 
         st.dataframe(
             round_df(tbl), width='stretch', hide_index=True,

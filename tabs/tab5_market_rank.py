@@ -1,7 +1,8 @@
 """Tab 5: 资金排名 — 资金净额/成交额 TOP50"""
 import streamlit as st
 from data.screener import get_fund_flow_data, get_stock_list, get_top_turnover
-from utils import fmt_yuan, search_stocks, format_stock_display, style_pct_col
+from utils import (fmt_yuan, search_stocks, format_stock_display, style_pct_col,
+                   rename_strict)
 
 VIEWS = {
     "inflow": {"title": "资金净流入 TOP50", "source": "同花顺"},
@@ -85,7 +86,12 @@ def render():
 
     # 去掉原始「成交额(元)」列（避免大数字显示成科学计数法），统一用「成交额」亿格式
     display = display.drop(columns=["成交额(元)"], errors="ignore")
-    display = display.rename(columns={"成交额显示": "成交额"})
+    # 必需：两分支都会写「成交额显示」—— else 分支无条件写；inflow/outflow 分支虽由
+    # `if "turnover" in display.columns` 守卫，但 get_fund_flow_data 恒带 turnover
+    # （SQL `COALESCE(k.amount,0) AS turnover`，见 data/screener.py:360；两处空表兜底
+    # 亦显式声明 turnover；keep 列表含 turnover）。
+    display = rename_strict(display, {"成交额显示": "成交额"},
+                            where="tabs/tab5_market_rank.py:资金排名表")
 
     col_cfg = {"涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%")}
     if "最新价" in display.columns:

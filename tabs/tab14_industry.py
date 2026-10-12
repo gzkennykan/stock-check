@@ -9,7 +9,7 @@ from data.industry import (
 
 import plotly.graph_objects as go
 from visualization.plotly_charts import plot_horizontal_bars
-from utils import round_df
+from utils import round_df, rename_strict
 from ui.theme import UP, DOWN, WARN, FLAT, DIVERGING_5, DIVERGING_12
 
 
@@ -527,10 +527,12 @@ def render():
                 st.plotly_chart(fig_out, width='stretch')
 
             st.subheader("全部行业资金流向排名")
-            display = rotation.rename(columns={
+            # analyze_industry_rotation() 固定产出这 4 列（data/industry.py:328-334），
+            # 且上方已 guard rotation 非空 → 全部必需。
+            display = rename_strict(rotation, {
                 "流入资金(亿)": "流入(亿)", "流出资金(亿)": "流出(亿)",
                 "净额(亿)": "净额(亿)", "领涨股涨幅(%)": "领涨股涨幅(%)",
-            })
+            }, where="tabs/tab14_industry.py:行业资金流向排名")
             st.dataframe(round_df(display), width='stretch', hide_index=True,
                          column_config={
                              "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),

@@ -7,7 +7,7 @@ from data.signal_tracker import validate_signals, summarize_validation
 from data.database import get_signal_records
 from data.factors import compute_composite_ic_series, suggest_weights_from_ic
 from data.ml_factors import build_as_of_dates
-from utils import round_df
+from utils import round_df, rename_strict
 from ui.components import conclusion_card, loading_state, significance_card
 from ui.theme import UP, DOWN, FLAT, WARN, rgba
 
@@ -275,19 +275,21 @@ def render():
         for c in ("fwd_return", "bench_return", "excess_return"):
             if c in show.columns:
                 show[c] = show[c].apply(lambda x: f"{x*100:+.2f}%" if pd.notna(x) else "N/A")
-        show = show.rename(columns={
+        # validate_signals 每行都写全这 8 个键（data/signal_tracker.py:98-107）→ 全部必需。
+        show = rename_strict(show, {
             "signal_date": "信号日", "symbol": "代码", "name": "名称",
             "source": "来源", "forward_days": "周期",
             "fwd_return": "前向收益", "bench_return": "基准收益", "excess_return": "超额收益",
-        })
+        }, where="tabs/tab_signal_validation.py:信号明细")
         st.dataframe(show, width='stretch', hide_index=True)
 
     # ── 最近记录 ──
     st.subheader("🕐 最近信号记录")
     recent = recs.head(100).copy()
     recent["signal_date"] = recent["signal_date"].dt.strftime("%Y-%m-%d")
-    recent = recent.rename(columns={
+    # get_signal_records 的 SQL 固定选出这 6 列（data/database.py:932-933）→ 全部必需。
+    recent = rename_strict(recent, {
         "signal_date": "信号日", "symbol": "代码", "name": "名称",
         "source": "来源", "signal_price": "信号价", "score": "评分",
-    })
+    }, where="tabs/tab_signal_validation.py:最近信号记录")
     st.dataframe(round_df(recent), width='stretch', hide_index=True)

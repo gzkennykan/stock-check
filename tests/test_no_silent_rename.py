@@ -53,16 +53,10 @@ _SCAN_DIRS = ("tabs", "ui")
 
 # ── 存量豁免登记：文件 → 允许的「裸 rename(columns=...)」调用数 ──
 # 🔴 只减不增。迁移一格就把计数减 1；归零即删除该条。
-_ALLOWED_SILENT_RENAME: dict[str, int] = {
-    "tabs/tab12_northbound.py": 1,
-    "tabs/tab14_industry.py": 1,
-    "tabs/tab15_database.py": 1,
-    "tabs/tab16_advanced.py": 7,
-    "tabs/tab5_market_rank.py": 1,
-    "tabs/tab_screener.py": 3,
-    "tabs/tab_signal_validation.py": 2,
-    "tabs/tab_watchlist.py": 1,
-}
+# ✅ 2026-10-12：批次 2 完成 —— tabs/ 与 ui/ 下 24 处裸 rename **已全部迁移**，
+#    登记表清空 ⇒ 本守卫进入**零容忍**状态（任何新增裸 rename 立即报红）。
+#    后续若确需临时豁免，必须在此登记并在 PR 说明原因。
+_ALLOWED_SILENT_RENAME: dict[str, int] = {}
 
 
 def _repo_root() -> Path:

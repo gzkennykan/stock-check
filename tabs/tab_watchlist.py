@@ -7,7 +7,7 @@ from data.database import (
     add_to_watchlist, remove_from_watchlist, get_watchlist, get_stock_name_map,
 )
 from data.screener import get_stock_list
-from utils import round_df, render_table
+from utils import round_df, render_table, rename_strict
 
 
 @st.cache_data(ttl=60)
@@ -130,12 +130,14 @@ def render():
         display = display.sort_values("pct_change", ascending=sort_asc)
 
     # 格式化
-    display = display.rename(columns={
+    # code/note 由上方直接取用（硬必需）；其余列 show_cols 已按存在性过滤 → 可选。
+    display = rename_strict(display, {
         "code": "代码", "price": "最新价", "pct_change": "涨跌幅(%)",
         "volume": "成交量(手)", "turnover": "成交额",
         "pe": "PE", "market_cap": "市值",
         "note": "备注",
-    })
+    }, where="tabs/tab_watchlist.py:自选股行情表",
+       optional={"price", "pct_change", "volume", "turnover", "pe", "market_cap"})
 
     display = round_df(display)
 

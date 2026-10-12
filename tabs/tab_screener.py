@@ -5,7 +5,8 @@ from datetime import datetime
 from data.screener import get_combined_data, smart_screen, get_industry_list
 from data.factors import compute_trend_score, compute_ambush_score
 from data.signal_tracker import record_signals
-from utils import fmt_yuan, format_stock_display, style_pct_col, round_df
+from utils import (fmt_yuan, format_stock_display, style_pct_col, round_df,
+                   rename_strict)
 
 # 基本面逐只 HTTP 取数较慢，不能全市场扫（5,000+ 只会卡死），限制扫描上限为 500 只。
 # 取数前会先按用户选定排序列排序再截断，避免沿用代码序（沪市优先）造成系统性偏差。
@@ -162,7 +163,9 @@ def _render_filter_mode(combined: pd.DataFrame):
         prog.empty()
 
         if fin_rows:
-            fin_df = pd.DataFrame(fin_rows).rename(columns={"_match_code": "code"})
+            # 上方 fdata["_match_code"] = code 逐行写入 → 必需（丢它会直接毁掉 merge）。
+            fin_df = rename_strict(pd.DataFrame(fin_rows), {"_match_code": "code"},
+                                   where="tabs/tab_screener.py:基本面合并")
             # fetch_financial_indicators 的 API 路径会附带 name 键，
             # 与 result 本身的 name 列冲突产生 name_x/name_y，这里丢弃 fin_df 的 name
             if "name" in fin_df.columns:
@@ -381,12 +384,15 @@ def _render_factor_mode():
     names = get_stock_name_map()
     show = ranking.head(int(topn)).copy()
     show["名称"] = show["symbol"].map(names).fillna("")
-    show = show.rename(columns={
+    # compute_composite_ranking 只保证 symbol/rank/composite；其余因子列条件出现。
+    show = rename_strict(show, {
         "symbol": "代码", "rank": "排名", "composite": "综合分",
         "mom_score": "动量分", "mom_20d": "20日动量%",
         "vol_score": "波动率分", "trend_score": "趋势分",
         "dd_score": "回撤分", "max_dd_60d": "60日回撤%",
-    })
+    }, where="tabs/tab_screener.py:多因子排名表",
+       optional={"mom_score", "mom_20d", "vol_score", "trend_score",
+                 "dd_score", "max_dd_60d"})
     cols = [c for c in ["代码", "名称", "排名", "综合分", "动量分", "20日动量%",
                         "波动率分", "趋势分", "回撤分", "60日回撤%"] if c in show.columns]
     st.dataframe(round_df(show[cols]), width='stretch', hide_index=True,
@@ -397,7 +403,10 @@ def _render_factor_mode():
                  })
 
     if st.button("📝 记录 TOP 信号（用于后验证）", key="fm_record_signal", width='stretch'):
-        rec = ranking.head(30).rename(columns={"symbol": "code", "composite": "score"})
+        # 🔴 这里是「写信号记录」入口：symbol/composite 静默丢失会把脏数据写进
+        #    signal_records（比崩溃更坏）→ 必须 strict。
+        rec = rename_strict(ranking.head(30), {"symbol": "code", "composite": "score"},
+                            where="tabs/tab_screener.py:记录TOP信号")
         n = record_signals(rec, source="factor", top_n=30, score_col="score")
         st.success(f"已记录 {n} 条信号，可在「信号验证」页查看 T+N 后表现")
 

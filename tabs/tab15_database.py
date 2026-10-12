@@ -15,6 +15,7 @@ from data.tdx_reader import (
 from data.sync import sync_daily, sync_from_tdx
 from config import DATA_DIR, DB_PATH
 from ui.theme import INFO, MUTED, WARN
+from utils import rename_strict
 
 
 def _render_stats():
@@ -63,11 +64,12 @@ def _render_stock_list():
     display = df.copy()
     display["data_start"] = display["data_start"].dt.strftime("%Y-%m-%d")
     display["data_end"] = display["data_end"].dt.strftime("%Y-%m-%d")
-    display = display.rename(columns={
+    # get_stocks_in_db 的 SQL 固定产出这 6 列（data/database.py:1776-1781）→ 全部必需。
+    display = rename_strict(display, {
         "symbol": "代码", "name": "名称", "market": "市场",
         "data_start": "起始日期", "data_end": "结束日期",
         "rows": "数据行数",
-    })
+    }, where="tabs/tab15_database.py:股票列表")
 
     st.dataframe(
         display,
