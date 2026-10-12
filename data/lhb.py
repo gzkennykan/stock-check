@@ -45,34 +45,50 @@ def _today_str() -> str:
     return datetime.now().strftime("%Y%m%d")
 
 
+#: 上游（akshare ``stock_lhb_detail_daily_sina`` 已归一）日榜列名 → 本模块业务列名。
+#: **按列名取列，严禁按位置/序号**：上游列序一旦漂移，按位置会静默错列；按列名则响亮失败。
+#: 实测 2026-10-09 / 2026-10-12 上游列名恒为这 7 个（另有 ``序号``，本模块不使用）。
+_LHB_DAILY_SRC_MAP = {
+    "股票代码": "code", "股票名称": "name", "收盘价": "close",
+    "对应值": "pct_change", "成交量": "volume", "成交额": "turnover", "指标": "reason",
+}
+
+
 @retry(times=2, delay=1.0)
 def _fetch_lhb_daily_sina(date: str) -> pd.DataFrame:
-    """封装 AKShare stock_lhb_detail_daily_sina，按位置索引映射列（避免列名编码问题）"""
+    """封装 AKShare stock_lhb_detail_daily_sina；**按列名**映射列（缺列响亮失败）。"""
     import akshare as ak
     try:
         raw = ak.stock_lhb_detail_daily_sina(date=date)
+    except KeyError as e:
+        # 🔴 上游该日**尚无**数据：新浪页面 div.list 里 0 张 list_table → akshare 内部
+        #    big_df 为空 → big_df["股票代码"] 抛 KeyError（akshare/stock_feature/
+        #    stock_lhb_sina.py:41）。这是**合法空日**（盘后发布晚于 18:00 / 周末 / 未来日），
+        #    不是故障 → info 级即可。
+        #    ⚠️ KeyError 也可能是上游**真改版**的信号（列名变了）；但当前实测的 KeyError
+        #       全部来自空页。真改版会被下方「按列名取列 + 缺列 raise」接住 → 响亮失败，
+        #       不会被这里吞掉。
+        logger.info("龙虎榜该日无数据（上游空页）date=%s: %r", date, e)
+        return pd.DataFrame()
     except Exception as e:
-        # akshare 内部会因上游偶发缺列（如 '股票代码'）抛 KeyError——间歇性脏数据，
-        # 不应让整批龙虎榜同步失败：记日志并跳过该日（返回空表），由上层 DB 缓存兜底。
         logger.warning("龙虎榜接口调用失败，跳过该日 date=%s: %r", date, e)
         return pd.DataFrame()
 
     if raw is None or raw.empty:
         return pd.DataFrame()
 
-    # 按位置取列，不依赖列名（避免编码问题）
-    ncols = raw.shape[1]
-    if ncols < 8:
-        return pd.DataFrame()
+    missing = [zh for zh in _LHB_DAILY_SRC_MAP if zh not in raw.columns]
+    if missing:
+        # 缺列 → 响亮失败。绝不用位置索引掩盖列序/列名漂移
+        # （同族做法见 tests/test_no_positional_insert.py）。
+        raise ValueError(f"龙虎榜上游列缺失 {missing}；实得列 {list(raw.columns)}")
 
-    df = pd.DataFrame()
-    df["code"] = raw.iloc[:, 1].astype(str).str.strip()
-    df["name"] = raw.iloc[:, 2].astype(str).str.strip()
-    df["close"] = pd.to_numeric(raw.iloc[:, 3], errors="coerce")
-    df["pct_change"] = pd.to_numeric(raw.iloc[:, 4], errors="coerce")
-    df["volume"] = pd.to_numeric(raw.iloc[:, 5], errors="coerce")
-    df["turnover"] = pd.to_numeric(raw.iloc[:, 6], errors="coerce")
-    df["reason"] = raw.iloc[:, 7].astype(str).str.strip()
+    # 按列名（而非位置/序号）取列并重命名，再做类型归一。
+    df = raw[list(_LHB_DAILY_SRC_MAP)].rename(columns=_LHB_DAILY_SRC_MAP).copy()
+    for c in ("code", "name", "reason"):
+        df[c] = df[c].astype(str).str.strip()
+    for c in ("close", "pct_change", "volume", "turnover"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
 
     df = df.sort_values("turnover", ascending=False).drop_duplicates(subset="code", keep="first")
     return df

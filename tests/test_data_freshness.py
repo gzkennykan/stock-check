@@ -219,6 +219,28 @@ def test_ml_factor_cache_is_show_only():
     assert row["is_violation"] is False
 
 
+def test_stock_news_is_show_only():
+    """``stock_news`` 必须归「仅展示」（非 daily，max_lag=None），不参与报警。
+
+    理由（实测）：它是「个股新闻**按需缓存**」—— 每日刷新目标 = 表内**已有** symbol
+    （``tools/sync_market_extras.py::_news_symbols``），覆盖随用户查过哪些票而变（实测全表
+    仅 1 个 symbol），**不是市场级日频表**，其滞后取决于被跟踪票的公告节奏 → 定不出稳定阈值。
+    旧配置（daily + max_lag=2）下它曾是 ``(8)`` 退出码 4 的**唯一**来源 ⇒ 「rc=4」失去区分度。
+
+    证伪力：把它改回 daily → 本用例立刻变红（同时 ``test_daily_have_threshold_others_none``
+    也会因 max_lag=None 而红）。
+    """
+    specs = {s.table: s for s in fresh.TABLE_SPECS}
+    spec = specs["stock_news"]
+    assert spec.category != "daily"
+    assert spec.max_lag is None
+    row = fresh.evaluate_freshness([{
+        "table": "stock_news", "date_col": "pub_date", "category": spec.category,
+        "last_value": "2026-09-30", "lag": 3, "max_lag": spec.max_lag, "note": ""}])[0]
+    assert row["status"] == "info"
+    assert row["is_violation"] is False
+
+
 def test_table_specs_include_ledger_and_em_backfill():
     """两张覆盖盲区表（``trade_ledger`` / ``fund_flow_daily_em``）必须真的在 ``TABLE_SPECS`` 里。
 

@@ -3,9 +3,13 @@
 背景
 ----
 本库 23 张业务表（含交易台账 ``trade_ledger`` 与一次性回填的 ``fund_flow_daily_em``），
-其中一批是「一次性回填、无常驻更新链路」，正在**静默变旧**（实测：``northbound_flow``
-停更 38 个交易日、``stock_news`` 7 个、``margin_data`` 3 个）。对量化系统而言，
+其中一批是「一次性回填、无常驻更新链路」，会**静默变旧**。对量化系统而言，
 「看着有数据、其实过期」比空表更危险。
+
+⚠️ 上一段**刻意不写任何具体表的滞后数字**。本文件此前把「``northbound_flow`` 停更 38 个
+交易日、``stock_news`` 7 个、``margin_data`` 3 个」当背景写死，等 ``2d067de`` 给这些表接上
+每日链路后，这段背景就成了误导（2026-10-12 实测已分别变成 0 / 3 / 1）。若必须举历史例，
+**务必带日期**（例：「2026-10-01 时 ``northbound_flow`` 曾停更 38 个交易日」），否则必过期。
 本工具做一次**能长期跑**的巡检：对每张表报「最新业务日期 / 滞后(交易日) / 阈值 / 状态」。
 
 🔴 核心设计（本任务的灵魂）：基准日取「库内最新交易日」，**绝不用 `date.today()`**
@@ -102,7 +106,8 @@ class TableSpec:
 
 
 #: 日频表统一阈值 = 1 个交易日（允许当日尚未同步）；
-#: 「按需触发」的表（industry_spot / lhb_daily / zt_pool_daily / stock_news）放宽到 2。
+#: 「按需触发」但**确属市场级日频**的表（industry_spot / lhb_daily / zt_pool_daily）放宽到 2。
+#: ⚠️ ``stock_news`` 曾在此列，2026-10-12 已移出 daily（理由见其 TableSpec 的 note）。
 _MAX_LAG_CORE = 1
 _MAX_LAG_ONDEMAND = 2
 
@@ -123,7 +128,19 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
     TableSpec("northbound_flow", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向资金"),
     TableSpec("lhb_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "龙虎榜（按需触发）"),
     TableSpec("zt_pool_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "涨停池（按需触发）"),
-    TableSpec("stock_news", "pub_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "个股新闻（按需触发）"),
+    # 🔴 ``stock_news`` 由 daily 改为 static（只展示不报警），2026-10-12 裁定。理由（全部实测）：
+    #   它**不是市场级日频表**，而是「个股新闻**按需缓存**」—— 每日刷新的目标集合 = 表内
+    #   **已有** symbol（``tools/sync_market_extras.py::_news_symbols``），覆盖范围随用户查过
+    #   哪些票而变（实测全表仅 1 个 symbol：600000、52 行）。恰巧该票自 2026-09-30 起无公告
+    #   ⇒ 每日刷新恒写 0 行 ⇒ lag 单调增长 ⇒ 旧配置下它**是 (8) 退出码 4 的唯一来源**
+    #   （其余 10 张 daily 表全在阈内），于是「rc=4」不再表示「有新问题」——回归到
+    #   ``fund_flow_daily_em`` / ``ml_factor_cache`` 归 internal 的同一理由：**狼来了会让
+    #   真告警失敏**。
+    #   ⚠️ 已知代价：非 daily 类别**不算 lag**（显示 ``-``），故本表滞后**数字**不再展示，
+    #   只显示最新业务日期。若将来要恢复该数字，应新增「低优先展示类」，
+    #   **不要**把它放回 daily（放回去 = 退出码重新被钉死在 4）。
+    TableSpec("stock_news", "pub_date", CATEGORY_STATIC, None,
+              "个股新闻按需缓存（刷新集合 = 表内已有 symbol，非市场级日频表；停更≠系统故障）"),
     TableSpec("industry_spot", "snapshot_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "行业快照（按需触发）"),
     # ── periodic（只展示不报警） ──
     TableSpec("financial_data", "report_period", CATEGORY_PERIODIC, None,
@@ -543,7 +560,7 @@ def print_report(report):
     print(f"  巡检时间   : {report['checked_at']}")
     print(f"  基准交易日 : {report['base_date']}（基于 {report['n_trading_days']} 个交易日，"
           f"{report['calendar_first']} ~ {report['calendar_last']}）")
-    print(f"  说明       : 基准日取自 daily_kline 最新交易日，滞后按【交易日】计，长假不误报。")
+    print("  说明       : 基准日取自 daily_kline 最新交易日，滞后按【交易日】计，长假不误报。")
     print()
     header = f"{'表名':<22}{'日期列':<15}{'最新业务日期':<15}{'lag(交易日)':>11}{'阈值':>7}  状态"
     print(header)

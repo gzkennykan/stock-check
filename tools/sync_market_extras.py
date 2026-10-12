@@ -26,9 +26,12 @@
 参照 ``data/fund_flow.py::decide_snapshot_write`` 的范式：**归属日 = 库内最新交易日**
 （``daily_kline.MAX(trade_date)``），不是 wall-clock。
 
-* ``lhb_daily`` / ``industry_spot`` 的日期**由 wall-clock 决定**（``lhb._today_str()`` /
-  ``industry.fetch_industry_spot`` 的 ``date.today()``）→ 非交易日跑会写出「非交易日快照」。
-  故本工具对这两项加守卫：``date.today() != base_date`` 时 **不调用、直接 skip**（不算失败）。
+* ``industry_spot`` 的日期**由 wall-clock 决定**（``industry.fetch_industry_spot`` 的
+  ``date.today()``）→ 非交易日跑会写出「非交易日快照」。故本工具对该项加守卫：
+  ``date.today() != base_date`` 时 **不调用、直接 skip**（不算失败）。
+* ``lhb_daily`` 已改为**逐日回补**（``_run_lhb``，日期取自 ``daily_kline`` 交易日历，
+  而非 wall-clock 单日），故**不再**加上述守卫：非交易日也应继续回补
+  （周末可补到周五漏掉的当日数据）。
 * ``northbound_flow`` / ``northbound_summary`` / ``margin_data`` / ``stock_news`` 的日期来自
   数据源（真实交易日）→ 无此风险。
 * 若某项跑完「一行没写、MAX 日期也没前进」→ 记为 ``SKIP``（理由「无新数据」），不算失败。
@@ -43,6 +46,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 import time
 from collections.abc import Callable
@@ -53,6 +57,8 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
+
+logger = logging.getLogger(__name__)
 
 EXIT_OK = 0        # 全部成功（含合法 skip）
 EXIT_USAGE = 2     # 参数错误（未知 --only / --db 不存在）
@@ -90,9 +96,67 @@ def _run_margin(base_date: str | None, today: str) -> object:
     return m.get_margin_market(force_refresh=True)
 
 
+#: 单次回补最多向上游发起的请求数（= 最多补的交易日数）。
+#: 理由：一次运行最多 30 次上游请求，防止「表为空 / 历史超长」时横扫；历史空洞
+#: **只补窗口内的**，更早的空洞不追（要追另开专门的回填脚本）。
+_LHB_BACKFILL_MAX_DAYS = 30
+
+
 def _run_lhb(base_date: str | None, today: str) -> object:
+    """按交易日**逐日回补** lhb_daily（只补最近 ``_LHB_BACKFILL_MAX_DAYS`` 个交易日窗口内的缺失日）。
+
+    为什么必须回补：龙虎榜盘后才发布，18:00 跑计划任务时**当日页常为空**
+    （akshare KeyError → 空表）。若只取 today，该日将**永久缺失**（次日只取次日）——
+    实测库内已有 7 个交易日缺口（09-21/22/23/24、09-29、10-08、10-12）。
+
+    🔴 单条统一规则，同时兜住「表为空」与「历史有空洞」两种情形：
+
+        recent   = 日历[-_LHB_BACKFILL_MAX_DAYS:]        # 只看最近 30 个交易日
+        existing = lhb_daily 已有的 trade_date 集合
+        todo     = [d for d in recent if d not in existing]
+
+    * 表为空 → ``todo`` = 窗口内全部（≤30）；
+    * 历史有空洞 → 只补缺的那些。
+
+    设计记录（为何不用「只向前回补 ``d > last``」）：``last = MAX(trade_date)``
+    可能落在**历史中段**——实测 2026-10-09，其下仍有 09-21…10-08 共 6 个空洞；
+    ``d > last`` 只取 10-09 之后的日期，会永久漏掉 MAX 之前的空洞。故这里用
+    「缺失集合」而非「> last」。日历**取自 ``daily_kline`` 的 DISTINCT trade_date**
+    （升序，与 ``check_data_freshness.choose_base_date`` 同源），**绝不用 date.today()**；
+    上界 = 日历末交易日，**不依赖入参 ``base_date``**。
+
+    单日失败只 ``logger.warning`` 留痕、不拖垮其余日（结果里带上该日错误）；
+    ``todo`` 为空 → **零请求**，返回空列表。
+    """
+    import data.database as dbmod
     import data.lhb as m
-    return m.get_lhb_daily(force_refresh=True)
+
+    conn = dbmod.get_connection(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT trade_date FROM daily_kline "
+            "WHERE trade_date IS NOT NULL ORDER BY trade_date").fetchall()
+        calendar = [r[0] for r in rows if r[0] is not None]
+        existing = {r[0] for r in conn.execute(
+            "SELECT DISTINCT trade_date FROM lhb_daily").fetchall() if r[0] is not None}
+    finally:
+        conn.close()                                   # 读完即关
+
+    recent = calendar[-_LHB_BACKFILL_MAX_DAYS:]
+    todo = [d for d in recent if d not in existing]
+    if not todo:
+        return []
+
+    results: list[dict] = []
+    for d in todo:
+        try:
+            df = m.get_lhb_daily(date=d.strftime("%Y%m%d"), force_refresh=True)
+            results.append({"date": d.isoformat(),
+                            "rows": 0 if df is None else len(df)})
+        except Exception as e:                         # 单日失败不拖垮其余日
+            logger.warning("龙虎榜回补单日失败 date=%s: %r", d, e)
+            results.append({"date": d.isoformat(), "error": repr(e)[:200]})
+    return results
 
 
 def _run_industry_spot(base_date: str | None, today: str) -> object:
@@ -130,9 +194,12 @@ ITEMS: tuple[RefreshItem, ...] = (
     RefreshItem("margin", "margin_data", "trade_date",
                 ("insert_margin_data",), _run_margin,
                 aliases=("margin_data",)),
+    # 🔴 requires_trading_day=False：回补本就该在**下一个自然日**继续 —— 比如周五
+    #    18:00 跑时当日龙虎榜页还空着，周六再跑一次就能拿到。若因「今天不是交易日」
+    #    跳过，反倒会漏。``_run_lhb`` 在 ``todo`` 为空时天然零请求，无副作用。
     RefreshItem("lhb", "lhb_daily", "trade_date",
                 ("insert_lhb_daily",), _run_lhb,
-                requires_trading_day=True, aliases=("lhb_daily",)),
+                requires_trading_day=False, aliases=("lhb_daily",)),
     RefreshItem("industry", "industry_spot", "snapshot_date",
                 ("insert_industry_spot",), _run_industry_spot,
                 requires_trading_day=True, aliases=("industry_spot",)),
