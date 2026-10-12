@@ -277,7 +277,11 @@ def test_ledger_and_em_backfill_are_show_only():
 
 
 def test_thresholds_flag_stale_but_pass_on_demand():
-    """阈值必须能区分「正常低频表」与「真停更表」（实测 lag：industry_spot=2、northbound_flow=38）。"""
+    """阈值必须能区分「正常低频表」与「大停更表」（合成场景：正常低频 lag=2、大停更 lag=38）。
+
+    注：这里的 lag=2 / lag=38 是**合成构造**（见下方 ``_seq_day`` 日历），不是任何具体表的
+    实测读数——避免把「某表当前恰好停更 N 天」这种会随业务变化的数字钉死在断言里。
+    """
     specs = {s.table: s for s in fresh.TABLE_SPECS}
     # 正常低频（按需触发）：阈值 >= 2，使实测 lag=2 判「正常」
     assert specs["industry_spot"].max_lag >= 2
@@ -388,8 +392,42 @@ def test_inspect_db_missing_file_raises(tmp_path):
 
 # ══════════════════════════ 7. 活库集成（只读；被独占则 skip） ══════════════════════════
 
+def _assert_status_lag_self_consistent(rows):
+    """断言每一行的 ``status`` 与其 ``lag`` / ``max_lag`` 自洽（**不**钉死任何具体表读数）。
+
+    规则（与 ``fresh.evaluate_freshness`` 的语义一一对应）：
+      * 非 ``daily`` 类（static/internal/event/periodic）→ ``status == "info"``
+        （「· 仅展示」系列，lag 可能为 None，**不**参与比较）。
+      * ``daily`` 且 ``lag is None``（无数据）→ ``status == "no_data"``
+        （单独处理，**绝不**把 None 拿去和阈值比较）。
+      * ``daily`` 且 ``lag is not None`` → ``status in {"ok", "stale"}`` 且
+        ``(status == "stale") == (lag > max_lag)``。
+
+    证伪力：把 ``evaluate_freshness`` 的 ok / stale 判定写反（如 ``lag > max_lag`` 判 ok /
+    ``lag <= max_lag`` 判 stale）→ 第一段「有 lag 的 daily 行」立刻触发断言，用例变红。
+    """
+    for r in rows:
+        if r["category"] != fresh.JUDGED_CATEGORY:
+            assert r["status"] == "info", r
+            continue
+        if r["lag"] is None:
+            assert r["status"] == "no_data", r
+            continue
+        assert r["max_lag"] is not None, r
+        assert r["status"] in ("ok", "stale"), r
+        assert (r["status"] == "stale") == (r["lag"] > r["max_lag"]), r
+
+
 def test_live_db_base_date_is_last_trading_day():
-    """活库：基准日必须 = 交易日历末日；北向资金必须被判「超期」（真停更事实）。"""
+    """活库：基准日必须 = 交易日历末日；且全表 ``status`` / ``lag`` 自洽。
+
+    🔴 原断言「``northbound_flow`` 必为 stale」已被业务修复**作废**：``2d067de`` 给该表接上
+    每日刷新链路（``tools/sync_market_extras.py``）后，2026-10-12 的计划任务已把它更新到当日
+    （lag=0 → ``status='ok'``）。故不再钉死任何具体表的读数，改为断言**跨全表的不变量**：
+    ``status == "stale"`` ⟺ ``lag > max_lag``（daily 类）——这样即使业务再变，用例仍承重。
+
+    证伪力：把 ``evaluate_freshness`` 的 ok / stale 判定写反 → 本用例必红。
+    """
     import config
 
     if not Path(config.DB_PATH).exists():
@@ -400,9 +438,7 @@ def test_live_db_base_date_is_last_trading_day():
         pytest.skip(f"活库不可只读打开（应用可能正在运行）：{exc}")
 
     assert report["base_date"] == report["calendar_last"]
-    rows = {r["table"]: r for r in report["rows"]}
-    assert rows["northbound_flow"]["lag"] is not None
-    assert rows["northbound_flow"]["status"] == "stale"
+    _assert_status_lag_self_consistent(report["rows"])
 
 
 # ══════════════════════════ 8. UI 冒烟（AppTest 驱动新区块） ══════════════════════════

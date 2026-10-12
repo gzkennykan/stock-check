@@ -3,9 +3,13 @@
 两处被修的自锁缺陷（见交付报告）：
 * **Bug A** ``fetch_northbound_flow`` 的 DB 优先分支原先「非空即 return」→ 库里有
   2725 行就把 API 分支锁成死代码，永远拿不到比 2026-08-06 更新的数据。
-* **Bug B** ``fetch_northbound_summary`` 的写库守卫用英文字面列名
-  （``"date" in df.columns or "trade_date" in df.columns``）碰运气，而 akshare 汇总返回
-  **中文列名** → 守卫恒假 → 即使拉到最新数据也永远不落库。
+* **Bug B**（M14 治本）``fetch_northbound_summary`` 把**两个互不相干的实体**塞进一个函数：
+  DB 分支读 ``northbound_flow``（**日总成交额**，1 行/日，全英文列），API 分支读
+  ``ak.stock_hsgt_fund_flow_summary_em()``（**沪深港通市场汇总**，4 行/日，13 中文列）。
+  叠加「非空即 return」自锁 ⇒ API 分支是死代码；而它把汇总净买额写进
+  ``northbound_flow.net_flow`` 更是**必然被 trade_date 去重跳过的死路径**。
+  M14 拆出独立表 ``northbound_summary``（PK=(trade_date, board)）后，落库目标改为
+  ``insert_northbound_summary``。
 
 🔴 证伪力映射（把下列实现改坏，对应断言必变红 —— 请勿删除这些用例）
 --------------------------------------------------------------------------------
@@ -17,14 +21,14 @@
     → ``test_db_fresh_short_circuits`` 变红（白耗网络）。
 * 新鲜度判据挪到 ``start_date``/``end_date`` 切片**之后**算
     → ``test_freshness_judged_before_range_slicing`` 变红（传入区间会改变判据语义）。
-* 汇总写库守卫改回 ``"date" in df.columns or "trade_date" in df.columns``
-    → ``test_summary_writes_with_chinese_columns`` 变红（中文列 df 不再触发写库）。
-* 汇总映射改回**按位置/序号**取列，而非按列名
-    → ``test_summary_mapping_uses_only_table_columns`` 变红（列名集合不再等于表列）。
-* 缺必需列（``交易日``）时不再响亮失败、静默写库
+* 汇总落库目标退回写 ``northbound_flow``（或不再调用 ``insert_northbound_summary``）
+    → ``test_summary_writes_with_chinese_columns`` 变红。
+* 汇总映射改回**按位置/序号**取列，或重新引入「只取北向通道」过滤
+    → ``test_summary_mapping_uses_only_table_columns`` 变红（列集/行数不再等于新表口径）。
+* 缺必需列（``交易日``/``板块``）时不再响亮失败、静默写库
     → ``test_summary_missing_required_column_fails_loudly`` 变红。
-* 北向净买额全为 0/空时仍写库（用 0 占位）
-    → ``test_summary_all_zero_net_skips_write`` 变红。
+* 汇总取数再次去写 ``northbound_flow``（污染 ``total_buy`` 序列）
+    → ``test_summary_does_not_pollute_northbound_flow`` 变红。
 """
 from __future__ import annotations
 
@@ -40,11 +44,8 @@ if str(_ROOT) not in sys.path:
 
 import data.northbound as nb
 
-# ``northbound_flow`` 表除 ``updated_at`` 外的业务列（insert SQL 会 SELECT 全部 8 列）。
-_TABLE_COLUMNS = {
-    "trade_date", "total_buy", "total_sell", "net_flow",
-    "sh_buy", "sh_sell", "sz_buy", "sz_sell",
-}
+# ``northbound_summary`` 表除 ``updated_at`` 外的业务列（= 领域层物理列映射目标）。
+_SUMMARY_TABLE_COLUMNS = set(nb._SUMMARY_TO_DB.values())
 
 
 # ───────────────────────────── 测试桩 ─────────────────────────────
@@ -197,78 +198,83 @@ def test_freshness_judged_before_range_slicing(monkeypatch):
     assert calls["api"] == 1, "新鲜度判据疑似被 start_date/end_date 切片改变语义"
 
 
-# ══════════════════════════ Bug B：按列名映射写库 ══════════════════════════
+# ══════════════════════════ Bug B：汇总 → ``northbound_summary`` 表 ══════════════════════════
 
 def test_summary_writes_with_chinese_columns(monkeypatch):
-    """喂中文列名的汇总 df（北向净额非零）→ ``insert_northbound_flow`` 必须被调用，
-    且传入 df 的列名全部落在 ``northbound_flow`` 表列内。"""
-    monkeypatch.setattr("data.database.get_northbound_flow_db",
-                        lambda n_days=1: pd.DataFrame())
+    """喂中文列名的汇总 df → ``insert_northbound_summary`` 必须被调用，
+    且传入 df 的列名为 ``northbound_summary`` 表物理列、**保留全部 4 行（含南向）**。"""
+    monkeypatch.setattr("data.database.get_northbound_summary_db",
+                        lambda: pd.DataFrame())
     monkeypatch.setattr("akshare.stock_hsgt_fund_flow_summary_em",
                         lambda: _summary_df(12.3, 5.6))
     written = []
-    monkeypatch.setattr("data.database.insert_northbound_flow",
-                        lambda df: written.append(df))
+    monkeypatch.setattr("data.database.insert_northbound_summary",
+                        lambda df: written.append(df) or len(df))
 
     out = nb.fetch_northbound_summary()
 
     assert not out.empty, "汇总内容不该被写库逻辑吞掉（返回值须原样返回）"
-    assert written, ("中文列名汇总未触发写库 —— 守卫靠英文字面列名碰运气的回归")
+    assert written, "中文列名汇总未写 northbound_summary（落库目标错表的回归）"
     cols = set(written[0].columns)
-    assert cols <= _TABLE_COLUMNS, f"写入了非表列：{cols - _TABLE_COLUMNS}"
-    assert cols == _TABLE_COLUMNS, "insert SQL 需全部 8 个业务列，缺列会 BinderException"
-    # 沪股通 + 深股通按日聚合成一行
-    assert len(written[0]) == 1
-    assert written[0].iloc[0]["net_flow"] == pytest.approx(12.3 + 5.6)
+    assert cols <= _SUMMARY_TABLE_COLUMNS, f"写入了非表列：{cols - _SUMMARY_TABLE_COLUMNS}"
+    assert cols == _SUMMARY_TABLE_COLUMNS, "写库列集应等于新表 13 个业务列"
+    assert len(written[0]) == 4, "汇总应保留全部 4 行（含南向港股通），不再只取北向"
 
 
 def test_summary_mapping_uses_only_table_columns():
-    """映射函数只产出表内业务列（**按列名**），南向港股通被排除。"""
+    """映射函数产出**物理列**（按列名），保留全部 4 行、逐板块保留、不做北向过滤/聚合。"""
     rows = nb._summary_rows_for_db(_summary_df(12.3, 5.6))
 
-    assert list(rows.columns) == list(nb._DB_FLOW_COLUMNS)
-    assert set(rows.columns) <= _TABLE_COLUMNS
-    assert len(rows) == 1                                   # 一天一行
+    assert list(rows.columns) == list(nb._SUMMARY_TO_DB.values())
+    assert set(rows.columns) == _SUMMARY_TABLE_COLUMNS
+    assert len(rows) == 4                                        # 含南向两行
     assert pd.Timestamp(rows.iloc[0]["trade_date"]) == pd.Timestamp("2026-10-09")
-    # 只累加北向两行（沪股通 12.3 + 深股通 5.6），不含南向 -23.3 / 26.2
-    assert rows.iloc[0]["net_flow"] == pytest.approx(12.3 + 5.6)
+    # 不再按日聚合：沪股通 12.3 / 深股通 5.6 各自成行（未被求和）
+    by_board = dict(zip(rows["board"], rows["net_buy"]))
+    assert by_board["沪股通"] == pytest.approx(12.3)
+    assert by_board["深股通"] == pytest.approx(5.6)
+    assert set(by_board) == {"沪股通", "深股通", "港股通(沪)", "港股通(深)"}
 
 
 def test_summary_missing_required_column_fails_loudly(monkeypatch, capsys):
-    """缺必需列（``交易日``）→ 响亮失败（打印可见原因）且**不写库**。"""
-    monkeypatch.setattr("data.database.get_northbound_flow_db",
-                        lambda n_days=1: pd.DataFrame())
-    # 英文列名 —— 恰是旧守卫会误放行的形态
+    """缺必需列（``板块``）→ 响亮失败（打印可见原因）且**不写库**。"""
+    monkeypatch.setattr("data.database.get_northbound_summary_db",
+                        lambda: pd.DataFrame())
     monkeypatch.setattr("akshare.stock_hsgt_fund_flow_summary_em",
-                        lambda: pd.DataFrame({"date": ["2026-10-09"], "x": [1.0]}))
+                        lambda: _summary_df(12.3, 5.6).drop(columns=["板块"]))
     written = []
-    monkeypatch.setattr("data.database.insert_northbound_flow",
-                        lambda df: written.append(df))
-
-    out = nb.fetch_northbound_summary()
-    captured = capsys.readouterr()
-
-    assert written == [], "缺必需列仍写库 —— 静默写半张表的回归"
-    assert "缺少必需列" in (captured.out + captured.err), "缺列未给出可见原因"
-    assert not out.empty, "写库失败不得影响返回值"
-
-
-def test_summary_all_zero_net_skips_write(monkeypatch, capsys):
-    """北向净买额全为 0（2024-08 起停止披露）→ 跳过写库，避免用 0 占位污染
-    ``fetch_northbound_flow`` 的 ``total_buy`` 序列（同日期主键去重会永久挡住真实值）。"""
-    monkeypatch.setattr("data.database.get_northbound_flow_db",
-                        lambda n_days=1: pd.DataFrame())
-    monkeypatch.setattr("akshare.stock_hsgt_fund_flow_summary_em",
-                        lambda: _summary_df(0.0, 0.0))
-    written = []
-    monkeypatch.setattr("data.database.insert_northbound_flow",
-                        lambda df: written.append(df))
+    monkeypatch.setattr("data.database.insert_northbound_summary",
+                        lambda df: written.append(df) or len(df))
 
     nb.fetch_northbound_summary()
     captured = capsys.readouterr()
 
-    assert written == [], "北向净额全 0 时仍写库 —— 会污染 total_buy 序列"
-    assert "跳过写库" in (captured.out + captured.err)
+    assert written == [], "缺必需列仍写库 —— 静默写半张表的回归"
+    combined = captured.out + captured.err
+    assert "缺少必需列" in combined, "缺列未给出可见原因"
+    assert "归一失败" in combined, "归一失败未显式打印（静默吞掉的回归）"
+
+
+def test_summary_does_not_pollute_northbound_flow(monkeypatch):
+    """汇总取数**绝不**写 ``northbound_flow``（否则 ``trade_date`` 去重会用 0 占位挡住
+    后续真实 ``total_buy``）；反复调用只走 ``insert_northbound_summary``（幂等交新表
+    DELETE+INSERT 保证，见 ``tests/test_northbound_summary.py``）。"""
+    monkeypatch.setattr("data.database.get_northbound_summary_db",
+                        lambda: pd.DataFrame())
+    monkeypatch.setattr("akshare.stock_hsgt_fund_flow_summary_em",
+                        lambda: _summary_df(12.3, 5.6))
+    flow_writes = []
+    monkeypatch.setattr("data.database.insert_northbound_flow",
+                        lambda df: flow_writes.append(df) or len(df))
+    summary_calls = {"n": 0}
+    monkeypatch.setattr("data.database.insert_northbound_summary",
+                        lambda df: summary_calls.__setitem__("n", summary_calls["n"] + 1))
+
+    nb.fetch_northbound_summary()
+    nb.fetch_northbound_summary()
+
+    assert flow_writes == [], "汇总路径污染了 northbound_flow（total_buy 序列被 0 占位挡住）"
+    assert summary_calls["n"] == 2, "反复调用应各自写 northbound_summary"
 
 
 if __name__ == "__main__":       # pragma: no cover - 手动自检入口

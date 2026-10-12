@@ -2,12 +2,12 @@
 
 问题背景
 --------
-下列 5 张表的**唯一刷新入口**是「用户手动打开某个 UI 页面」：没人点就永远不更新。
+下列 6 张表的**唯一刷新入口**是「用户手动打开某个 UI 页面」：没人点就永远不更新。
 实测（基准 = 库内最新交易日 2026-10-09）库内最新值：
 
     northbound_flow  2026-08-06     margin_data  2026-09-24
     lhb_daily        2026-09-30     industry_spot 2026-09-28
-    stock_news       2026-09-18
+    stock_news       2026-09-18     northbound_summary （新表，随本工具每交易日刷新）
 
 而上游数据源全部活着。本工具把「点 UI 才更新」变成「命令行一次性串行刷新」，
 供 ``sync_daily.bat`` 以**非阻断**方式调用。
@@ -29,14 +29,15 @@
 * ``lhb_daily`` / ``industry_spot`` 的日期**由 wall-clock 决定**（``lhb._today_str()`` /
   ``industry.fetch_industry_spot`` 的 ``date.today()``）→ 非交易日跑会写出「非交易日快照」。
   故本工具对这两项加守卫：``date.today() != base_date`` 时 **不调用、直接 skip**（不算失败）。
-* ``northbound_flow`` / ``margin_data`` / ``stock_news`` 的日期来自数据源（真实交易日）→ 无此风险。
+* ``northbound_flow`` / ``northbound_summary`` / ``margin_data`` / ``stock_news`` 的日期来自
+  数据源（真实交易日）→ 无此风险。
 * 若某项跑完「一行没写、MAX 日期也没前进」→ 记为 ``SKIP``（理由「无新数据」），不算失败。
 
 为什么 dry-run 真的不写一行
 ---------------------------
-5 个 fetcher 都在**函数体内** ``from data.database import insert_xxx``，因此在
+6 个 fetcher 都在**函数体内** ``from data.database import insert_xxx``，因此在
 ``data.database`` 模块属性上替换 ``insert_*`` 即可被 fetcher 读到。``--dry-run`` 时把
-6 个 ``insert_*`` 换成不落库的记录桩（并返回 0）；真实模式下换成「调用原函数 + 记录返回行数」
+7 个 ``insert_*`` 换成不落库的记录桩（并返回 0）；真实模式下换成「调用原函数 + 记录返回行数」
 的包装器，从而顺带拿到「本次写入行数」。
 """
 from __future__ import annotations
@@ -60,6 +61,7 @@ EXIT_FAILED = 4    # 有任一项失败（= 需人工关注）
 # 会被包装/计数的写库函数（fetcher 在函数体内按名 import，故替换模块属性即可生效）。
 _INSERT_FNS = (
     "insert_northbound_flow",
+    "insert_northbound_summary",
     "insert_margin_data",
     "insert_lhb_daily",
     "insert_industry_spot",
@@ -74,6 +76,13 @@ _INSERT_FNS = (
 def _run_northbound(base_date: str | None, today: str) -> object:
     import data.northbound as m
     return m.fetch_northbound_flow(force_refresh=True)
+
+
+def _run_northbound_summary(base_date: str | None, today: str) -> object:
+    import data.northbound as m
+    # 🔴 必须 force_refresh=True：否则 fetch_northbound_summary 的「DB 新鲜即返回」判据会
+    #    让本项**不重抓**，报告因而误判 SKIP（而实际期望是每交易日重抓一次）。
+    return m.fetch_northbound_summary(force_refresh=True)
 
 
 def _run_margin(base_date: str | None, today: str) -> object:
@@ -115,6 +124,9 @@ ITEMS: tuple[RefreshItem, ...] = (
     RefreshItem("northbound", "northbound_flow", "trade_date",
                 ("insert_northbound_flow",), _run_northbound,
                 aliases=("northbound_flow",)),
+    RefreshItem("northbound_summary", "northbound_summary", "trade_date",
+                ("insert_northbound_summary",), _run_northbound_summary,
+                aliases=("northbound_summary",)),
     RefreshItem("margin", "margin_data", "trade_date",
                 ("insert_margin_data",), _run_margin,
                 aliases=("margin_data",)),
@@ -328,10 +340,12 @@ def _parse_only(values: list[str]) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sync_market_extras",
-        description="串行刷新只靠 UI 点击才更新的市场附件表（northbound/margin/lhb/industry_spot/stock_news）",
+        description="串行刷新只靠 UI 点击才更新的市场附件表"
+                    "（northbound/northbound_summary/margin/lhb/industry_spot/stock_news）",
     )
     parser.add_argument("--only", action="append", default=[],
-                        help="只跑指定项，可多次或逗号分隔：northbound,margin,lhb,industry,news")
+                        help="只跑指定项，可多次或逗号分隔："
+                             "northbound,northbound_summary,margin,lhb,industry,news")
     parser.add_argument("--dry-run", action="store_true", help="只取数不写库")
     parser.add_argument("--db", default=None, help="覆盖 data.database.DB_PATH（用于副本自测）")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)

@@ -539,6 +539,30 @@ def _ensure_tables(conn) -> None:
         )
     """)
 
+    # ── 北向市场汇总（沪深港通当日分板块汇总，4 行/日）──
+    # 与 northbound_flow 是**两个互不相干的实体**（后者=日总成交额，1 行/日），
+    # 无任何一列可互相推导 ⇒ 物理隔离、严禁拼接（同 fund_flow_daily ↔ fund_flow_daily_em）。
+    # PK = (trade_date, board)：上游 ``(交易日, 板块)`` dup=0（akshare 实调验证）。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS northbound_summary (
+            trade_date    DATE        NOT NULL,
+            board         VARCHAR(20) NOT NULL,
+            channel       VARCHAR(20),
+            direction     VARCHAR(10),
+            status_code   INTEGER,
+            net_buy       DOUBLE,
+            net_inflow    DOUBLE,
+            balance       DOUBLE,
+            up_count      INTEGER,
+            flat_count    INTEGER,
+            down_count    INTEGER,
+            related_index VARCHAR(20),
+            index_pct     DOUBLE,
+            updated_at    TIMESTAMP   DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (trade_date, board)
+        )
+    """)
+
     # ── 盈利能力快照 ──
     conn.execute("""
         CREATE TABLE IF NOT EXISTS stock_profitability (
@@ -3175,6 +3199,67 @@ def get_northbound_flow_db(n_days: int = 200) -> pd.DataFrame:
             return pd.DataFrame()
         return conn.execute(
             "SELECT * FROM northbound_flow ORDER BY trade_date DESC LIMIT ?", [n_days]
+        ).df()
+    finally:
+        conn.close()
+
+
+def insert_northbound_summary(df: pd.DataFrame) -> int:
+    """写入沪深港通当日市场汇总（**完整替换该交易日集合**，PK=(trade_date, board)）。
+
+    入参 = **物理列** df（中文业务列 → 物理列的映射由领域层 ``data.northbound`` 完成，
+    与 ``insert_stock_profitability`` 的分工一致）。
+
+    🔴 **先删后写**：``INSERT OR REPLACE`` / 单纯 upsert **不会删除**被挤出窗口的旧成员
+    （如上游某日少了一个板块）⇒ 集合会残留陈旧行。完整替换必须显式 DELETE（仓内铁律 12）。
+    删除范围 = 本批 df 覆盖到的所有 ``trade_date``（同一交易日的全板块一起替换）。
+    复用 ``_explicit_insert``：它已具备「按列名 + NOT NULL 强校验 + 缺列响亮失败」。
+    """
+    conn = get_connection(read_only=False)
+    try:
+        _ensure_tables(conn)
+        if df.empty:
+            return 0
+        # 删除用独立名注册，避免与 _explicit_insert 内部对 ``write_df`` 的注册/注销冲突。
+        conn.register("del_df", df)
+        try:
+            # 🔴 DELETE + INSERT 必须在同一事务内：否则「缺 PK 列 → _explicit_insert 抛错」
+            #    时，DELETE 已经把当天旧行删了 → **静默丢数据**（响亮失败却损坏了表）。
+            conn.execute("BEGIN TRANSACTION")
+            try:
+                conn.execute(
+                    "DELETE FROM northbound_summary "
+                    "WHERE trade_date IN "
+                    "(SELECT DISTINCT CAST(trade_date AS DATE) FROM del_df)"
+                )
+                n = _explicit_insert(
+                    conn, "northbound_summary", df, ("trade_date", "board"))
+                conn.execute("COMMIT")
+                return n
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.unregister("del_df")
+    finally:
+        conn.close()
+
+
+def get_northbound_summary_db() -> pd.DataFrame:
+    """读取「最新交易日的全部板块行」的北向市场汇总（返回**物理列**）。
+
+    语义显式 = 最新一天的整个截面（每板块一行）。**不用 ``LIMIT n_days``** —— 旧
+    ``fetch_northbound_summary`` 的 ``n_days=1`` 把「行数」当「天数」用，正是**汇总/成交额
+    两实体被塞进同一函数**的翻车温床之一。表不存在 → 返回空 DataFrame。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "northbound_summary"):
+            return pd.DataFrame()
+        return conn.execute(
+            "SELECT * FROM northbound_summary "
+            "WHERE trade_date = (SELECT MAX(trade_date) FROM northbound_summary) "
+            "ORDER BY board"
         ).df()
     finally:
         conn.close()

@@ -160,97 +160,148 @@ def _load_nb_cache(start_date=None, end_date=None) -> pd.DataFrame:
     return pd.DataFrame()
 
 
-# ``northbound_flow`` 表除 ``updated_at`` 外的业务列（顺序无关，insert 按列名写入）。
-_DB_FLOW_COLUMNS = ("trade_date", "total_buy", "total_sell",
-                    "net_flow", "sh_buy", "sh_sell", "sz_buy", "sz_sell")
+# 沪深港通汇总的**业务规范列集**（= akshare ``stock_hsgt_fund_flow_summary_em`` 原始列名）。
+# 两条取数分支（DB / API）返回前都必须归一为这 13 个中文列、且顺序一致（契约锁见测试）。
+_SUMMARY_COLUMNS = (
+    "交易日", "类型", "板块", "资金方向", "交易状态", "成交净买额",
+    "资金净流入", "当日资金余额", "上涨数", "持平数", "下跌数",
+    "相关指数", "指数涨跌幅",
+)
 
-# akshare 汇总（中文列）→ ``northbound_flow`` 表列 的**显式映射**（按列名，严禁按位置/序号）。
-# 仅映射语义可信的列；表中无对应字段的列一律**故意不写入**（映射表详见交付报告）。
-_SUMMARY_TO_DB_COLUMNS = {
-    "交易日": "trade_date",
-    "成交净买额": "net_flow",        # 北向净买额（亿元）≈ 净流入
+# akshare 汇总（中文列）→ ``northbound_summary`` 表物理列 的**显式映射**（按列名，严禁按位置/序号）。
+_SUMMARY_TO_DB = {
+    "交易日": "trade_date", "类型": "channel", "板块": "board",
+    "资金方向": "direction", "交易状态": "status_code", "成交净买额": "net_buy",
+    "资金净流入": "net_inflow", "当日资金余额": "balance", "上涨数": "up_count",
+    "持平数": "flat_count", "下跌数": "down_count", "相关指数": "related_index",
+    "指数涨跌幅": "index_pct",
 }
-# 表主键列；汇总缺此列即无法落库 → 响亮失败（绝不静默写半张表）。
-_SUMMARY_REQUIRED_COLUMNS = ("交易日",)
+# 反查：物理列 → 中文业务列（领域层归一用）。
+_SUMMARY_DB_TO_CN = {v: k for k, v in _SUMMARY_TO_DB.items()}
+# 新表主键列；汇总缺任一即无法落库 → 响亮失败（绝不静默写半张表）。
+_SUMMARY_REQUIRED_COLUMNS = ("交易日", "板块")
 
 
 def _summary_rows_for_db(df: pd.DataFrame) -> pd.DataFrame:
-    """把 akshare 中文列汇总映射为 ``northbound_flow`` 行（**按列名**映射）。
+    """把 akshare 中文列汇总映射为 ``northbound_summary`` **物理列**行（**按列名**映射）。
 
-    - 缺必需列 → 抛 ``ValueError``（响亮失败，绝不静默写半张表或用空值蒙混）；
-    - 只保留表中确实存在的业务列（未映射的列无对应字段，故意不写入）；
-    - 沪股通/深股通是同一天两行，而表主键是唯一 ``trade_date`` → 按日聚合；
-    - 其余业务列补 ``None``，与 ``fetch_northbound_flow`` 的 API 路径口径一致
-      （``insert_northbound_flow`` 的 SQL 会 SELECT 全部 8 列，缺列会 BinderException）。
+    - 缺必需列（PK 两列 ``交易日``/``板块``）→ 抛 ``ValueError``（响亮失败，绝不静默写半张表）；
+    - 🔴 **显式断言全部映射目标列都在场**：``_explicit_insert``
+      （``data/database.py``）会按 ``df.columns ∩ table_cols`` **静默丢弃**表外列
+      ⇒ 若此处不显式断言，上游一改列名就会变成「少写几列但照样返回成功」的同族静默丢列；
+    - ``drop_duplicates(subset=["trade_date", "board"])``（PK 兜底，防上游未来改版）；
+    - 返回列顺序 = ``list(_SUMMARY_TO_DB.values())``。
+
+    ⚠️ **不**做「只取北向通道」的过滤：本表保留全部 4 行（含南向港股通），
+       由 UI 层诚实标注「含北向/南向」（Lead 已裁定）。
     """
     missing = [c for c in _SUMMARY_REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(
             f"北向汇总缺少必需列 {missing}；实际列={list(df.columns)}")
 
-    src = df
-    # 只取北向通道（沪股通/深股通），排除南向港股通 —— 本表语义为「北向资金」。
-    if "资金方向" in src.columns:
-        north = src[src["资金方向"].astype(str) == "北向"]
-        if not north.empty:
-            src = north
+    rows = df.rename(columns=_SUMMARY_TO_DB)
+    target_cols = list(_SUMMARY_TO_DB.values())
+    absent = [c for c in target_cols if c not in rows.columns]
+    if absent:
+        # 绝不让「上游少列 → _explicit_insert 静默丢列」发生。
+        raise ValueError(
+            f"北向汇总映射后缺列 {absent}（_explicit_insert 会静默丢弃表外列，"
+            f"故必须在此响亮失败）；实际列={list(df.columns)}")
 
-    rows = src.rename(columns=_SUMMARY_TO_DB_COLUMNS)
-    keep = [c for c in ("trade_date", "net_flow") if c in rows.columns]
-    rows = rows[keep].copy()
+    rows = rows[target_cols].copy()
     rows["trade_date"] = pd.to_datetime(rows["trade_date"])
-    if "net_flow" in rows.columns:
-        rows["net_flow"] = pd.to_numeric(rows["net_flow"], errors="coerce")
-        rows = rows.groupby("trade_date", as_index=False)["net_flow"].sum()
-    else:
-        rows = rows.drop_duplicates(subset="trade_date")
-
-    for col in _DB_FLOW_COLUMNS:            # 补齐全表业务列，缺列以 None 表示
-        if col not in rows.columns:
-            rows[col] = None
-    return rows[list(_DB_FLOW_COLUMNS)]
+    rows = rows.drop_duplicates(subset=["trade_date", "board"])
+    return rows[target_cols]
 
 
-def fetch_northbound_summary() -> pd.DataFrame:
-    """获取当日北向资金市场汇总（沪股通/深股通分别统计）— DB优先，API补充"""
-    from data.database import get_northbound_flow_db, insert_northbound_flow
+def _db_rows_to_summary(rows: pd.DataFrame) -> pd.DataFrame:
+    """领域层归一（``8e639aa`` 铁律）：``northbound_summary`` **物理列** → 中文业务列。
 
-    # 1) DB 优先（今天的）
+    - 按 ``_SUMMARY_DB_TO_CN`` 反查重命名；
+    - 缺任一业务列即抛错（**不许静默丢列**）；
+    - 返回列按 ``_SUMMARY_COLUMNS`` **定序** —— 与 API 分支返回形态**逐字一致**。
+    """
+    if rows is None or rows.empty:
+        return pd.DataFrame(columns=list(_SUMMARY_COLUMNS))
+    rename = {c: _SUMMARY_DB_TO_CN[c] for c in rows.columns if c in _SUMMARY_DB_TO_CN}
+    out = rows.rename(columns=rename)
+    missing = [c for c in _SUMMARY_COLUMNS if c not in out.columns]
+    if missing:
+        raise ValueError(
+            f"northbound_summary 物理列归一后缺业务列 {missing}；实际列={list(rows.columns)}")
+    return out[list(_SUMMARY_COLUMNS)].copy()
+
+
+def fetch_northbound_summary(force_refresh: bool = False) -> pd.DataFrame:
+    """获取沪深港通**当日市场汇总**（沪股通/深股通/港股通(沪)/(深) 各一行）——
+    DB 优先，**DB 陈旧时自愈改走 API**（对齐 ``fetch_northbound_flow`` 的三段式）。
+
+    返回列恒为 ``_SUMMARY_COLUMNS``（13 个中文业务列，两条分支逐字一致）：
+    DB 分支读 ``northbound_summary`` 后由 ``_db_rows_to_summary`` 归一，
+    API 分支读 akshare 后经 ``_summary_rows_for_db`` → ``_db_rows_to_summary`` 归一。
+
+    Parameters
+    ----------
+    force_refresh : bool
+        为 True 时跳过 DB 缓存、强制走 API（``tools/sync_market_extras`` 的每日刷新用）；
+        默认 False = DB 优先，但 DB 落后库内最新交易日时自动让路给 API。
+    """
+    from data.database import (
+        get_latest_trading_date,
+        get_northbound_summary_db,
+        insert_northbound_summary,
+    )
+
+    cached = pd.DataFrame()
+
+    # 1) DB 优先 —— 必须**同时**满足三个条件才直接返回：
+    #    ① 未强制刷新  ② cached 非空  ③ DB 最新日 >= 库内最新交易日。
+    #    任一不满足都继续往下走 API（自愈），避免「非空即 return」的自锁陈旧。
     try:
-        cached = get_northbound_flow_db(n_days=1)
-        if not cached.empty:
-            return cached
+        cached = get_northbound_summary_db()
+        if not force_refresh and not cached.empty and "trade_date" in cached.columns:
+            db_max = pd.Timestamp(cached["trade_date"].max()).normalize()
+            latest_trading = get_latest_trading_date()
+            if latest_trading is not None and db_max >= pd.Timestamp(latest_trading).normalize():
+                return _db_rows_to_summary(cached)
+            # 库内最新交易日缺失 / DB 落后 → 视为不新鲜，继续走 API 自愈
     except Exception:
         pass
 
     # 2) API
-    import akshare as ak
     try:
+        import akshare as ak
         df = ak.stock_hsgt_fund_flow_summary_em()
-        if df is not None and not df.empty:
-            # 写入 DB（按列名映射，不再靠英文字面列名碰运气）
-            try:
-                rows = _summary_rows_for_db(df)
-                # 仅当确有可信净额才写：北向净买额自 2024-08 起恒为 0，用 0 占位会
-                # 经 trade_date 去重污染 fetch_northbound_flow 的 total_buy 序列
-                # （同日期主键已存在 → 后续真实成交额永远写不进）。无有效净额时跳过。
-                has_net = ("net_flow" in rows.columns
-                           and rows["net_flow"].notna().any()
-                           and float(rows["net_flow"].abs().sum()) > 0)
-                if has_net:
-                    insert_northbound_flow(rows)
-                else:
-                    print("[northbound_summary] 北向净买额全为 0/空"
-                          "（2024-08 起停止披露）→ 跳过写库，避免污染 total_buy 序列")
-            except Exception as exc:
-                # 缺列 / 写库失败：可见但不中断，返回值不受影响
-                print(f"[northbound_summary] 写库跳过：{exc!r}")
-        return df if df is not None else pd.DataFrame()
     except Exception:
+        df = None
+
+    if df is not None and not df.empty:
+        rows = None
         try:
-            return get_northbound_flow_db(n_days=1)
-        except Exception:
-            return pd.DataFrame()
+            rows = _summary_rows_for_db(df)
+        except Exception as exc:
+            # 缺列（上游形态变了）→ 归一失败，可见但不静默；落到下方兜底。
+            print(f"[northbound_summary] 归一失败（缺列？）：{exc!r}")
+        if rows is not None:
+            # 🔴 北向净买额自 2024-08 停披露；该字段落库目标已改为 ``northbound_summary.net_buy``，
+            #    不再写 ``northbound_flow.net_flow``（旧 ``has_net`` 守卫正是为掩盖表结构冲突
+            #    而加的死路径，已删除）。
+            try:
+                insert_northbound_summary(rows)
+            except Exception as exc:
+                # 写库失败不得影响本次返回值，但必须可见（不再静默吞掉）。
+                print(f"[northbound_summary] 写库跳过：{exc!r}")
+            return _db_rows_to_summary(rows)
+
+    # 3) 兜底：API 失败 / 上游形态异常 → 再试一次 DB → 仍空则返回空 DataFrame（不抛到 UI）。
+    try:
+        fallback = get_northbound_summary_db()
+        if not fallback.empty:
+            return _db_rows_to_summary(fallback)
+    except Exception:
+        pass
+    return pd.DataFrame(columns=list(_SUMMARY_COLUMNS))
 
 
 @retry(times=2, delay=1.0)

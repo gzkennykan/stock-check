@@ -7,7 +7,7 @@ from data.northbound import (
     fetch_northbound_individual
 )
 from data.database import today_or_latest_trading_day
-from utils import fmt_yuan, rename_tolerant
+from utils import fmt_yuan, rename_strict
 from ui.theme import WARN, INFO, CATEGORICAL, UP, DOWN, rgba
 
 import plotly.graph_objects as go
@@ -113,30 +113,25 @@ def render():
 
     # ── Tab 2: 市场汇总 ──
     with tab_nb2:
-        st.subheader("当日北向资金市场汇总")
-        st.caption("成交净买额 / 资金净流入 / 当日资金余额 单位均为 **亿元**")
+        st.subheader("沪深港通当日资金汇总（含北向/南向）")
+        st.caption("沪股通/深股通（北向）与港股通(沪)/(深)（南向）分板块汇总；"
+                   "成交净买额 / 资金净流入 / 当日资金余额 单位均为 **亿元**")
 
         if st.button("🔄 加载汇总", key="nb_summary"):
             st.cache_data.clear()
 
-        with st.spinner("加载北向资金汇总..."):
+        with st.spinner("加载沪深港通汇总..."):
             summary = _load_northbound_summary()
 
         if summary.empty:
             st.info("暂无汇总数据")
         else:
-            st.caption(f"共 {len(summary)} 条记录")
-            # Rename and format key columns
-            display = summary.copy()
-            # 🔴 刻意用 rename_tolerant 而非 strict：上游 fetch_northbound_summary 有两条
-            #    **列集不同** 的分支 —— DB 分支是 `SELECT * FROM northbound_flow`
-            #    （列全英文：trade_date/total_buy/total_sell/net_flow/sh_buy/sh_sell/
-            #    sz_buy/sz_sell/updated_at），API 分支才是下列中文列。两者 schema 并不等价
-            #    （DB 表根本没有 上涨数/持平数/相关指数 等字段）。若用 strict，DB 分支命中
-            #    时必崩。用 tolerant：不崩，且缺失键会被打印/提示（机制层可见）。
-            #    ⚠️ 这是**已确认的潜伏缺陷**（同族：DB 分支列名口径 ≠ UI 期望）→ 待专项修复。
-            display, _missing_cols = rename_tolerant(
-                display, {
+            st.caption(f"共 {len(summary)} 条记录（含北向 + 南向）")
+            # 上游 fetch_northbound_summary 的两条分支（DB / API）都已归一为同一组
+            # 中文业务列（列契约由 data.northbound._SUMMARY_COLUMNS 锁定）⇒ 用 rename_strict：
+            # 键一旦与上游漂移就当场 KeyError，绝不静默丢列 / 丢单位标注。
+            display = rename_strict(
+                summary.copy(), {
                     "交易日": "交易日",
                     "类型": "类型",
                     "板块": "板块",
@@ -153,11 +148,6 @@ def render():
                 },
                 where="tabs/tab12_northbound.py:北向汇总表",
             )
-            if _missing_cols:
-                st.caption(
-                    f"⚠️ 本表 {len(_missing_cols)} 列与上游列名不一致（未改名）: "
-                    f"{', '.join(_missing_cols[:4])}{' …' if len(_missing_cols) > 4 else ''}"
-                )
             st.dataframe(display, width='stretch', hide_index=True,
                          column_config={
                              "指数涨跌幅(%)": st.column_config.NumberColumn(format="%.2f"),
