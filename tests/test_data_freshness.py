@@ -28,7 +28,9 @@
     → ``test_inspect_db_missing_daily_table_is_violation`` 变红。
 * 删掉 ``trade_ledger`` / ``fund_flow_daily_em`` 任一条 spec（重建覆盖盲区）
     → ``test_table_specs_include_ledger_and_em_backfill``、
-      ``test_table_specs_cover_23_unique_tables`` 变红。
+      ``test_table_specs_unique_and_counted`` 变红。
+* 把 ``northbound_summary`` 从 daily 改成 static（放弃「北向汇总链路静默停更」的唯一告警）
+    → ``test_northbound_summary_is_alerted`` 变红。
 * 把 ``trade_ledger`` / ``fund_flow_daily_em`` 改回 daily（空表恒报 → 退出码永久钉 4）
     → ``test_ledger_and_em_backfill_are_show_only`` 变红。
 """
@@ -186,11 +188,18 @@ def test_non_judged_categories_never_violate(category):
     assert fresh.evaluate_exit_code([row]) == fresh.EXIT_OK
 
 
-def test_table_specs_cover_23_unique_tables():
-    """表清单恰为 23 张、无重复（补齐 trade_ledger / fund_flow_daily_em 两张盲区表后）。"""
+def test_table_specs_unique_and_counted():
+    """表清单**恰为 24 张**、无重复。
+
+    这是一个**有意的绊线**（tripwire）：``TABLE_SPECS`` 增删表时本用例必红，逼开发者显式
+    确认「新表该不该报警、该登记几处」（见 ``docs/northbound_summary_plan.md`` §3.3⑤
+    与「新增一张表需登记三处」的纪律）。24 = 补进 ``trade_ledger`` / ``fund_flow_daily_em``
+    两张盲区表、再于 ``2026-10-13`` 补进 ``northbound_summary`` 后的计数。
+    ⚠️ 改这个数字之前先问自己：这是真的登记了一处，还是在给绊线「消音」？
+    """
     names = [s.table for s in fresh.TABLE_SPECS]
-    assert len(names) == 23
-    assert len(set(names)) == 23
+    assert len(names) == 24
+    assert len(set(names)) == 24
 
 
 def test_daily_have_threshold_others_none():
@@ -239,6 +248,24 @@ def test_stock_news_is_show_only():
         "last_value": "2026-09-30", "lag": 3, "max_lag": spec.max_lag, "note": ""}])[0]
     assert row["status"] == "info"
     assert row["is_violation"] is False
+
+
+def test_northbound_summary_is_alerted():
+    """``northbound_summary`` 必须留在 **daily（参与报警）**，``max_lag`` 为正整数。
+
+    理由（``docs/northbound_summary_plan.md`` §3.3⑤）：它的刷新链路是 ``sync_market_extras``
+    的**独立** item「northbound_summary」（与 ``northbound`` item 分开、各自独立 API 调用与
+    失败模式）⇒ 若静默失败会**无声变旧**，而 ``northbound_flow`` **兜不住它**（两张表两条链路）。
+    它每交易日必刷新（2026-10-13 首次真实同步已落 4 行），不会像 ``industry_spot`` 那样因 0 行
+    把退出码永久钉在 4 —— 这正是它与 ``stock_news``（归 static）的关键区别。
+
+    证伪力：把它改成 static / internal（``max_lag=None``）→ 本用例立刻变红。
+    """
+    specs = {s.table: s for s in fresh.TABLE_SPECS}
+    spec = specs["northbound_summary"]
+    assert spec.category == fresh.CATEGORY_DAILY
+    assert isinstance(spec.max_lag, int) and spec.max_lag >= 1
+    assert spec.date_col == "trade_date"
 
 
 def test_table_specs_include_ledger_and_em_backfill():
@@ -385,7 +412,7 @@ def test_inspect_db_synthetic(tmp_path):
     # event 类别（未来除权日）不得报警
     assert rows["xdxr_event"]["status"] == "info"
     assert rows["xdxr_event"]["is_violation"] is False
-    assert report["summary"]["n_tables"] == 23
+    assert report["summary"]["n_tables"] == len(fresh.TABLE_SPECS)   # 报告须覆盖全部登记表（不把计数钉死）
 
 
 def test_inspect_db_missing_daily_table_is_violation(tmp_path):

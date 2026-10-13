@@ -2,7 +2,7 @@
 
 背景
 ----
-本库 23 张业务表（含交易台账 ``trade_ledger`` 与一次性回填的 ``fund_flow_daily_em``），
+本库全部业务表（含交易台账 ``trade_ledger`` 与一次性回填的 ``fund_flow_daily_em``），
 其中一批是「一次性回填、无常驻更新链路」，会**静默变旧**。对量化系统而言，
 「看着有数据、其实过期」比空表更危险。
 
@@ -40,7 +40,7 @@
 
 用法
 ----
-    python tools/check_data_freshness.py            # 23 张表巡检（人读表）
+    python tools/check_data_freshness.py            # 全表巡检（人读表）
     python tools/check_data_freshness.py --list     # 同上（显式）
     python tools/check_data_freshness.py --json     # 机器可读完整结果
     python tools/check_data_freshness.py --db path.duckdb   # 体检指定库
@@ -126,6 +126,14 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
     TableSpec("signal_records", "signal_date", CATEGORY_DAILY, _MAX_LAG_CORE, "每日信号记录"),
     TableSpec("margin_data", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "两融数据"),
     TableSpec("northbound_flow", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向资金"),
+    # 🔴 ``northbound_summary``（沪深港通当日市场汇总，4 行/日，PK=(trade_date, board)）由 ``7fd4dcb`` 拆出。
+    #   归 **daily（参与报警）** 而非 static，依据是 ``docs/northbound_summary_plan.md`` §3.3⑤：
+    #   ① 它的刷新链路是 ``sync_market_extras`` 的**独立** item「northbound_summary」（与 northbound
+    #      item 分开、各自独立 API 调用与失败模式）⇒ 若静默失败会**无声变旧**，正需要报警类兜住；
+    #   ② 它每交易日必刷新（2026-10-13 首次真实同步已落 4 行）⇒ 不会像 ``industry_spot`` 那样
+    #      因 0 行把退出码永久钉在 4。
+    #   ⚠️ 若将来把它改回 static（只展示），等于放弃「北向汇总链路静默停更」的唯一告警。
+    TableSpec("northbound_summary", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向市场汇总"),
     TableSpec("lhb_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "龙虎榜（按需触发）"),
     TableSpec("zt_pool_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "涨停池（按需触发）"),
     # 🔴 ``stock_news`` 由 daily 改为 static（只展示不报警），2026-10-12 裁定。理由（全部实测）：
@@ -554,7 +562,7 @@ def _fmt(value):
 
 
 def print_report(report):
-    """打印人读表（23 张表的 表名 / 日期列 / 最新值 / lag / 阈值 / 状态）。"""
+    """打印人读表（全部登记表的 表名 / 日期列 / 最新值 / lag / 阈值 / 状态）。"""
     print("=== 数据新鲜度巡检（基准日 = 库内最新交易日）===")
     print(f"  数据库     : {report['db']}")
     print(f"  巡检时间   : {report['checked_at']}")
