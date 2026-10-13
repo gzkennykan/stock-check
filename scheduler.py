@@ -17,9 +17,19 @@ from typing import Callable
 
 import requests
 
+from config import DATA_DIR
+
 
 # ── 配置 ──
-_CONFIG_DIR = Path(__file__).parent.parent / "data_cache"
+# 🔴 必须复用 config 的权威 data_cache（**单一事实来源**），不要再在本文件里手写路径算术。
+#    历史缺陷（2026-10-13 修）：本文件位于**仓库根**，却写成
+#    ``Path(__file__).parent.parent / "data_cache"`` ⇒ ``.parent.parent`` = ``D:\``
+#    ⇒ 配置目录被造到了**仓库外**的 ``D:\data_cache``。触发点是 ``app.py:371``
+#    ``render_settings()`` → ``get_config()`` → ``_load_config()`` 里**无条件**的
+#    ``mkdir(parents=True, exist_ok=True)`` ⇒ **每次启动应用**都会造一次；
+#    一旦保存推送设置，企微/钉钉 Webhook 密钥就会被写到仓库外。
+#    守卫：``tests/test_root_level_script_paths.py``（形态级 + 语义级两条）。
+_CONFIG_DIR = Path(DATA_DIR)
 _CONFIG_FILE = _CONFIG_DIR / "_scheduler_config.json"
 
 DEFAULT_CONFIG = {
@@ -116,7 +126,7 @@ def _build_daily_report(
     weekday = ["一", "二", "三", "四", "五", "六", "日"][date.today().weekday()]
 
     lines = [
-        f"# 📈 WinnerK 选股日报",
+        "# 📈 WinnerK 选股日报",
         f"**{today_str} 周{weekday}**",
         "",
         "---",

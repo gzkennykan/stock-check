@@ -186,6 +186,8 @@ if not pieces:
 
 修好写库代码 ≠ 表会被填满：`zt_pool_daily` / `financial_data` 的**唯一调度侧入口**仍是 `scheduler.run_daily_workflow()`，而它在本机**从未运行过**（`data_cache/_scheduler_config.json` 不存在 → `enabled=False`）。→ 属**接线问题**，与写库正确性正交，需单独决策（并入 `sync_daily.bat` 或明确降级为 UI 按需）。
 
+> 🔧 **2026-10-13 补注（路径口径更正）**：上面那句「`data_cache/_scheduler_config.json` 不存在」**当时是巧合成立** —— `scheduler.py:22` 有 bug（`Path(__file__).parent.parent` 在**仓库根**文件上多爬一层），该常量实际指向**仓库外的 `D:\data_cache`**，而那个目录当时也是**空的**（`_scheduler_config.json` 同样从未写入）。**结论不变**（调度器确未运行，2026-10-13 实测 `D:\data_cache` 为空），但真实查找路径是 `D:\data_cache` 而非本仓库的 `data_cache/`。已修（改为复用 `config.DATA_DIR`，单一事实来源）+ 加守卫 `tests/test_root_level_script_paths.py`；`D:\data_cache` 空目录已清理。
+
 ### 6.4 `margin_data` 结果
 
 `margin_data`：**0 → 4006 行**（2010-03-31 → 2026-09-24，`market='merged'`，`net_margin` 全 NULL）。Lead 独立做**单位级交叉验证**：沪+深逐字段求和与落库值**精确相等**（融资余额 1,331,841,736,225 + 1,267,668,848,808 = 2,599,510,585,033），确认无重复计数。⚠️ 残留瑕疵：近年深交所上游不再提供「融券卖出量/余量」，`short_sell` 在 merged 口径下**实为沪市单市值**。
