@@ -7,7 +7,7 @@
 * **DB 分支**（``get_profitability_db()``，等价 ``SELECT * FROM stock_profitability``）
   返回**物理列名**：``symbol / name / net_profit_growth / ...``，且**没有** ``code``。
 * **API 分支**（``_map_yjbb_columns``）返回**业务列名**，输出契约恒为
-  ``_YJBB_OUTPUT_COLUMNS = ["code", "roe", "profit_growth", "gross_margin"]``。
+  ``_YJBB_OUTPUT_COLUMNS = ["code", "roe", "profit_growth", "gross_margin", "announce_date"]``。
 
 两条分支列名不一致 ⇒ 调用方按业务列名取值时 KeyError。实测后果：
 ``get_combined_data``（``data/screener.py:490``）的 ``merged.merge(profit, on="code")``
@@ -53,16 +53,21 @@ _DB_FRAME = pd.DataFrame({
     "eps": [0.5, 0.6],
     "bps": [5.5, 6.6],
     "report_date": ["2026-06-30", "2026-06-30"],
+    "announce_date": ["2026-08-30", "2026-08-31"],
     "updated_at": ["2026-07-01 00:00:00", "2026-07-01 00:00:00"],
 })
 
-# ── 合成「akshare stock_yjbb_em 原始」frame（仅含 _map_yjbb_columns 必需的 4 个源列） ──
+# ── 合成「akshare stock_yjbb_em 原始」frame（含 _map_yjbb_columns 全部 5 个源列） ──
 _RAW_API = pd.DataFrame([
-    {"股票代码": "1", "净资产收益率": 9.87, "净利润-同比增长": 12.34, "销售毛利率": 45.67},
-    {"股票代码": "600519", "净资产收益率": 8.76, "净利润-同比增长": 23.45, "销售毛利率": 54.32},
+    {"股票代码": "1", "净资产收益率": 9.87, "净利润-同比增长": 12.34,
+     "销售毛利率": 45.67, "最新公告日期": "2026-08-30"},
+    {"股票代码": "600519", "净资产收益率": 8.76, "净利润-同比增长": 23.45,
+     "销售毛利率": 54.32, "最新公告日期": "2026-08-31"},
 ])
 
 _EXPECTED_CODE = ["000001", "600519"]
+# 输出契约：显式列出 5 列（含 announce_date），不用 >= 消音。
+_EXPECTED_COLUMNS = ["code", "roe", "profit_growth", "gross_margin", "announce_date"]
 
 
 def _install_fake_akshare(monkeypatch, raw: pd.DataFrame) -> None:
@@ -89,7 +94,7 @@ def _stub_api(monkeypatch, tmp_path, raw: pd.DataFrame) -> None:
 # ───────────────────────── 纯函数：投影 / 补零 / coerce ─────────────────────────
 
 def test_normalize_projects_coerces_and_zfills():
-    """DB 物理列 → 业务契约：严格四列、裁多余列、``code`` 补零、数值 coerce+fillna(0)。"""
+    """DB 物理列 → 业务契约：严格五列、裁多余列、``code`` 补零、数值 coerce+fillna(0)。"""
     df = pd.DataFrame({
         "symbol": ["1", "600519"],
         "net_profit_growth": ["12.34", None],
@@ -99,7 +104,7 @@ def test_normalize_projects_coerces_and_zfills():
     })
     out = _normalize_profit_db_rows(df)
 
-    assert list(out.columns) == _YJBB_OUTPUT_COLUMNS
+    assert list(out.columns) == _EXPECTED_COLUMNS
     assert "symbol" not in out.columns
     assert "net_profit_growth" not in out.columns
     assert "name" not in out.columns
@@ -107,6 +112,21 @@ def test_normalize_projects_coerces_and_zfills():
     assert out["roe"].tolist() == [0.0, 8.76]            # 不可解析 → 0
     assert out["profit_growth"].tolist() == [12.34, 0.0]  # None → 0
     assert out["gross_margin"].tolist() == [45.67, 54.32]
+    # DB 未提供 announce_date 物理列 → 补 None 占位（**绝不** 填 0）。
+    assert out["announce_date"].tolist() == [None, None]
+
+
+def test_normalize_passes_through_db_announce_date():
+    """DB 物理列 ``announce_date`` 直接透传（不转换、不填 0、不被裁掉）。"""
+    df = pd.DataFrame({
+        "symbol": ["1", "600519"],
+        "roe": [9.87, 8.76],
+        "net_profit_growth": [12.34, 23.45],
+        "gross_margin": [45.67, 54.32],
+        "announce_date": ["2026-08-30", None],
+    })
+    out = _normalize_profit_db_rows(df)
+    assert out["announce_date"].tolist() == ["2026-08-30", None]
 
 
 def test_normalize_empty_frame_returns_asis():
@@ -118,11 +138,12 @@ def test_normalize_empty_frame_returns_asis():
 # ───────────────────────── 双路契约（DB / API） ─────────────────────────
 
 def test_db_branch_returns_api_contract(monkeypatch):
-    """(a)(b)(c) DB 分支：列集合/顺序 == ``_YJBB_OUTPUT_COLUMNS``；code 补零；无物理列。"""
+    """(a)(b)(c) DB 分支：列集合/顺序 == 五列契约；code 补零；无物理列；announce_date 透传。"""
     _stub_db(monkeypatch, _DB_FRAME)
 
     out = _fetch_profitability_data()
 
+    assert list(out.columns) == _EXPECTED_COLUMNS
     assert list(out.columns) == _YJBB_OUTPUT_COLUMNS
     assert out["code"].tolist() == _EXPECTED_CODE
     assert "symbol" not in out.columns
@@ -130,6 +151,7 @@ def test_db_branch_returns_api_contract(monkeypatch):
     assert out["roe"].tolist() == [9.87, 8.76]
     assert out["profit_growth"].tolist() == [12.34, 23.45]
     assert out["gross_margin"].tolist() == [45.67, 54.32]
+    assert out["announce_date"].tolist() == ["2026-08-30", "2026-08-31"]
 
 
 def test_empty_db_falls_through_to_api_contract(monkeypatch, tmp_path):
@@ -139,8 +161,9 @@ def test_empty_db_falls_through_to_api_contract(monkeypatch, tmp_path):
 
     out = _fetch_profitability_data()
 
-    assert list(out.columns) == _YJBB_OUTPUT_COLUMNS
+    assert list(out.columns) == _EXPECTED_COLUMNS
     assert out["code"].tolist() == _EXPECTED_CODE
+    assert out["announce_date"].tolist() == ["2026-08-30", "2026-08-31"]
 
 
 def test_api_branch_returns_api_contract(monkeypatch, tmp_path):
@@ -149,11 +172,26 @@ def test_api_branch_returns_api_contract(monkeypatch, tmp_path):
 
     out = _fetch_profitability_data()
 
-    assert list(out.columns) == _YJBB_OUTPUT_COLUMNS
+    assert list(out.columns) == _EXPECTED_COLUMNS
     assert out["code"].tolist() == _EXPECTED_CODE
     assert out["roe"].tolist() == [9.87, 8.76]
     assert out["profit_growth"].tolist() == [12.34, 23.45]
     assert out["gross_margin"].tolist() == [45.67, 54.32]
+    assert out["announce_date"].tolist() == ["2026-08-30", "2026-08-31"]
+
+
+def test_db_and_api_branches_columns_identical(monkeypatch, tmp_path):
+    """②承重：同一份「逻辑数据」分别走 DB / API 两分支 → 输出**逐字相同**（列集合+顺序）。"""
+    _stub_db(monkeypatch, _DB_FRAME)
+    db_out = _fetch_profitability_data()
+
+    _stub_api(monkeypatch, tmp_path, _RAW_API)
+    api_out = _fetch_profitability_data()
+
+    assert list(db_out.columns) == list(api_out.columns) == _EXPECTED_COLUMNS
+    # 且两分支逐行取值一致（code / 三个数值列 / announce_date）。
+    for col in _EXPECTED_COLUMNS:
+        assert db_out[col].tolist() == api_out[col].tolist(), f"列 {col} 两分支不一致"
 
 
 # ───────────────────────── 端到端：复现原崩溃路径 ─────────────────────────

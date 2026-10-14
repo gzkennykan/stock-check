@@ -461,10 +461,17 @@ def _ensure_tables(conn) -> None:
             total_assets    DOUBLE,
             revenue         DOUBLE,
             net_profit      DOUBLE,
+            announce_date   VARCHAR(20),
             updated_at      TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (symbol, report_period)
         )
     """)
+    # 迁移：老库无 announce_date（财报实际披露日，PIT 用）列。沿用 xdxr_calibration
+    # 的推荐姿势 —— 先 PRAGMA 判断缺列再 ALTER（DuckDB 不支持 ADD COLUMN IF NOT EXISTS）。
+    _fin_cols = {r[1] for r in
+                 conn.execute("PRAGMA table_info('financial_data')").fetchall()}
+    if "announce_date" not in _fin_cols:
+        conn.execute("ALTER TABLE financial_data ADD COLUMN announce_date VARCHAR(20)")
 
     # ── 涨停板池（pool_type: zt/strong/broken/previous） ──
     conn.execute("""
@@ -576,9 +583,17 @@ def _ensure_tables(conn) -> None:
             eps             DOUBLE,
             bps             DOUBLE,
             report_date     VARCHAR(20),
+            announce_date   VARCHAR(20),
             updated_at      TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    # 迁移：老库无 announce_date（财报实际披露日，PIT 用）列。PRAGMA 判断缺列再 ALTER
+    # （DuckDB 不支持 ADD COLUMN IF NOT EXISTS，见上方 xdxr_calibration 注释）。
+    _prof_cols = {r[1] for r in
+                  conn.execute("PRAGMA table_info('stock_profitability')").fetchall()}
+    if "announce_date" not in _prof_cols:
+        conn.execute(
+            "ALTER TABLE stock_profitability ADD COLUMN announce_date VARCHAR(20)")
 
     # ── 股票新闻 ──
     conn.execute("""
@@ -2327,6 +2342,7 @@ _FINANCIAL_COL_MAP: dict[str, str] = {
     "total_revenue": "revenue",      # 上游「营业总收入」→ 表 revenue
     "total_assets": "total_assets",
     "net_profit": "net_profit",
+    "announce_date": "announce_date",   # 财报实际披露日（PIT），未知为 NULL
 }
 
 

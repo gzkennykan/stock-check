@@ -27,7 +27,12 @@ import logging
 import pandas as pd
 import pytest
 
-from data.screener import _YJBB_FIELD_MAP, _map_yjbb_columns
+from data.screener import (
+    _YJBB_FIELD_MAP,
+    _YJBB_OPTIONAL_MAP,
+    _YJBB_REQUIRED_MAP,
+    _map_yjbb_columns,
+)
 
 # 实测到的 akshare(``stock_yjbb_em(date="20260630")``, 11449 行 × 16 列) **真实列顺序**。
 _REAL_COLUMNS: list[str] = [
@@ -73,6 +78,10 @@ _EXPECTED_CODE = ["000001", "600519"]          # "1" → 零填充 6 位
 _EXPECTED_ROE = [9.87, 8.76]
 _EXPECTED_PROFIT_GROWTH = [12.34, 23.45]
 _EXPECTED_GROSS_MARGIN = [45.67, 54.32]
+_EXPECTED_ANNOUNCE_DATE = ["2026-08-30", "2026-08-31"]
+
+# 输出契约：显式列出 5 列（含 announce_date），不用 >= 消音。
+_EXPECTED_COLUMNS = ["code", "roe", "profit_growth", "gross_margin", "announce_date"]
 
 
 def _build_raw(column_order: list[str]) -> pd.DataFrame:
@@ -84,13 +93,14 @@ def _build_raw(column_order: list[str]) -> pd.DataFrame:
 
 
 def _assert_mapped(df: pd.DataFrame) -> None:
-    """断言映射结果符合输出契约：列集合/顺序 + 四列取值。"""
-    assert list(df.columns) == ["code", "roe", "profit_growth", "gross_margin"]
+    """断言映射结果符合输出契约：列集合/顺序 + 五列取值。"""
+    assert list(df.columns) == _EXPECTED_COLUMNS
     assert len(df) == 2
     assert df["code"].tolist() == _EXPECTED_CODE
     assert df["roe"].tolist() == _EXPECTED_ROE
     assert df["profit_growth"].tolist() == _EXPECTED_PROFIT_GROWTH
     assert df["gross_margin"].tolist() == _EXPECTED_GROSS_MARGIN
+    assert df["announce_date"].tolist() == _EXPECTED_ANNOUNCE_DATE
 
 
 # ───────────────────────── (a) 真实列顺序 ─────────────────────────
@@ -123,17 +133,21 @@ def test_extra_column_inserted_still_correct():
 
 # ───────────────────────── (d) 缺必需列 → 响亮失败（承重） ─────────────────────────
 
-@pytest.mark.parametrize("missing_col", list(_YJBB_FIELD_MAP))
+@pytest.mark.parametrize("missing_col", list(_YJBB_REQUIRED_MAP))
 def test_missing_required_column_fails_loud(caplog, missing_col: str):
-    """(d) 承重：删掉任一必需列 → 返回空表 + 点名列名的 warning，绝不静默给出 0。"""
+    """(d) 承重：删掉任一**必需**列 → 返回空表 + 点名列名的 warning，绝不静默给出 0。
+
+    注意：参数化范围是 ``_YJBB_REQUIRED_MAP``（**不含**可选列 ``最新公告日期``）——
+    可选列缺失按设计**不**走响亮失败（见 ``test_missing_optional_column_does_not_abandon``）。
+    """
     raw = _build_raw([c for c in _REAL_COLUMNS if c != missing_col])
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="data.screener"):
         out = _map_yjbb_columns(raw)
 
-    # 1) 输出契约：列集合/顺序仍是四列，但**零行**。
+    # 1) 输出契约：列集合/顺序仍是五列，但**零行**。
     assert out.empty
-    assert list(out.columns) == ["code", "roe", "profit_growth", "gross_margin"]
+    assert list(out.columns) == _EXPECTED_COLUMNS
     assert out.shape[0] == 0
 
     # 2) 显式断言「不会静默给出 0」：既无数据行，也不存在被填成 0 的 roe 行。
@@ -151,7 +165,45 @@ def test_missing_required_column_fails_loud(caplog, missing_col: str):
 def test_field_map_matches_real_column_names():
     """映射表的**源列名**必须与实测真实列名一致（防止映射表本身漂移到错名字）。"""
     assert set(_YJBB_FIELD_MAP) <= set(_REAL_COLUMNS)
-    assert set(_YJBB_FIELD_MAP.values()) == {"code", "roe", "profit_growth", "gross_margin"}
+    # 完整映射表＝必需 ∪ 可选，业务列名显式列出这 5 个。
+    assert set(_YJBB_FIELD_MAP.values()) == {
+        "code", "roe", "profit_growth", "gross_margin", "announce_date",
+    }
+    assert set(_YJBB_REQUIRED_MAP.values()) == {
+        "code", "roe", "profit_growth", "gross_margin",
+    }
+    assert set(_YJBB_OPTIONAL_MAP.values()) == {"announce_date"}
+    assert _YJBB_OPTIONAL_MAP["最新公告日期"] == "announce_date"
+
+
+def test_announce_date_mapped_as_yyyy_mm_dd():
+    """①16 列映射出的 announce_date 为 YYYY-MM-DD 字符串（不是 datetime / 数字）。"""
+    out = _map_yjbb_columns(_build_raw(_REAL_COLUMNS))
+    assert out["announce_date"].tolist() == ["2026-08-30", "2026-08-31"]
+    assert all(isinstance(v, str) for v in out["announce_date"].tolist())
+
+
+def test_announce_date_unparseable_becomes_none_not_zero():
+    """announce_date 不可解析 → None（**绝不** 被 fillna(0) 成数字 0）。"""
+    raw = _build_raw(_REAL_COLUMNS)
+    raw["最新公告日期"] = ["不适用", None]
+    out = _map_yjbb_columns(raw)
+    assert out["announce_date"].tolist() == [None, None]
+    assert not (out["announce_date"] == 0).any()
+
+
+def test_missing_optional_column_does_not_abandon():
+    """③承重：原始表**缺** ``最新公告日期`` → 整批**不**放弃；该列值为 None，余列照常。"""
+    raw = _build_raw([c for c in _REAL_COLUMNS if c != "最新公告日期"])
+    out = _map_yjbb_columns(raw)
+
+    assert list(out.columns) == _EXPECTED_COLUMNS
+    assert len(out) == 2                                  # 未被放弃
+    assert out["code"].tolist() == _EXPECTED_CODE
+    assert out["roe"].tolist() == _EXPECTED_ROE
+    assert out["profit_growth"].tolist() == _EXPECTED_PROFIT_GROWTH
+    assert out["gross_margin"].tolist() == _EXPECTED_GROSS_MARGIN
+    assert out["announce_date"].tolist() == [None, None]  # 可选列缺失 → None
 
 
 def test_numeric_coercion_does_not_hide_missing_column():

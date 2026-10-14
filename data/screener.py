@@ -482,7 +482,7 @@ def get_combined_data(force_refresh: bool = False) -> pd.DataFrame:
     try:
         profit = _fetch_profitability_data()
     except Exception:
-        profit = pd.DataFrame(columns=["code", "roe", "profit_growth", "gross_margin"])
+        profit = pd.DataFrame(columns=_YJBB_OUTPUT_COLUMNS)
 
     # 合并
     merged = spot.merge(flow, on="code", how="left")
@@ -533,37 +533,61 @@ def get_combined_data(force_refresh: bool = False) -> pd.DataFrame:
 #   营业总收入-同比增长 / 营业总收入-季度环比增长 / 净利润-净利润 /
 #   净利润-同比增长 / 净利润-季度环比增长 / 每股净资产 / 净资产收益率 /
 #   每股经营现金流量 / 销售毛利率 / 所处行业 / 最新公告日期
-_YJBB_FIELD_MAP: dict[str, str] = {
+# 必需源列：缺任一 → _map_yjbb_columns「响亮失败」（返回空表，绝不静默回退位置映射/填 0）。
+_YJBB_REQUIRED_MAP: dict[str, str] = {
     "股票代码": "code",
     "净资产收益率": "roe",
     "净利润-同比增长": "profit_growth",
     "销售毛利率": "gross_margin",
 }
 
-# 输出契约：列集合与顺序恒为这四列。
-_YJBB_OUTPUT_COLUMNS: list[str] = ["code", "roe", "profit_growth", "gross_margin"]
+# 可选源列：缺失**不**让整批取数放弃（缺失时该输出列全为 None）。
+#
+# 「最新公告日期」是 2026-06 实测 16 列中的最后一列（见上文列清单），承载财报披露日
+# 这一时序信号，价值高；但它**不参与** roe / profit_growth / gross_margin 这些核心
+# 盈利列的计算，缺它不应连累整批取数。故划为**可选**：缺失时只丢这一列（值 None），
+# 其余四列照常产出——避免「上游哪天少了一列时序字段，整张盈利能力表直接空掉」。
+_YJBB_OPTIONAL_MAP: dict[str, str] = {
+    "最新公告日期": "announce_date",
+}
+
+# 完整映射表＝必需 ∪ 可选。**仅**用于「按列名取列」；缺失检查只覆盖 _YJBB_REQUIRED_MAP。
+_YJBB_FIELD_MAP: dict[str, str] = {**_YJBB_REQUIRED_MAP, **_YJBB_OPTIONAL_MAP}
+
+# 输出契约：列集合与顺序恒为这五列（announce_date 恒在最后）。
+_YJBB_OUTPUT_COLUMNS: list[str] = [
+    "code", "roe", "profit_growth", "gross_margin", "announce_date",
+]
 
 
 def _map_yjbb_columns(raw: pd.DataFrame) -> pd.DataFrame:
-    """按列名把 ``ak.stock_yjbb_em`` 的原始表映射为 ``[code, roe, profit_growth, gross_margin]``。
+    """按列名把 ``ak.stock_yjbb_em`` 的原始表映射为 :data:`_YJBB_OUTPUT_COLUMNS`。
 
-    与**列位置解耦**：只依据 ``_YJBB_FIELD_MAP`` 里的列名取列，因此对「列顺序变化」
+    与**列位置解耦**：只依据 :data:`_YJBB_FIELD_MAP` 里的列名取列，因此对「列顺序变化」
     与「新增中间列」都免疫。
+
+    **必需列 vs 可选列**：只有 :data:`_YJBB_REQUIRED_MAP` 的源列（股票代码 / 净资产
+    收益率 / 净利润-同比增长 / 销售毛利率）缺失才「响亮失败」返回空表；
+    :data:`_YJBB_OPTIONAL_MAP` 的源列（``最新公告日期``）缺失时**不**放弃整批——该输出
+    列（``announce_date``）填 ``None``，其余四列照常。理由：``announce_date`` 是披露日
+    这一时序信号，不参与核心盈利列计算，缺它不应连累整批取数。
 
     Args:
         raw: ``ak.stock_yjbb_em(date=...)`` 返回的原始 DataFrame。
 
     Returns:
-        规范化后的 DataFrame，列顺序恒为 ``_YJBB_OUTPUT_COLUMNS``。其中 ``code`` 经
+        规范化后的 DataFrame，列顺序恒为 :data:`_YJBB_OUTPUT_COLUMNS`。其中 ``code`` 经
         ``astype(str).str.strip().str.zfill(6)`` 补足 6 位；``roe`` / ``profit_growth`` /
-        ``gross_margin`` 经 ``pd.to_numeric(errors="coerce")`` 后 ``fillna(0)``。
+        ``gross_margin`` 经 ``pd.to_numeric(errors="coerce")`` 后 ``fillna(0)``；
+        ``announce_date`` 经 ``pd.to_datetime(errors="coerce").dt.strftime("%Y-%m-%d")``
+        归一为 ``YYYY-MM-DD`` **字符串**，``NaT`` → ``None``——**绝不** ``fillna(0)``。
 
     Raises:
         无。**必需源列缺失时"响亮失败"**：记录 ``logger.warning``（逐一点名缺失列名，
         并附带实际列名清单），随后返回**空 DataFrame**（列仍为 ``_YJBB_OUTPUT_COLUMNS``）——
         **绝不**回退位置映射，**绝不**返回一坨 0。
     """
-    missing = [src for src in _YJBB_FIELD_MAP if src not in raw.columns]
+    missing = [src for src in _YJBB_REQUIRED_MAP if src not in raw.columns]
     if missing:
         logger.warning(
             "ak.stock_yjbb_em 缺少必需列 %s；实际列名=%s；"
@@ -573,11 +597,29 @@ def _map_yjbb_columns(raw: pd.DataFrame) -> pd.DataFrame:
         )
         return pd.DataFrame(columns=_YJBB_OUTPUT_COLUMNS)
 
-    df = raw[list(_YJBB_FIELD_MAP)].rename(columns=_YJBB_FIELD_MAP).copy()
+    # 可选源列缺失时补一列占位（值 None），使下面按 _YJBB_FIELD_MAP 取列不 KeyError。
+    available = raw
+    absent_optional = [c for c in _YJBB_OPTIONAL_MAP if c not in raw.columns]
+    if absent_optional:
+        available = raw.copy()
+        for c in absent_optional:
+            available[c] = None
+
+    df = available[list(_YJBB_FIELD_MAP)].rename(columns=_YJBB_FIELD_MAP).copy()
     df = df[_YJBB_OUTPUT_COLUMNS]
     df["code"] = df["code"].astype(str).str.strip().str.zfill(6)
     for c in ["roe", "profit_growth", "gross_margin"]:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
+
+    # announce_date：归一为 YYYY-MM-DD 字符串；不可解析 / 缺失 → None（绝不 fillna(0)）。
+    # 显式用 object dtype 落 Series：pandas 3 的默认 str dtype 会把 None 静默转成 NaN，而
+    # None 才是本契约对「无披露日」的表示（NaN 会污染下游判空 / merge）。
+    dt = pd.to_datetime(df["announce_date"], errors="coerce")
+    df["announce_date"] = pd.Series(
+        [None if pd.isna(v) else v for v in dt.dt.strftime("%Y-%m-%d").tolist()],
+        index=df.index,
+        dtype=object,
+    )
     return df
 
 
@@ -593,7 +635,7 @@ def _map_yjbb_columns(raw: pd.DataFrame) -> pd.DataFrame:
 #
 # 统一做法：DB 分支返回前用**显式输出列白名单**归一化，使「无论数据来自 DB 还是 API，
 # 本函数的输出列集合与顺序逐字相同」。这里能做到**严格相等**（而非像 lhb 那样补占位列），
-# 因为 API 分支已声明了四列白名单。
+# 因为 API 分支已声明了五列白名单。
 # 同族先例：data/lhb.py 的 _LHB_DB_RENAME / _LHB_OUTPUT_COLUMNS / _normalize_lhb_db_rows。
 _ZJBB_DB_RENAME = {"symbol": "code", "net_profit_growth": "profit_growth"}
 
@@ -611,6 +653,9 @@ def _normalize_profit_db_rows(df: pd.DataFrame) -> pd.DataFrame:
         ``_map_yjbb_columns`` 的写法**逐字一致**，否则 ``merge(on="code")`` 会因
         ``'1' vs '000001'`` **静默匹配不上**（比崩溃更坏）。三个数值列经
         ``pd.to_numeric(errors="coerce").fillna(0)``，同样对齐 ``_map_yjbb_columns``。
+        ``announce_date`` **直接透传**（DB 物理列名即 ``announce_date``，DB 侧定义为
+        ``VARCHAR(20)`` 的 ``YYYY-MM-DD``，无需再转换）；若 DB 尚未提供该列，则补一列
+        ``None`` 占位，以保持与 API 分支的输出列集合 / 顺序逐字相同。
 
     空帧（``None`` / ``empty``）原样返回（与 ``_normalize_lhb_db_rows`` 同形）。
     """
@@ -620,6 +665,16 @@ def _normalize_profit_db_rows(df: pd.DataFrame) -> pd.DataFrame:
     out["code"] = out["code"].astype(str).str.strip().str.zfill(6)
     for c in ["roe", "profit_growth", "gross_margin"]:
         out[c] = pd.to_numeric(out[c], errors="coerce").fillna(0)
+    # announce_date：DB 物理列名即 announce_date，直接透传（不解析、不改格式）；DB 未提供
+    # 该列时补 None 占位。仅把缺失值统一成 None（pandas 3 默认 str dtype 会把 None 变 NaN，
+    # 显式 object dtype 才不会），以保证与 API 分支的输出列集合 / 顺序逐字相同。
+    if "announce_date" not in out.columns:
+        out["announce_date"] = None
+    out["announce_date"] = pd.Series(
+        [None if pd.isna(v) else v for v in out["announce_date"].tolist()],
+        index=out.index,
+        dtype=object,
+    )
     return out[_YJBB_OUTPUT_COLUMNS]
 
 
@@ -674,10 +729,10 @@ def _fetch_profitability_data(force_refresh: bool = False) -> pd.DataFrame:
         if raw is None:
             if _PROFIT_CACHE_FILE.exists():
                 return pd.read_csv(_PROFIT_CACHE_FILE, dtype={"code": str})
-            return pd.DataFrame(columns=["code", "roe", "profit_growth", "gross_margin"])
+            return pd.DataFrame(columns=_YJBB_OUTPUT_COLUMNS)
 
     if raw.empty:
-        return pd.DataFrame(columns=["code", "roe", "profit_growth", "gross_margin"])
+        return pd.DataFrame(columns=_YJBB_OUTPUT_COLUMNS)
 
     # M11-B：按列名映射（与列顺序/增列解耦）。必需源列缺失时，_map_yjbb_columns 已
     # 记录「响亮」warning 并返回空表——此处直接返回空表，既不写库、也不写 CSV 缓存，
