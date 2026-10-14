@@ -157,6 +157,12 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
               "定期盈利能力：report_date 为季度末（VARCHAR YYYYMMDD）"),
     # ── static（只展示不报警） ──
     TableSpec("industry_stocks", "updated_at", CATEGORY_STATIC, None, "静态维度表（爬虫按需写入）"),
+    # 🔴 ``industry_class_pit`` 归 **static（只展示不报警）**：它是「历史重建表」——
+    #   申万 start_date 口径的行业分类时点快照，供回测做 PIT 还原（见 data/industry_db.py /
+    #   batch_backtest.py 的前视修复）。重建由人工/回填驱动，无「每交易日必刷新」语义 →
+    #   **停更≠系统故障**，归 daily 会因 0 行/停更把退出码永久钉在 4（狼来了让真告警失敏）。
+    TableSpec("industry_class_pit", "start_date", CATEGORY_STATIC, None,
+              "行业分类 PIT（申万 start_date 口径）：历史重建表，停更≠故障"),
     TableSpec("stock_info", "updated_at", CATEGORY_STATIC, None,
               "股票基本信息（listed_date 是上市日，判不了新鲜度）"),
     TableSpec("watchlist", "added_at", CATEGORY_STATIC, None, "用户自选（用户数据，不判）"),

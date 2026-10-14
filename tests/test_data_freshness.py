@@ -29,6 +29,8 @@
 * 删掉 ``trade_ledger`` / ``fund_flow_daily_em`` 任一条 spec（重建覆盖盲区）
     → ``test_table_specs_include_ledger_and_em_backfill``、
       ``test_table_specs_unique_and_counted`` 变红。
+* 删掉工单 ③-1 新增的 ``industry_class_pit`` spec（掩盖行业分类 PIT 表覆盖盲区）
+    → ``test_table_specs_unique_and_counted`` 变红（计数回到 24 即偏离 25）。
 * 把 ``northbound_summary`` 从 daily 改成 static（放弃「北向汇总链路静默停更」的唯一告警）
     → ``test_northbound_summary_is_alerted`` 变红。
 * 把 ``trade_ledger`` / ``fund_flow_daily_em`` 改回 daily（空表恒报 → 退出码永久钉 4）
@@ -189,17 +191,18 @@ def test_non_judged_categories_never_violate(category):
 
 
 def test_table_specs_unique_and_counted():
-    """表清单**恰为 24 张**、无重复。
+    """表清单**恰为 25 张**、无重复。
 
     这是一个**有意的绊线**（tripwire）：``TABLE_SPECS`` 增删表时本用例必红，逼开发者显式
     确认「新表该不该报警、该登记几处」（见 ``docs/northbound_summary_plan.md`` §3.3⑤
-    与「新增一张表需登记三处」的纪律）。24 = 补进 ``trade_ledger`` / ``fund_flow_daily_em``
-    两张盲区表、再于 ``2026-10-13`` 补进 ``northbound_summary`` 后的计数。
+    与「新增一张表需登记三处」的纪律）。25 = 补进 ``trade_ledger`` / ``fund_flow_daily_em``
+    两张盲区表、于 ``2026-10-13`` 补进 ``northbound_summary``、再于工单 ③-1 补进
+    ``industry_class_pit``（归 static，历史重建表）后的计数。
     ⚠️ 改这个数字之前先问自己：这是真的登记了一处，还是在给绊线「消音」？
     """
     names = [s.table for s in fresh.TABLE_SPECS]
-    assert len(names) == 24
-    assert len(set(names)) == 24
+    assert len(names) == 25
+    assert len(set(names)) == 25
 
 
 def test_daily_have_threshold_others_none():

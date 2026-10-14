@@ -70,8 +70,38 @@ def get_industry_list_from_db() -> list[str]:
         conn.close()
 
 
-def get_industry_stocks_from_db(industry_name: str) -> list[str]:
-    """获取某行业的所有成分股代码（模糊匹配）"""
+def get_industry_stocks_from_db(
+    industry_name: str, as_of: str | None = None
+) -> list[str]:
+    """获取某行业的成分股代码。
+
+    🔴 本函数有**两条语义不同**的分支，调用方须按需选择：
+
+    * ``as_of is None``（默认，**遗留分支 / legacy**）：
+      走 ``stock_info.industry LIKE '%name%'`` **模糊匹配**，取的是**当前（最新）**
+      行业成分。此分支是本函数的历史行为，**默认参数为 None 正是为了向后兼容**——
+      ``build_industry_index`` / ``compute_industry_momentum`` /
+      ``compute_industry_rotation_heatmap`` 三个既有调用方均不传 ``as_of``，
+      行为与改动前逐字节一致。
+      ⚠️ 用它回测历史区间会把「今天的成分」套到过去，产生**行业前视偏差**。
+
+    * ``as_of`` 给定（**PIT 分支 / point-in-time**）：
+      延迟 import 后转调 ``data.database.get_industry_stocks_asof(industry_name, as_of)``，
+      按 ``industry_class_pit`` 表返回 ``start_date <= as_of`` 中**最近一次**分类，
+      即「截至 ``as_of`` 时点真实有效的行业成分」，用于消除回测的行业前视。
+      ⚠️ 该分支用**精确等值**匹配 ``industry_name``（不是 ``LIKE``）——传入的名称必须是
+      ``stock_info.industry`` / ``industry_class_pit.industry_name`` 里存的
+      **一级行业全名**（如「电子」「食品饮料」），不能用子串。
+
+    :param industry_name: 行业名称（遗留分支为子串；PIT 分支为一级行业全名）。
+    :param as_of: ``'YYYY-MM-DD'`` 时点；``None`` 表示沿用遗留 LIKE 分支。
+    :return: 升序股票代码列表。
+    """
+    if as_of is not None:
+        # 延迟 import：避免 data.industry_db ↔ data.database 在导入期相互引用。
+        from .database import get_industry_stocks_asof
+        return get_industry_stocks_asof(industry_name, as_of)
+
     conn = get_connection(read_only=True)
     try:
         if not _table_exists(conn, "stock_info"):

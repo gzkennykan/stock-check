@@ -538,6 +538,7 @@ def _render_batch_backtest():
             result = run_industry_backtest(
                 cls, ind, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"),
                 params, max_stocks=max_n,
+                as_of=start.strftime("%Y-%m-%d"),
             )
             st.session_state["bb_result"] = result
 
@@ -547,6 +548,12 @@ def _render_batch_backtest():
     r = st.session_state["bb_result"]
     if r.empty:
         st.warning("无双结果"); return
+
+    # PIT 成分基准日诚实标注（as_of 取回测起始日）
+    st.caption(
+        f"成分基准日 = {start.strftime('%Y-%m-%d')}（PIT：用起始日当天的行业成分作为整段窗口股票池）"
+        "；窗口内新纳入的行业成员不会进池；若上游分类源不含退市股，仍存在幸存者偏差。"
+    )
 
     # 摘要
     c1, c2, c3, c4 = st.columns(4)

@@ -92,14 +92,24 @@ def run_industry_backtest(
     end: str,
     params: dict,
     max_stocks: int = 30,
+    as_of: str | None = None,
 ) -> pd.DataFrame:
     """
     对某个行业的所有成分股进行批量回测。
 
+    as_of:
+        PIT（Point-In-Time）成分基准日。**取「回测起始日」**：
+        用起始日当天的行业成分作为整段回测窗口的股票池（PIT 的保守近似）。
+        as_of=None 时退化为「当前成分」（保留旧行为，向后兼容）。
+
+    残留局限（必须在 UI 向用户明示，不要只写在这里）:
+        (a) 用起始日成分 → 窗口内新纳入的行业成员会缺席；
+        (b) 若上游行业分类源不含已退市股票，仍存在幸存者偏差。
+
     返回:
         同 run_sector_backtest
     """
-    symbols = get_industry_stocks_from_db(industry_name)
+    symbols = get_industry_stocks_from_db(industry_name, as_of=as_of)
     if not symbols:
         return pd.DataFrame()
     return run_sector_backtest(strategy_cls, symbols, start, end, params, max_stocks)

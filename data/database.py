@@ -442,6 +442,27 @@ def _ensure_tables(conn) -> None:
         )
     """)
 
+    # ── 行业分类 PIT（申万 start_date 口径，行业前视修复的数据底座）──
+    # 上游 ak.stock_industry_clf_hist_sw() 返回**含时间维度**的原始表（实测 (12929, 4)：
+    #   symbol / start_date / industry_code / update_time），start_date 即该次分类的生效日。
+    # 旧实现（data/screener.py 的 _build_industry_mapping）用 groupby().last() **主动丢掉了
+    # 时间维度** → 回测拿「今天的行业成分」跑历史区间 = 前视 + 幸存者偏差。
+    # 本表保留每只票每次分类的生效日，供 get_industry_stocks_asof 做时点还原（PIT）。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS industry_class_pit (
+            symbol          VARCHAR(10)  NOT NULL,
+            start_date      DATE         NOT NULL,   -- 该次行业分类的生效日（申万 start_date）
+            industry_code   VARCHAR(20),             -- 申万 6 位代码（原始）
+            industry_name   VARCHAR(50),             -- 派生的一级行业名（= _map_sw_code_to_names(code)[0]）
+            update_time     TIMESTAMP,               -- 上游 update_time（分类记录写入时间）
+            updated_at      TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (symbol, start_date)
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_icp_ind_date ON industry_class_pit(industry_name, start_date)
+    """)
+
     # ── 财务指标（按 stock + report_period 唯一） ──
     conn.execute("""
         CREATE TABLE IF NOT EXISTS financial_data (
@@ -2461,6 +2482,101 @@ def is_industry_stocks_cached(industry_name: str) -> bool:
             "SELECT COUNT(*) FROM industry_stocks WHERE industry_name = ?", [industry_name]
         ).fetchone()
         return r[0] > 0 if r else False
+    finally:
+        conn.close()
+
+
+# ── 行业分类 PIT（时点还原，专治「行业前视」）──
+
+def insert_industry_class_pit(df: pd.DataFrame) -> int:
+    """全量替换写入行业分类 PIT 表 ``industry_class_pit``（幂等）。
+
+    * **全量替换语义**：先 ``DELETE FROM industry_class_pit`` 再写；重复调用结果一致。
+    * ``symbol`` 归一为 6 位零填充字符串（``astype(str).str.strip().str.zfill(6)``）；
+      ``start_date`` / ``update_time`` 归一为可写 datetime（``pd.to_datetime``）。
+    * 空 ``df`` → 直接返回 0（**不**删已有数据、不报错）。
+    * 按**显式列名**写入（``_explicit_insert``），杜绝「按位置 INSERT」的列序耦合。
+
+    期望 ``df`` 列：``symbol`` / ``start_date`` / ``industry_code`` / ``industry_name`` /
+    ``update_time``（额外列会被 ``_explicit_insert`` 按表列过滤掉）。
+    """
+    conn = get_connection(read_only=False)
+    try:
+        _ensure_tables(conn)
+        if df is None or df.empty:
+            return 0
+        df = df.copy()
+        if "symbol" in df.columns:
+            df["symbol"] = df["symbol"].astype(str).str.strip().str.zfill(6)
+        for _col in ("start_date", "update_time"):
+            if _col in df.columns:
+                df[_col] = pd.to_datetime(df[_col])
+        keep = [c for c in ("symbol", "start_date", "industry_code",
+                            "industry_name", "update_time") if c in df.columns]
+        df = df[keep]
+        conn.execute("DELETE FROM industry_class_pit")
+        return _explicit_insert(conn, "industry_class_pit", df, ("symbol", "start_date"))
+    finally:
+        conn.close()
+
+
+def get_industry_stocks_asof(industry_name: str, as_of: str) -> list[str]:
+    """返回在 ``as_of`` 当日属于一级行业 ``industry_name`` 的全部 ``symbol``（时点还原，PIT）。
+
+    语义：对每个 ``symbol`` 取 ``start_date <= as_of`` 中 ``start_date`` **最大**的那条分类
+    记录（即 ``as_of`` 时点最近一次生效的分类），仅当该记录的 ``industry_name`` **精确等于**
+    参数时才命中；从未在 ``as_of`` 前出现分类的 symbol 不返回。
+
+    🔴 与 legacy 分支的关键差异：本函数用**精确等值匹配**（``=``），而
+    ``data/industry_db.py::get_industry_stocks_from_db`` 走 ``industry LIKE '%name%'``。
+    原因：``industry_name`` 是从申万代码派生出的**一级行业名**，模糊匹配会把「电子」误命中
+    「电子服务」等相邻/二级行业名，串行业；PIT 还原必须口径唯一、逐字一致，故此处必须等值。
+
+    表不存在 / 无数据 → 返回 ``[]``（不抛异常）。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "industry_class_pit"):
+            return []
+        as_of_iso = _to_iso_date(as_of)
+        rows = conn.execute(
+            """
+            WITH ranked AS (
+                SELECT symbol,
+                       industry_name,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY start_date DESC) AS rn
+                FROM industry_class_pit
+                WHERE start_date <= ?
+            )
+            SELECT symbol FROM ranked
+            WHERE rn = 1 AND industry_name = ?
+            ORDER BY symbol
+            """,
+            [as_of_iso, industry_name],
+        ).fetchall()
+        return [r[0] for r in rows]
+    finally:
+        conn.close()
+
+
+def get_industry_class_asof(symbol: str, as_of: str) -> str | None:
+    """返回 ``symbol`` 在 ``as_of`` 当日所属的一级行业名；无既有分类 → ``None``。
+
+    与 :func:`get_industry_stocks_asof` 同源（同一 PIT 表、同 ``start_date <= as_of`` 语义），
+    只是按单票查询。表不存在 / 无数据 → ``None``。
+    """
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "industry_class_pit"):
+            return None
+        as_of_iso = _to_iso_date(as_of)
+        row = conn.execute(
+            "SELECT industry_name FROM industry_class_pit "
+            "WHERE symbol = ? AND start_date <= ? "
+            "ORDER BY start_date DESC LIMIT 1",
+            [str(symbol).strip().zfill(6), as_of_iso],
+        ).fetchone()
+        return row[0] if row else None
     finally:
         conn.close()
 
