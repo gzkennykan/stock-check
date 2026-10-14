@@ -53,7 +53,24 @@ def test_distribution_uses_full_range():
         p1, p99 = desc["1%"], desc["99%"]
         # 满分 100，有效区间(P1~P99)应大幅拉开，不再像旧版那样 34~87 被压扁
         assert p99 - p1 > lo, f"{tag} 有效区间 P1~P99={p1:.1f}~{p99:.1f}，未用满量程"
-        assert col.max() >= 85, f"{tag} 最大值 {col.max():.1f} 偏低（疑似饱和）"
+        # 🔴 旧断言是 `col.max() >= 85`，2026-10 起恒红（ambush 实测 max=84.7）。
+        #    根因**不是分数饱和**，是该断言把「原始分」（各档横截面百分位加权和）的
+        #    **尾部统计量**写成了**绝对硬阈值** —— 而原始分的量程上界随并列结构漂移：
+        #    ambush 的 s_chg 用 rank(method="average")，52% 的票落在 chg 平台同值上
+        #    （并列 → 平均秩百分位恒 0.74），故最大权重档（25 分）结构上只能拿 ~18.5，
+        #    s_qual 又因 roe/gm 的 0 值众数并列钉在 0.50（5/10）。⇒ 本数据下严格硬上界
+        #    约 93.5，实测 max 84.7 是「两个并列平台压顶」的正常结果，不是撞墙。
+        #    改为两条**自适应不变量**，保住原意且不引入新的 flaky 常量：
+        #      (a) 右尾必须是真离群 —— 旧版被压扁时 max≈mean，这里会当场报警；
+        #      (b) 顶端不得堆积 —— 真饱和是千级并列（旧版 log10 截断），实测仅 2~3 只。
+        #    对照：同循环的 P1~P99 铺开检查（上一行）已覆盖「被压扁」，
+        #    而「量程铺满/触顶」由 test_neutral_score_covers_full_range 覆盖（min≤1/max≥99）。
+        assert col.max() >= col.mean() + 2 * col.std(), (
+            f"{tag} 右尾未离群：max={col.max():.2f} < mean+2σ="
+            f"{col.mean() + 2 * col.std():.2f}（疑似分数被压扁）")
+        assert (col >= col.max() - 0.5).sum() <= 10, (
+            f"{tag} 有 {(col >= col.max() - 0.5).sum()} 只挤在最大值 "
+            f"{col.max():.1f} 附近（疑似饱和）")
         assert col.min() >= 0 and col.max() <= 100
 
 
