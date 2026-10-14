@@ -645,12 +645,34 @@ def _ensure_tables(conn) -> None:
 
 # ────────────────────────── 写入操作 ──────────────────────────
 
+def _build_kline_upsert_sql(cols: list[str]) -> str:
+    """构造 daily_kline 的 UPSERT 语句。
+
+    amount 用 COALESCE 守卫：``NULL 永不覆盖非 NULL``（历史缺陷：INSERT OR REPLACE
+    整行替换会把已有成交额覆盖回 NULL）；其余列由新数据覆盖。冲突键 (symbol, trade_date)。
+    """
+    set_clause = ", ".join(
+        ("amount = COALESCE(excluded.amount, daily_kline.amount)"
+         if c == "amount" else f"{c} = excluded.{c}")
+        for c in cols if c not in ("symbol", "trade_date"))
+    return (f"INSERT INTO daily_kline ({', '.join(cols)}) "
+            f"SELECT {', '.join(cols)} FROM w "
+            f"ON CONFLICT (symbol, trade_date) DO UPDATE SET {set_clause}")
+
+
 def _write_kline_df(conn, write_df: pd.DataFrame) -> int:
     """统一 daily_kline 写入口：按 (symbol, trade_date) 排序后「单连接单事务」写入。
 
     背景（任务 #40/#47）：daily_kline 曾因逐只、乱序、小批量 INSERT OR REPLACE 追加，
     使行组 zone-map 统计与数据失配，导致等值查询静默丢行。此处改为排序 + 单事务，
     减少行组乱序，降低复发概率。
+
+    2026-10 修复（amount 覆盖缺陷）：原先此处用 ``INSERT OR REPLACE`` 整行替换，当同
+    ``(symbol, trade_date)`` 重写时会把**已有真实 amount 覆盖回 NULL**（上游 df 缺
+    amount 时兜底写 None；告警只提示、不阻止，历史静默制造 20,717 行 NULL）。现改为
+    ``ON CONFLICT (symbol, trade_date) DO UPDATE``，并对 amount 施加
+    ``amount = COALESCE(excluded.amount, daily_kline.amount)``：库内已有非 NULL 成交额
+    永不被 NULL 覆盖，而库内为 NULL 时又能被新的非空值填上；其余列仍由新数据覆盖。
     """
     if write_df is None or write_df.empty:
         return 0
@@ -664,7 +686,7 @@ def _write_kline_df(conn, write_df: pd.DataFrame) -> int:
     w = write_df.sort_values(sort_cols) if sort_cols else write_df
     conn.execute("BEGIN")
     try:
-        conn.execute("INSERT OR REPLACE INTO daily_kline BY NAME SELECT * FROM w")
+        conn.execute(_build_kline_upsert_sql(list(w.columns)))
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
