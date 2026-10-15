@@ -46,11 +46,18 @@ def load_names(con) -> dict:
 
 def load_book(con, min_avg_amount: float = 2e7, exclude_st: bool = True,
               names: dict | None = None, min_days: int = 120,
-              verbose: bool = True) -> dict:
+              verbose: bool = True, exclude_retire: bool = True) -> dict:
     """一次性载入全部 A 股日线，返回 {symbol: DataFrame}。
 
     DataFrame 含 trade_date / open / high / low / close / volume / factor
     （open..volume 为前复权价，factor 为复权因子）
+
+    exclude_st:     剔除名称含 "ST" 的股票（ST / *ST）。2026-10-15 起可按需放回：
+                    ``tools/walk_forward_portfolio.py --include-st``。
+    exclude_retire: 剔除名称含「退」的退市整理期股票。**独立开关**，默认恒开。
+                    🔴 2026-10-15 用户裁定：ST/*ST 可进入计算范围，但「名字含退」
+                    与「已摘牌」一律不理会 ⇒ 两者必须是分开的开关，不能共用一个掩码。
+                    （已摘牌股无 A 股行情数据，不在此处过滤 —— 库里天然没有。）
 
     min_avg_amount: 用**最近 60 个交易日**的「成交量×收盘价」近似成交额做门槛。
         注意 amount 列在 akshare 源里为 NaN，故用 volume×close；
@@ -82,12 +89,20 @@ def load_book(con, min_avg_amount: float = 2e7, exclude_st: bool = True,
     # 复权因子缺失处按前值填充（两次除权之间因子保持不变）
     df["factor"] = df.groupby("symbol")["factor"].ffill().fillna(1.0)
 
-    if exclude_st and names:
-        # 一次性算完整掩码：分两次用布尔 Series 会因索引重排触发 reindex 警告
+    if (exclude_st or exclude_retire) and names:
+        # 一次性算完整掩码：分两次用布尔 Series 会因索引重排触发 reindex 警告。
+        # 🔴 2026-10-15 拆分开关：原先 ST 与「退」合并成一条掩码，导致「想放回 ST
+        #    就必然连带放回退市整理期股」。现改为两个独立条件。
         nm = df["symbol"].map(names).astype(str)
         u = nm.str.upper().str.replace(" ", "", regex=False)
-        mask = ~(u.str.contains("ST", na=False) | nm.str.contains("退", na=False))
-        df = df.loc[mask.to_numpy()]
+        keep = None
+        if exclude_st:
+            keep = ~u.str.contains("ST", na=False)
+        if exclude_retire:
+            k = ~nm.str.contains("退", na=False)
+            keep = k if keep is None else (keep & k)
+        if keep is not None:
+            df = df.loc[keep.to_numpy()]
 
     if min_avg_amount > 0:
         last = df.groupby("symbol").tail(60)

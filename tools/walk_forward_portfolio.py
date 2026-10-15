@@ -240,6 +240,8 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="限符号数，0=全市场（限符号数用于 smoke）")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--min-amount", type=float, default=2e7)
+    ap.add_argument("--include-st", action="store_true",
+                    help="不剔除 ST / *ST（默认剔除）。⚠️ 口径与 CANONICAL_ALPHA 不同，仅供宇宙敏感性对照")
     ap.add_argument("--db", default=str(DEFAULT_DB))
     ap.add_argument("--out", default="", help="增量 JSON 路径（可选；中断后可续跑）")
     ap.add_argument("--dry-run", action="store_true",
@@ -292,7 +294,7 @@ def main(argv=None) -> int:
         return 2
     try:
         names = load_names(con)
-        book = load_book(con, a.min_amount, True, names)
+        book = load_book(con, a.min_amount, not a.include_st, names)
     finally:
         if should_close:
             con.close()
