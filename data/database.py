@@ -121,6 +121,69 @@ def _fetch_df(conn, query: str, params=()):
     return conn.sql(query).df()
 
 
+# 🔴 industry_spot 主键迁移（2026-10-15）
+#    旧主键只有 ``name`` ⇒ 同行业的新快照会**覆盖**旧快照（``snapshot_date`` 也落在
+#    ``DO UPDATE SET`` 里被改写），整表永远只有一天的数据（行业快照无历史）。
+#    改为 ``(name, snapshot_date)`` 后才能逐日积累。DuckDB **不支持**
+#    ``ALTER TABLE ... ADD PRIMARY KEY``（实测 1.5.4 抛 CatalogException:
+#    'table "industry_spot" can have only one primary key'），故走
+#    rename → create → copy → drop 重建（实测可行，数据可无损搬运）。
+_INDUSTRY_SPOT_DDL = """
+    CREATE TABLE IF NOT EXISTS industry_spot (
+        name            VARCHAR(50)  NOT NULL,
+        pct_change      DOUBLE,
+        fund_flow       DOUBLE,
+        turnover        DOUBLE,
+        up_count        INTEGER,
+        down_count      INTEGER,
+        snapshot_date   DATE         NOT NULL,
+        updated_at      TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (name, snapshot_date)
+    )
+"""
+_INDUSTRY_SPOT_COLS = ("name", "pct_change", "fund_flow", "turnover",
+                       "up_count", "down_count", "snapshot_date", "updated_at")
+
+
+def _migrate_industry_spot_pk(conn) -> None:
+    """把 industry_spot 的旧主键 ``(name)`` 升级为 ``(name, snapshot_date)``（幂等）。
+
+    只在**检测到旧主键**时才重建；已是复合主键（或表不存在）直接返回。
+    """
+    try:
+        rows = conn.execute(
+            "SELECT constraint_column_names FROM duckdb_constraints() "
+            "WHERE table_name = 'industry_spot' AND constraint_type = 'PRIMARY KEY'"
+        ).fetchall()
+    except Exception:
+        return  # 该 DuckDB 版本无 duckdb_constraints()：放弃迁移，不阻断启动
+    if len(rows) != 1 or list(rows[0][0]) != ["name"]:
+        return
+    col_list = ", ".join(_INDUSTRY_SPOT_COLS)
+    try:
+        conn.execute("BEGIN")
+    except Exception as e:  # 外层已开启事务时 BEGIN 会抛；此时**跳过迁移而非连累写入方**
+        print(f"[database][WARN] industry_spot 主键迁移已跳过：无法开启事务（{e}）。"
+              f"旧主键下行业快照将继续被覆盖，请在无外层事务的连接上重跑。")
+        return
+    try:
+        conn.execute("DROP TABLE IF EXISTS _industry_spot_oldpk")
+        conn.execute("ALTER TABLE industry_spot RENAME TO _industry_spot_oldpk")
+        conn.execute(_INDUSTRY_SPOT_DDL)
+        conn.execute(
+            f"INSERT INTO industry_spot ({col_list}) "
+            f"SELECT DISTINCT ON (name, snapshot_date) {col_list} "
+            f"FROM _industry_spot_oldpk ORDER BY name, snapshot_date")
+        n = conn.execute("SELECT count(*) FROM industry_spot").fetchone()[0]
+        conn.execute("DROP TABLE _industry_spot_oldpk")
+        conn.execute("COMMIT")
+        print("[database] industry_spot 主键已迁移为 (name, snapshot_date)，"
+              f"搬入 {n} 行旧快照")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def _ensure_tables(conn) -> None:
     """确保核心表存在，首次调用时自动建表"""
     conn.execute("""
@@ -418,18 +481,10 @@ def _ensure_tables(conn) -> None:
     """)
 
     # ── 行业板块实时行情 ──
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS industry_spot (
-            name            VARCHAR(50)  PRIMARY KEY,
-            pct_change      DOUBLE,
-            fund_flow       DOUBLE,
-            turnover        DOUBLE,
-            up_count        INTEGER,
-            down_count      INTEGER,
-            snapshot_date   DATE         NOT NULL,
-            updated_at      TIMESTAMP    DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
+    # 🔴 主键必须是 (name, snapshot_date)：旧单列主键 (name) 会让同行业的新快照
+    #    覆盖旧快照（snapshot_date 也在 DO UPDATE 里被改写）⇒ 整表永远只有一天数据。
+    conn.execute(_INDUSTRY_SPOT_DDL)
+    _migrate_industry_spot_pk(conn)
 
     # ── 行业成分股 ──
     conn.execute("""
@@ -2314,13 +2369,21 @@ def _explicit_insert(conn, table: str, df: pd.DataFrame,
 
 
 def _upsert_by_key(conn, table: str, df: pd.DataFrame,
-                   notnull_cols: tuple[str, ...], conflict_col: str) -> int:
-    """按 ``conflict_col`` upsert：**只覆盖本次 df 提供的列**，未提供的列保留原值。
+                   notnull_cols: tuple[str, ...],
+                   conflict_cols: str | tuple[str, ...]) -> int:
+    """按 ``conflict_cols`` upsert：**只覆盖本次 df 提供的列**，未提供的列保留原值。
 
     用于「多个上游源先后写同一批键」的场景（如 ``industry_spot`` 的 summary 源 +
     fund_flow 源）。整体 ``DELETE``+``INSERT`` 会让后写者清空先写者独有列；upsert 只更新
-    本次带来的列，从而两源互补。``conflict_col`` 必须建有 PRIMARY KEY / UNIQUE 约束。
+    本次带来的列，从而两源互补。
+
+    ``conflict_cols`` 支持单列（``"ledger_id"``）或多列复合
+    （``("name", "snapshot_date")``）；必须与目标表上真实的 PRIMARY KEY / UNIQUE 约束
+    **完全一致**，否则 DuckDB 报 "does not have a primary key or unique constraint on
+    the specified columns"。
     """
+    if isinstance(conflict_cols, str):
+        conflict_cols = (conflict_cols,)
     table_cols = [d[0] for d in conn.execute(f"SELECT * FROM {table} LIMIT 0").description]
     insert_cols = [c for c in df.columns if c in table_cols]
     missing = [c for c in notnull_cols if c not in insert_cols]
@@ -2329,14 +2392,15 @@ def _upsert_by_key(conn, table: str, df: pd.DataFrame,
     for c in notnull_cols:
         if df[c].isna().any():
             raise ValueError(f"{table}: NOT NULL 列 {c} 含空值，拒绝写入")
-    if conflict_col not in insert_cols:
-        raise ValueError(f"{table}: 冲突列 {conflict_col} 不在写入列内（可写列={insert_cols}）")
+    absent = [c for c in conflict_cols if c not in insert_cols]
+    if absent:
+        raise ValueError(f"{table}: 冲突列 {absent} 不在写入列内（可写列={insert_cols}）")
     col_list = ", ".join(insert_cols)
-    set_cols = [c for c in insert_cols if c != conflict_col]
+    set_cols = [c for c in insert_cols if c not in conflict_cols]
     on_conflict = (f"DO UPDATE SET {', '.join(f'{c} = EXCLUDED.{c}' for c in set_cols)}"
                    if set_cols else "DO NOTHING")
     sql = (f"INSERT INTO {table} ({col_list}) SELECT {col_list} FROM write_df "
-           f"ON CONFLICT ({conflict_col}) {on_conflict}")
+           f"ON CONFLICT ({', '.join(conflict_cols)}) {on_conflict}")
     conn.register("write_df", df)
     try:
         conn.execute(sql)
@@ -2392,15 +2456,20 @@ _FINANCIAL_COL_MAP: dict[str, str] = {
 # ── 行业板块实时行情 ──
 
 def insert_industry_spot(df: pd.DataFrame, snapshot_date: str) -> int:
-    """将行业实时行情写入 DB（按 ``name`` upsert，两源互补不互相覆盖）。
+    """将行业实时行情写入 DB（按 ``(name, snapshot_date)`` upsert，两源互补、逐日留档）。
 
     上游两套真实列名（逐列实测）：
       * ``ak.stock_board_industry_summary_ths()``（90 行）：板块/涨跌幅/总成交额/净流入/上涨家数/下跌家数
       * ``ak.stock_fund_flow_industry(symbol="即时")``（90 行）：行业/行业-涨跌幅/净额
 
-    两源行业名集合实测**完全一致**（90∩90，无并集扩张），二者先后写同一批 name。
-    故用 ``ON CONFLICT(name) DO UPDATE`` 只覆盖本次 df 提供的列：summary 源的
+    两源行业名集合实测**完全一致**（90∩90，无并集扩张），二者先后写同一批键。
+    故用 ``ON CONFLICT(name, snapshot_date) DO UPDATE`` 只覆盖本次 df 提供的列：summary 源的
     turnover/up_count/down_count 不会被随后的 fund_flow 源清空（反之 fund_flow 亦然）。
+
+    🔴 2026-10-15 修复：冲突键由单列 ``name`` 改为复合 ``(name, snapshot_date)``。
+    旧主键下同行业的新快照会**覆盖**旧快照（``snapshot_date`` 也在 DO UPDATE 里被改写）
+    ⇒ 整表永远只有一天的数据、行业快照**没有历史**。现按日留档，表 PK 同步迁移（
+    见 ``_migrate_industry_spot_pk``）。
     """
     conn = get_connection(read_only=False)
     try:
@@ -2416,7 +2485,8 @@ def insert_industry_spot(df: pd.DataFrame, snapshot_date: str) -> int:
         df = df.drop_duplicates(subset="name", keep="last")
         _assert_key_not_null(df, ("name",), "insert_industry_spot")
         return _upsert_by_key(conn, "industry_spot", df,
-                              ("name", "snapshot_date"), "name")
+                              ("name", "snapshot_date"),
+                              conflict_cols=("name", "snapshot_date"))
     finally:
         conn.close()
 
@@ -2960,7 +3030,7 @@ def insert_trade_ledger(df: pd.DataFrame, *, mode: str = "paper") -> int:
         _validate_trade_ledger(out)
         out["shares"] = pd.to_numeric(out["shares"]).astype("int64")
         return _upsert_by_key(conn, "trade_ledger", out,
-                              _LEDGER_KEY_COLS, conflict_col="ledger_id")
+                              _LEDGER_KEY_COLS, conflict_cols="ledger_id")
     finally:
         conn.close()
 
