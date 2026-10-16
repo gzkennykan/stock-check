@@ -7,16 +7,34 @@ DuckDB 的 filter_pushdown 优化器 + 过期行组 zone-map 统计，会让
 5,241/5,252 只股票读不到数据，且返回的"看起来很正常"）。
 本脚本周期性跑一次对照体检：等值查 vs 范围查（>= v AND <= v），两者必须相等。
 
-除了一致性，本哨兵还盯两件事：
+除了一致性，本哨兵还盯三件事：
 
 1. **死块比例**（`free_pct`）：删除/覆盖后 DuckDB 文件里会留下空闲块，
    free_pct 偏高说明需要跑压缩回收；free_pct 超阈时退出码转为 **3**，
    从而能被调度 / CI 当作告警信号（不再只是 print）。
-2. **主键索引与数据一致性**（新增，`--pk-probe`）：`daily_kline` 的主键
+2. **主键索引与数据一致性**（`--pk-probe`）：`daily_kline` 的主键
    ART 索引 / zone-map 若与真实数据行不一致，等值查 `symbol = ?` 会少于
    全扫 `trim(symbol) = ?`。2026-09-26 / 09-27 / 09-30 三次每日同步的
    `refresh_qfq` 第 (3) 步 `INSERT OR REPLACE ... Duplicate key` 崩溃，
    根因即此。该探针**纯只读**，能在**下一次同步之前**把坏库揪出来。
+3. **全库所有索引 / 主键与数据一致性**（`--index-probe`，M13-A 新增）：把
+   「等值查 vs 全扫」的对照从 `daily_kline.symbol` **推广到全库每一个带
+   索引的表列**——既枚举 `duckdb_indexes()` 的次要索引，也枚举
+   `duckdb_constraints()` 里 `PRIMARY KEY` 的主键 ART（实测主键**不**出现在
+   `duckdb_indexes()`），逐个 key 对照。损坏是**按 key 局部**的（同一索引
+   某个日期值丢行、另一个正常），故必须逐 key 采样而非只看一个。真值基准用
+   `GROUP BY col` 全表计数（无过滤谓词，免疫 pushdown）。任一索引不一致 →
+   退出码 **4**。
+4. **写侧索引探针**（`--write-probe`，可选、**默认关闭**）：上面 1~3 走的都是
+   **读**路径。实测存在一类**读侧完全看不见**的 ART 索引损坏：2026-10-16
+   `lhb_daily.trade_date = '2026-09-30'` 在裸连接下读侧正常，但在**库副本**
+   上跑幂等 `UPDATE lhb_daily SET trade_date = trade_date WHERE
+   trade_date = '2026-09-30'` 时 **`COMMIT`** 抛
+   `Failed to delete all rows from index. Only deleted 0 out of 66 rows`
+   （小表等值查走 SEQ_SCAN，故读侧必然看不见）。
+   该探针复制整库到副本、逐 key 跑幂等 UPDATE、每用例隔离在独立子进程
+   （COMMIT-FATAL 会使 DuckDB 实例失效，文件本身无损），**绝不写生产库**；
+   确认损坏 → 退出码 **5**。因需复制整个库文件，默认关闭。
 
 用法
 ----
@@ -28,20 +46,30 @@ DuckDB 的 filter_pushdown 优化器 + 过期行组 zone-map 统计，会让
     python tools/check_db_integrity.py --no-bloat-alert   # 关闭死块告警
     python tools/check_db_integrity.py --pk-sample 50     # 主键探针采样条数
     python tools/check_db_integrity.py --no-pk-probe      # 关闭主键索引探针
+    python tools/check_db_integrity.py --index-sample 50  # 全库索引探针每列采样条数
+    python tools/check_db_integrity.py --no-index-probe   # 关闭全库索引探针
+    python tools/check_db_integrity.py --write-probe      # 写侧探针（复制整库，较慢）
+    python tools/check_db_integrity.py --write-probe-sample 10 --write-probe-keep-copy
 
 退出码
 ------
-    0  一切正常（等值查一致、主键索引一致、且未开死块告警或 free_pct <= 阈值）
+    0  一切正常（等值查一致、所有索引/主键一致、且未开死块告警或 free_pct <= 阈值）
     2  体检本身失败（库打不开 / 抽样抛异常）或等值查 vs 范围查不一致
-       —— 优先级最高，压过 4 与 3
-    4  主键索引与数据不一致（等值查 `key = ?` 少于全扫 `trim(key) = ?`，
-       或全表计数不一致）—— 新增
-    3  等值查一致、主键索引一致，但死块偏多（free_pct 严格大于 --max-free-pct）
+       —— 优先级最高，压过 5 / 4 / 3
+    5  **写侧探针确认索引损坏**（仅 `--write-probe` 时可出现）：副本上幂等
+       UPDATE 的 `COMMIT` 抛 `Failed to delete all rows from index`。
+       读侧看不见此类损坏，故严重度高于 4
+    4  **任一索引与数据不一致** —— 主键探针（`--pk-probe`）或全库索引探针
+       （`--index-probe`）报不一致（等值查 `col = ?` 少于全扫真值，或全表计数
+       不一致）
+    3  等值查一致、所有索引一致，但死块偏多（free_pct 严格大于 --max-free-pct）
        —— 可用 --no-bloat-alert 关闭
 
-    优先级：2 > 4 > 3 > 0（同时命中多个时返回优先级最高的那个）。
+    优先级：2 > 5 > 4 > 3 > 0（同时命中多个时返回优先级最高的那个）。
     用 `--no-bloat-alert` 关闭死块告警后，只余 0 / 2 / 4 三态。
-    用 `--no-pk-probe` 关闭主键索引探针后，不会返回 4。
+    用 `--no-pk-probe --no-index-probe` 关掉两个索引探针后，不会返回 4。
+    写侧探针**默认关闭**（`--write-probe` 才开），且它未能运行时**不改变**
+    退出码，因此不开 `--write-probe` 时永远不会返回 5。
 
     ⚠ **退出码 4 的语义边界**：本工具的 `4` = 「库内**索引/数据不一致**」，
     与 `tools/check_data_freshness.py` 的 `4` = 「数据**超期**」是**不同可执行
@@ -62,12 +90,15 @@ DuckDB 的 filter_pushdown 优化器 + 过期行组 zone-map 统计，会让
 因此本探针**不强行区分**是 zone-map 还是 ART 索引，两者都是**必须报警的库
 内部不一致**，一律报 4。
 
-说明：本脚本**只读**，不建表、不写库，也不会触发任何同步/回填路径。
+说明：本脚本对**生产库只读**，不建表、不写库，也不会触发任何同步/回填路径。
+唯一例外是 `--write-probe`：它在**库副本**上执行写语句（幂等 UPDATE），副本
+跑完即删；它**绝不**对生产库写入（护栏见 tools/index_write_probe.py）。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -136,6 +167,34 @@ def classify_pk_probe(whole_eq: int, whole_full: int,
         "mismatches": mismatches,
         "checked": len(samples),
     }
+
+
+def compare_value_counts(samples: list[dict]) -> list[dict]:
+    """纯函数：把「逐值等值查 vs 全扫真值」的对照结果筛出不一致项（不碰 IO）。
+
+    入参全是普通 dict / str / int，不依赖 DuckDB，便于单测直接喂数字
+    （例如 ``eq`` 比 ``truth`` 少几行 / 多几行）。
+
+    :param samples: 每项形如
+        ``{"table": str, "column": str, "value": .., "eq": int, "truth": int}``。
+    :return: mismatch 子集，每项
+        ``{"table":.., "column":.., "value":.., "eq":.., "truth":..}``。
+        规则：``eq != truth`` 即不一致（**少行或多行都算**），``eq == truth`` 跳过。
+    """
+    mismatches: list[dict] = []
+    for s in samples:
+        eq = int(s["eq"])
+        truth = int(s["truth"])
+        if eq == truth:
+            continue
+        mismatches.append({
+            "table": s.get("table"),
+            "column": s.get("column"),
+            "value": s.get("value"),
+            "eq": eq,
+            "truth": truth,
+        })
+    return mismatches
 
 
 # ─────────────────────────────── IO 层 ───────────────────────────────
@@ -240,6 +299,233 @@ def probe_pk_index_consistency(conn, table: str = "daily_kline",
     return result
 
 
+# ──────────────── 全库 ART 索引探针（M13-A：覆盖所有索引/主键） ────────────────
+
+def _quote_ident(name) -> str:
+    """把标识符安全地包成双引号形式（内部双引号翻倍），用于 SQL 拼接。"""
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+def _unquote_ident(name) -> str:
+    """去掉标识符两侧的引号（``"`` / `` ` `` / ``'``）。"""
+    s = str(name).strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "`", "'"):
+        s = s[1:-1]
+    return s.strip()
+
+
+def _parse_index_columns(sql, expressions) -> list[str]:
+    """从 ``CREATE INDEX`` 的 ``sql`` / ``expressions`` 中解析索引列名。
+
+    DuckDB 1.5.4 实测：``duckdb_indexes().expressions`` 是**字符串**
+    ``'[b, c]'``，``sql`` 是 ``'CREATE INDEX i ON t(b, c);'``。
+    优先用 ``sql``（取最后一对括号内的列清单，最稳），退化用 ``expressions``。
+    两处都解析不出则返回 ``[]``。
+    """
+    text = str(sql) if sql is not None else ""
+    if text:
+        m = re.search(r"\(([^()]*)\)\s*;?\s*$", text, re.S)
+        if m:
+            cols = [_unquote_ident(c) for c in m.group(1).split(",")]
+            cols = [c for c in cols if c]
+            if cols:
+                return cols
+    expr = str(expressions).strip() if expressions is not None else ""
+    if expr.startswith("[") and expr.endswith("]"):
+        expr = expr[1:-1]
+    return [c for c in (_unquote_ident(x) for x in expr.split(",")) if c]
+
+
+def _as_column_list(colnames) -> list[str]:
+    """把 ``constraint_column_names``（真 LIST，或退化字符串）规整成列名列表。"""
+    if colnames is None:
+        return []
+    if isinstance(colnames, (list, tuple)):
+        return [str(c) for c in colnames]
+    s = str(colnames).strip()
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    return [c for c in (_unquote_ident(x) for x in s.split(",")) if c]
+
+
+def list_index_targets(conn) -> list[dict]:
+    """枚举全库所有 ART 索引目标：次要索引 + 主键，跳过 0 行表。
+
+    * **次要索引**来自 ``duckdb_indexes()``（实测本库 ``is_primary`` 全为
+      False；列名优先从 ``sql`` 解析，退化用 ``expressions``）。
+    * **主键**来自 ``duckdb_constraints()`` 中 ``constraint_type='PRIMARY KEY'``
+      —— 实测 DuckDB 的主键 **不** 出现在 ``duckdb_indexes()``（只枚举后者会
+      漏掉全部主键 ART），列名取真正的 LIST 列 ``constraint_column_names``。
+
+    :param conn: 只读 DuckDB 连接。
+    :return: 每项 ``{"table","name","columns","kind"}``，
+        ``kind`` ∈ {``"secondary"``, ``"primary"``}；按 ``(table, kind, name)``
+        **确定性排序**。单表枚举异常只跳过该表，**不抛异常**。
+    """
+    targets: list[dict] = []
+
+    try:
+        index_rows = conn.execute(
+            "SELECT index_name, table_name, expressions, sql, is_primary "
+            "FROM duckdb_indexes()").fetchall()
+    except Exception:  # noqa: BLE001 - 目录表不可用时退化为空，不崩
+        index_rows = []
+    for index_name, table_name, expressions, sql, is_primary in index_rows:
+        if is_primary:
+            continue  # 主键统一走 constraints 分支，避免重复
+        cols = _parse_index_columns(sql, expressions)
+        if not cols:
+            continue
+        targets.append({"table": str(table_name), "name": str(index_name),
+                        "columns": cols, "kind": "secondary"})
+
+    try:
+        pk_rows = conn.execute(
+            "SELECT constraint_name, table_name, constraint_column_names "
+            "FROM duckdb_constraints() "
+            "WHERE constraint_type = 'PRIMARY KEY'").fetchall()
+    except Exception:  # noqa: BLE001
+        pk_rows = []
+    for cname, table_name, colnames in pk_rows:
+        cols = _as_column_list(colnames)
+        if not cols:
+            continue
+        targets.append({"table": str(table_name), "name": str(cname),
+                        "columns": cols, "kind": "primary"})
+
+    # 跳过 0 行表（按实际 count 判断，不信任 estimated_size 的近似值）
+    nonempty: dict[str, bool] = {}
+
+    def _nonempty(table: str) -> bool:
+        if table not in nonempty:
+            try:
+                nonempty[table] = int(conn.execute(
+                    f"SELECT count(*) FROM {_quote_ident(table)}"
+                ).fetchone()[0]) > 0
+            except Exception:  # noqa: BLE001 - 取不到行数按「空」处理（宁可漏报不误报）
+                nonempty[table] = False
+        return nonempty[table]
+
+    targets = [t for t in targets if _nonempty(t["table"])]
+    targets.sort(key=lambda t: (t["table"], t["kind"], t["name"]))
+    return targets
+
+
+def _column_counts(conn, table: str, column: str) -> dict:
+    """真值基准：``SELECT col, count(*) FROM t GROUP BY col`` → ``{value: count}``。
+
+    无过滤谓词（天然免疫 filter_pushdown），比逐值 ``trim(col) = ?`` 更快更稳。
+    跳过 NULL key（NULL 不参与等值对照）。
+    """
+    rows = conn.execute(
+        f"SELECT {_quote_ident(column)} AS k, count(*) AS c "
+        f"FROM {_quote_ident(table)} GROUP BY {_quote_ident(column)}").fetchall()
+    out: dict = {}
+    for k, c in rows:
+        if k is None:
+            continue
+        out[k] = int(c)
+    return out
+
+
+def probe_all_indexes(conn, sample_size: int = 30, targets=None) -> dict:
+    """只读探针：对全库**所有带索引的表/列**做「等值查 vs 全扫真值」对照。
+
+    真值基准用 :func:`_column_counts`（``GROUP BY col``，无 WHERE，免疫
+    pushdown）；逐值用确定性采样（见 :func:`_sample_keys`：频次降序 top-N +
+    升序 / 降序各 5 个极值，按出现顺序去重，跳过 NULL）。对每个采样值比较
+    ``count(*) WHERE col = ?`` 与真值，不等即 mismatch（见
+    :func:`compare_value_counts`）。
+
+    ⚠ 与 :func:`probe_pk_index_consistency` 一样，必须跑在**默认优化器**的
+    裸只读连接上（不能走禁用 filter_pushdown 的 ``get_connection()``，
+    否则 zone-map 丢行被掩盖 → 漏报）。
+
+    :param conn: 只读 DuckDB 连接。
+    :param sample_size: 每列频次采样条数，默认 30。
+    :param targets: :func:`list_index_targets` 的结果；``None`` 时自动枚举。
+        每个索引目标会按列**展开**成 ``(table, column)`` 单元：多列索引 → 多个
+        单元；主键与次要索引覆盖同一列 → 各出现一个单元（由 ``name`` / ``kind``
+        标识），**不做跨索引去重**，以便每个索引都可见。
+    :return: dict::
+
+            {
+              "ok": bool,               # 无 mismatch → True
+              "checked_targets": int,   # 完成逐值对照的 (table,column) 单元数
+              "checked_values": int,    # 实际对照的采样值总数
+              "mismatches": [{"table","column","value","eq","truth"}],
+              "skipped":    [{"table","column","reason"}],
+              "targets":    [{"table","column","name","kind"}],
+            }
+
+        **不变量**：``checked_targets + len(skipped) == len(targets)``。
+        不支持的类型（LIST/STRUCT 的 GROUP BY 会报错）、全 NULL 列、标识符
+        异常等一律进 ``skipped`` 并带 reason，**不抛异常、不误报 mismatch**。
+    """
+    sample_size = max(0, int(sample_size))
+    if targets is None:
+        targets = list_index_targets(conn)
+
+    # 把「索引目标」展平成「(table, column) 探测单元」——**每个索引目标的每一列
+    # 各算一个单元**。不做跨索引去重：本库 11 个次要索引里有 10 个的列与主键列
+    # 重合，若按 (table,column) 去重它们会在 targets 里「消失」；保留下来才能
+    # 让每个索引都被显式覆盖与呈现（同一列被主键与次要索引同时覆盖时，会出现
+    # 多个单元，各由 name/kind 标识）。
+    units: list[dict] = []
+    for t in targets:
+        table = t.get("table")
+        for col in (t.get("columns") or []):
+            units.append({"table": table, "column": col,
+                          "name": t.get("name"), "kind": t.get("kind")})
+
+    mismatches: list[dict] = []
+    skipped: list[dict] = []
+    checked_values = 0
+    checked_targets = 0
+
+    for u in units:
+        table = u["table"]
+        column = u["column"]
+        try:
+            baseline = _column_counts(conn, table, column)
+            sampled = _sample_keys(conn, _quote_ident(table),
+                                   _quote_ident(column), sample_size)
+        except Exception as exc:  # noqa: BLE001 - 不支持的类型等按 skipped 处理
+            skipped.append({"table": table, "column": column,
+                            "reason": str(exc)})
+            continue
+
+        values = [v for v in sampled if v is not None]
+        if not values:
+            skipped.append({"table": table, "column": column,
+                            "reason": "no non-null keys"})
+            continue
+
+        samples: list[dict] = []
+        for v in values:
+            if v not in baseline:
+                # 建不出真值（类型异常等）→ 跳过，绝不按 0 误报
+                continue
+            eq = int(conn.execute(
+                f"SELECT count(*) FROM {_quote_ident(table)} "
+                f"WHERE {_quote_ident(column)} = ?", [v]).fetchone()[0])
+            samples.append({"table": table, "column": column,
+                            "value": v, "eq": eq, "truth": baseline[v]})
+            checked_values += 1
+
+        mismatches.extend(compare_value_counts(samples))
+        checked_targets += 1
+
+    return {
+        "ok": not mismatches,
+        "checked_targets": checked_targets,
+        "checked_values": checked_values,
+        "mismatches": mismatches,
+        "skipped": skipped,
+        "targets": units,
+    }
+
+
 def _connect_readonly(db_path):
     """打开只读 DuckDB 连接。
 
@@ -272,14 +558,21 @@ def bloat_exceeded(result: dict, max_free_pct: float) -> bool:
 
 def evaluate_exit_code(result: dict, max_free_pct: float,
                        *, bloat_alert: bool = True,
-                       pk_result: dict | None = None) -> int:
+                       pk_result: dict | None = None,
+                       index_result: dict | None = None,
+                       write_result: dict | None = None) -> int:
     """按体检结果决定进程退出码。
 
-    优先级（显式按序判断）：**2 > 4 > 3 > 0**。
+    优先级（显式按序判断）：**2 > 5 > 4 > 3 > 0**。
 
     * ``2``：``result["ok"]`` 为 False（等值查不一致 / 体检本身失败）；
-    * ``4``：主键索引与数据不一致（``pk_result["ok"]`` 为 False）；
-    * ``3``：主键一致但死块超阈（``bloat_alert`` 开启且 free_pct 严格超阈）；
+    * ``5``：**写侧探针确认索引损坏**（``write_result["ok"] is False``）——
+      在库副本上跑幂等 ``UPDATE`` 时 ``COMMIT`` 抛
+      ``Failed to delete all rows from index``。这是**读侧完全看不见**的
+      ART 索引损坏（见 tools/index_write_probe.py），严重度高于 4；
+    * ``4``：**任一索引与数据不一致** —— 主键探针（``pk_result``）或全库索引
+      探针（``index_result``）报 ``ok=False``；
+    * ``3``：索引一致但死块超阈（``bloat_alert`` 开启且 free_pct 严格超阈）；
     * ``0``：以上都不命中。
 
     :param result: ``check_index_integrity`` 返回的 dict。
@@ -287,11 +580,20 @@ def evaluate_exit_code(result: dict, max_free_pct: float,
     :param bloat_alert: 是否开启死块告警；False 时不死块判定。
     :param pk_result: :func:`probe_pk_index_consistency` 的返回；``None``
         （探针关闭或库不可达）时不参与判定，保持旧行为。
-    :return: 0 / 2 / 3 / 4，取命中里优先级最高者。
+    :param index_result: :func:`probe_all_indexes` 的返回；``None``
+        （探针关闭或库不可达）时不参与判定。
+    :param write_result: :func:`tools.index_write_probe.probe_index_write_path`
+        的返回；``None``（探针关闭）或 ``ok`` 为 ``None``（探针未能运行）
+        时**不参与判定**，不改变退出码。
+    :return: 0 / 2 / 3 / 4 / 5，取命中里优先级最高者。
     """
     if not result.get("ok"):
         return 2
+    if write_result is not None and write_result.get("ok") is False:
+        return 5
     if pk_result is not None and not pk_result.get("ok", True):
+        return 4
+    if index_result is not None and not index_result.get("ok", True):
         return 4
     if bloat_alert and bloat_exceeded(result, max_free_pct):
         return 3
@@ -314,20 +616,87 @@ def _print_pk_unavailable(reason) -> None:
     print("    （库被独占或不存在时按「不可用」处理，不改变退出码。）")
 
 
+def _print_index_unavailable(reason) -> None:
+    """打印「全库索引探针未能运行」的提示（不改退出码）。"""
+    print(f"  ⚠ 全库索引探针未能运行：{reason}")
+    print("    （库被独占或不存在时按「不可用」处理，不改变退出码。）")
+
+
+def _print_write_unavailable(reason) -> None:
+    """打印「写侧索引探针未能运行」的提示（不改退出码）。"""
+    print(f"  ⚠ 写侧索引探针未能运行：{reason}")
+    print("    （库被独占 / 磁盘不足 / 模块缺失时按「不可用」处理，不改变退出码。）")
+
+
+def _load_write_probe_module():
+    """按文件路径加载同目录的 ``tools/index_write_probe.py``。
+
+    ``tools/`` 不是 Python 包（无 ``__init__.py``），且本 CLI 自身常被测试以
+    ``spec_from_file_location`` 按路径加载，因此这里也用 importlib 按路径加载，
+    避免依赖 ``sys.path`` 与包结构。
+
+    :return: 模块对象；文件缺失或加载失败 → ``None``（调用方按「不可用」降级）。
+    """
+    import importlib.util
+    path = Path(__file__).resolve().parent / "index_write_probe.py"
+    if not path.exists():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("index_write_probe", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:  # noqa: BLE001 - 加载失败按不可用降级，不影响退出码
+        return None
+
+
+def _run_write_probe(db_path, args) -> dict:
+    """跑写侧索引探针并**归一化**结果（任何失败都降级为 ``ok=None``）。
+
+    写侧探针只在**库副本**上执行写操作（见 tools/index_write_probe.py），
+    从不对生产库写入；因需复制整个库文件，本 CLI 默认**关闭**它。
+
+    :return: 探针结果 dict（含 ``ok`` / ``error`` 等）；模块缺失、参数错误或
+        任何异常时返回 ``{"ok": None, "error": <原因>}`` —— **不改退出码**。
+    """
+    module = _load_write_probe_module()
+    if module is None:
+        return {"ok": None, "error": "未找到 tools/index_write_probe.py（探针不可用）"}
+    try:
+        return module.probe_index_write_path(
+            db_path,
+            sample_size=args.write_probe_sample,
+            workdir=(args.write_probe_workdir or None),
+            keep_copy=args.write_probe_keep_copy,
+        )
+    except ValueError as exc:
+        # 安全护栏：副本路径 == 源库 → 探针拒绝执行（绝不写生产库）
+        return {"ok": None, "error": f"探针参数错误（已拒绝执行）：{exc}"}
+    except Exception as exc:  # noqa: BLE001 - 任何意外都降级，不改变退出码
+        return {"ok": None, "error": f"探针执行失败：{exc}"}
+
+
 def _print_summary(r: dict, max_free_pct: float,
                    bloat_alert: bool = True,
-                   pk_result: dict | None = None) -> None:
+                   pk_result: dict | None = None,
+                   index_result: dict | None = None,
+                   write_result: dict | None = None) -> None:
     """打印人类可读摘要。
 
     :param r: ``check_index_integrity`` 返回的 dict。
     :param max_free_pct: 死块比例阈值（百分比）。
     :param bloat_alert: 是否开启死块告警。
     :param pk_result: 主键索引探针返回；None 表示未运行。
+    :param index_result: 全库索引探针返回；None 表示未运行。
+    :param write_result: 写侧索引探针返回；None 表示未运行。
     """
     ds = r.get("db_size") or {}
     fp = ds.get("free_pct")
     bloat = bloat_alert and bloat_exceeded(r, max_free_pct)
     pk_bad = pk_result is not None and not pk_result.get("ok")
+    idx_bad = index_result is not None and not index_result.get("ok")
+    # 🔴 只有「探针真跑了且判定为坏」才算坏；ok=None（未能运行）不算。
+    write_bad = write_result is not None and write_result.get("ok") is False
 
     print("=== DuckDB 等值查完整性自检（等值查 vs 范围查）===")
     print(f"  检查时间  : {r.get('checked_at')}")
@@ -368,9 +737,50 @@ def _print_summary(r: dict, max_free_pct: float,
                 print(f"     {m['symbol']}: eq={m['eq']} full={m['full']} "
                       f"（丢 {m['diff']} 行）")
 
+    if index_result is not None:
+        units = index_result.get("targets") or []
+        imm = index_result.get("mismatches") or []
+        flag = "✓ 全一致" if not imm else f"✗ {len(imm)} 处不一致"
+        print(f"  全库索引探针 : {index_result.get('checked_targets')} 个目标列 / "
+              f"{index_result.get('checked_values')} 个采样值 → {flag}")
+        bad_keys = {(m["table"], m["column"]) for m in imm}
+        for u in units:
+            mark = "✗" if (u["table"], u["column"]) in bad_keys else "✓"
+            print(f"     {mark} {u['table']}.{u['column']} "
+                  f"({u['kind']}, {u['name']})")
+        for m in imm[:_MAX_LIST]:
+            print(f"     ✗ {m['table']}.{m['column']} = {m['value']}: "
+                  f"eq={m['eq']} truth={m['truth']}（差 {m['truth'] - m['eq']}）")
+        if len(imm) > _MAX_LIST:
+            print(f"     … 另有 {len(imm) - _MAX_LIST} 处不一致")
+        skipped = index_result.get("skipped") or []
+        if skipped:
+            print(f"     （跳过 {len(skipped)} 个目标列，见 --json 的 skipped 字段）")
+
+    if write_result is not None:
+        wc = write_result.get("corrupt") or []
+        wl = write_result.get("clean") or []
+        if write_result.get("ok") is None:
+            print(f"  写侧索引探针 : ⚠ 未能运行（{write_result.get('error')}）"
+                  f"→ 不改退出码")
+        else:
+            flag = "✓ 全部 COMMIT 成功" if not wc else f"✗ {len(wc)} 个 key 的 COMMIT 失败"
+            print(f"  写侧索引探针 : 副本上跑 {len(wl) + len(wc)} 个用例"
+                  f"（{len(wl)} 健康 / {len(wc)} 损坏）→ {flag}")
+            for c in wc[:_MAX_LIST]:
+                print(f"     ✗ {c['table']}.{c['column']} = {c['key']}: "
+                      f"{c.get('error')}")
+            if len(wc) > _MAX_LIST:
+                print(f"     … 另有 {len(wc) - _MAX_LIST} 个")
+
     if r.get("ok"):
-        if pk_bad:
-            print("\n结论：✗ 主键索引与数据不一致（等值查 < 全扫）→ 退出码 4。")
+        if write_bad:
+            print("\n结论：✗ 写侧探针确认 ART 索引损坏（COMMIT 时删不掉索引项）"
+                  "→ 退出码 5。")
+            print("      这是**读侧完全看不见**的损坏 —— 修法："
+                  "DROP INDEX <name>; 再按原 DDL CREATE INDEX 重建，零数据风险。")
+        elif pk_bad or idx_bad:
+            print("\n结论：✗ 索引/主键与数据不一致（等值查 < 全扫）→ 退出码 4。")
             print("      疑似坏 ART 索引 / zone-map 失配 —— 建议在下次同步前"
                   "重建库文件或压缩回收（python tools/compact_duckdb.py）。")
         elif bloat:
@@ -383,11 +793,11 @@ def _print_summary(r: dict, max_free_pct: float,
         print("      先确认 get_connection() 中的 "
               "SET disabled_optimizers='filter_pushdown' 仍生效；")
         print("      若已生效仍不一致，考虑重建库文件（tools/rebuild_kline_from_tdx.py 等）。")
-        print("      退出码 2（等值查不一致优先于主键索引 / 死块告警）。")
+        print("      退出码 2（等值查不一致优先于 写侧探针 / 索引 / 死块告警）。")
 
 
 def main(argv=None) -> int:
-    """CLI 入口：返回 0 / 2 / 3 / 4（见模块 docstring 退出码表）。"""
+    """CLI 入口：返回 0 / 2 / 3 / 4 / 5（见模块 docstring 退出码表）。"""
     ap = argparse.ArgumentParser(
         description="DuckDB 等值查静默丢行 + 主键索引一致性自检（只读）")
     ap.add_argument("--sample", type=int, default=200,
@@ -408,6 +818,24 @@ def main(argv=None) -> int:
                     help="关闭主键索引一致性探针（不再返回 4）")
     ap.add_argument("--pk-sample", type=int, default=20,
                     help="主键探针频次采样条数（默认 20）")
+    ap.add_argument("--index-probe", dest="index_probe", action="store_true",
+                    default=True,
+                    help="开启全库索引一致性探针（默认开启）")
+    ap.add_argument("--no-index-probe", dest="index_probe", action="store_false",
+                    help="关闭全库索引一致性探针（不再因次要索引不一致返回 4）")
+    ap.add_argument("--index-sample", type=int, default=30,
+                    help="全库索引探针每列频次采样条数（默认 30）")
+    ap.add_argument("--write-probe", dest="write_probe", action="store_true",
+                    default=False,
+                    help="开启写侧索引探针：在**库副本**上跑幂等 UPDATE，抓"
+                         "「读侧完全看不见」的 ART 索引损坏；因需复制整个库文件，"
+                         "默认关闭 → 命中返回 5")
+    ap.add_argument("--write-probe-sample", type=int, default=5,
+                    help="写侧探针每目标按频次采样的 key 条数（默认 5）")
+    ap.add_argument("--write-probe-workdir", default="",
+                    help="写侧探针副本目录（默认 <库目录>/_idxprobe，与库同盘）")
+    ap.add_argument("--write-probe-keep-copy", action="store_true",
+                    help="保留写侧探针的库副本（默认跑完即删）")
     args = ap.parse_args(argv)
 
     import data.database as dbmod
@@ -416,31 +844,59 @@ def main(argv=None) -> int:
         dbmod.DB_PATH = Path(args.db)
     db_path = dbmod.DB_PATH
 
-    # 1) 主键索引探针必须**先跑**，且用默认优化器的干净只读连接。
+    # 1) 索引探针必须**先跑**，且用默认优化器的干净只读连接。
     #    原因：check_index_integrity 经 get_connection() 会缓存一条
     #    read_only=False 的连接且不会真正 close（_SharedConnection.close 为
     #    no-op），此后无法再以 read_only=True（不同 config）打开同一文件；
     #    且 get_connection() 禁用了 filter_pushdown，会**掩盖** zone-map 丢行
     #    （详见 probe_pk_index_consistency docstring）。
+    #    主键探针与全库索引探针**共用同一条**裸只读连接。
     pk_result = None
-    if args.pk_probe:
+    index_result = None
+    if args.pk_probe or args.index_probe:
         conn, err = _connect_readonly(db_path)
         if conn is None:
             # --json 模式下不得往 stdout 混入人类可读文本（会破坏可解析性）
             if not args.json:
-                _print_pk_unavailable(err)
+                if args.pk_probe:
+                    _print_pk_unavailable(err)
+                if args.index_probe:
+                    _print_index_unavailable(err)
         else:
             try:
-                pk_result = probe_pk_index_consistency(
-                    conn, sample_size=args.pk_sample)
-            except Exception as exc:  # noqa: BLE001 - 探针失败按不可用处理
-                if not args.json:
-                    _print_pk_unavailable(str(exc))
-                pk_result = None
+                if args.pk_probe:
+                    try:
+                        pk_result = probe_pk_index_consistency(
+                            conn, sample_size=args.pk_sample)
+                    except Exception as exc:  # noqa: BLE001 - 探针失败按不可用处理
+                        if not args.json:
+                            _print_pk_unavailable(str(exc))
+                        pk_result = None
+                if args.index_probe:
+                    try:
+                        index_result = probe_all_indexes(
+                            conn, sample_size=args.index_sample)
+                    except Exception as exc:  # noqa: BLE001 - 探针失败按不可用处理
+                        if not args.json:
+                            _print_index_unavailable(str(exc))
+                        index_result = None
             finally:
                 conn.close()
 
-    # 2) 再跑「等值查 vs 范围查」体检。
+    # 2) 写侧索引探针（可选，默认关闭）。
+    #    🔴 **必须放在 check_index_integrity 之前**：后者经 get_connection() 缓存
+    #    一条 read_only=False 的连接，而其 close() 是 no-op（进程退出前不释放）；
+    #    本进程随后 shutil.copy2 库文件会直接
+    #    `WinError 32 另一个程序正在使用此文件`（2026-10-16 实测），故顺序不可换。
+    #    探针只**读**源库（仅复制文件），绝不对生产库写入；每个用例跑在独立子进程
+    #    （COMMIT-FATAL 会使 DuckDB 实例失效，文件本身无损）。
+    write_result = None
+    if args.write_probe:
+        write_result = _run_write_probe(db_path, args)
+        if write_result.get("ok") is None and not args.json:
+            _print_write_unavailable(write_result.get("error"))
+
+    # 3) 最后跑「等值查 vs 范围查」体检。
     try:
         result = dbmod.check_index_integrity(sample=args.sample)
     except Exception as exc:  # noqa: BLE001 - 库被独占 / 损坏时优雅降级
@@ -459,15 +915,21 @@ def main(argv=None) -> int:
         out["free_pct_limit"] = args.max_free_pct
         out["bloat_exceeded"] = bloat_exceeded(result, args.max_free_pct)
         out["pk_index"] = pk_result
+        out["index_probe"] = index_result
+        out["write_probe"] = write_result
         print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
     else:
         _print_summary(result, args.max_free_pct,
                        bloat_alert=not args.no_bloat_alert,
-                       pk_result=pk_result)
+                       pk_result=pk_result,
+                       index_result=index_result,
+                       write_result=write_result)
 
     return evaluate_exit_code(result, args.max_free_pct,
                               bloat_alert=not args.no_bloat_alert,
-                              pk_result=pk_result)
+                              pk_result=pk_result,
+                              index_result=index_result,
+                              write_result=write_result)
 
 
 if __name__ == "__main__":

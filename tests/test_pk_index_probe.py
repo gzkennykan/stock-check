@@ -222,8 +222,11 @@ def test_cli_pk_probe_default_on_and_off(tmp_path, monkeypatch, capsys):
     assert rc == 4, capsys.readouterr().out
     assert len(opened) == 1
 
-    # --no-pk-probe：探针关闭 → 不再返回 4（连库都不打开）
-    rc2 = _CLI.main(["--db", str(tmp_path / "x.duckdb"), "--no-pk-probe"])
+    # --no-pk-probe --no-index-probe：两个索引探针都关闭 → 不再返回 4，
+    # 且完全不打开库（M13-A 起「全库索引探针」默认开启并与主键探针共用
+    # 同一条裸只读连接，故「不碰库」需两个探针一并关掉）
+    rc2 = _CLI.main(["--db", str(tmp_path / "x.duckdb"),
+                     "--no-pk-probe", "--no-index-probe"])
     assert rc2 == 0, capsys.readouterr().out
     assert len(opened) == 1
 
