@@ -2,7 +2,8 @@
 import streamlit as st
 import pandas as pd
 from data.lhb import get_lhb_daily, get_lhb_seat_detail
-from utils import fmt_wan, latest_trading_day, is_weekend, round_df, rename_strict
+from ui.components import page_header
+from utils import fmt_wan, latest_trading_day, is_weekend, rename_strict, render_table
 
 
 def _fmt_zt_time(val):
@@ -18,8 +19,9 @@ def _fmt_zt_time(val):
 
 
 def render():
-    st.title("🐉 龙虎榜 & 涨停板")
-    st.caption("追踪市场最强标的 — 龙虎榜席位 + 涨停池分析（数据源: 新浪财经 / 东方财富）")
+    page_header("龙虎榜 & 涨停板", "追踪市场最强标的 — 龙虎榜席位 + 涨停池分析",
+                asof=f"数据截止 {latest_trading_day().strftime('%Y-%m-%d')}")
+    st.caption("数据源: 新浪财经 / 东方财富")
 
     tab_z1, tab_z2, tab_z3 = st.tabs([
         "🐉 龙虎榜", "📈 涨停板", "💥 炸板监控"
@@ -102,16 +104,8 @@ def render():
                              "买入席位", "卖出席位", "上榜原因"]
                 show_cols = [c for c in show_cols if c in tbl_display.columns]
 
-                st.dataframe(
-                    round_df(tbl_display[show_cols]),
-                    width='stretch',
-                    hide_index=True,
-                    column_config={
-                        "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
-                        "代码": st.column_config.TextColumn(width="small"),
-                        "名称": st.column_config.TextColumn(width="small"),
-                    },
-                )
+                render_table(tbl_display[show_cols], pct_cols=["涨跌幅(%)"],
+                             num_cols=["收盘价"], color_sign=True)
 
                 # ─── 席位明细（可展开） ───
                 st.divider()
@@ -149,7 +143,7 @@ def render():
                                 buy_show.columns = ["营业部", "买入(万)", "卖出(万)", "净额(万)"]
                                 for c in ["买入(万)", "卖出(万)", "净额(万)"]:
                                     buy_show[c] = buy_show[c].round(1)
-                                st.dataframe(buy_show, width='stretch', hide_index=True)
+                                render_table(buy_show, num_cols=["买入(万)", "卖出(万)", "净额(万)"])
 
                         with c_right:
                             st.markdown("### 🔴 卖出前5席位")
@@ -160,7 +154,7 @@ def render():
                                 sell_show.columns = ["营业部", "买入(万)", "卖出(万)", "净额(万)"]
                                 for c in ["买入(万)", "卖出(万)", "净额(万)"]:
                                     sell_show[c] = sell_show[c].round(1)
-                                st.dataframe(sell_show, width='stretch', hide_index=True)
+                                render_table(sell_show, num_cols=["买入(万)", "卖出(万)", "净额(万)"])
 
     # ══════════════════════════════════════════
     # Tab 2: 涨停板分析 ✨
@@ -267,17 +261,8 @@ def render():
                     "pct_change": "涨跌幅(%)", "turnover_rate": "换手率(%)",
                 }, where="tabs/tab9_lhb.py:涨停板列表")
 
-                st.dataframe(
-                    round_df(show),
-                    width='stretch',
-                    hide_index=True,
-                    column_config={
-                        "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
-                        "换手率(%)": st.column_config.NumberColumn(format="%.2f"),
-                        "代码": st.column_config.TextColumn(width="small"),
-                        "名称": st.column_config.TextColumn(width="small"),
-                    },
-                )
+                render_table(show, pct_cols=["涨跌幅(%)"], percent_cols=["换手率(%)"],
+                             num_cols=["最新价"], color_sign=True)
             else:
                 if zt_search:
                     st.info(f"未找到匹配 '{zt_search}' 的涨停股")
@@ -304,16 +289,9 @@ def render():
                 }, where="tabs/tab9_lhb.py:强势连板",
                    optional={"price", "pct_change", "turnover_rate",
                              "consecutive_days", "industry"})
-                st.dataframe(
-                    round_df(strong_display),
-                    width='stretch',
-                    hide_index=True,
-                    column_config={
-                        "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
-                        "代码": st.column_config.TextColumn(width="small"),
-                        "名称": st.column_config.TextColumn(width="small"),
-                    },
-                )
+                render_table(strong_display, pct_cols=["涨跌幅(%)"],
+                             percent_cols=["换手率(%)"], num_cols=["最新价"],
+                             color_sign=True)
 
             # ── 行业分布 ──
             top_inds = zt_summary.get("top_industries", {})
@@ -370,16 +348,7 @@ def render():
                optional={"price", "pct_change", "turnover_rate",
                          "break_count", "industry"})
 
-            st.dataframe(
-                round_df(b_display),
-                width='stretch',
-                hide_index=True,
-                column_config={
-                    "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
-                    "换手率(%)": st.column_config.NumberColumn(format="%.2f"),
-                    "代码": st.column_config.TextColumn(width="small"),
-                    "名称": st.column_config.TextColumn(width="small"),
-                },
-            )
+            render_table(b_display, pct_cols=["涨跌幅(%)"], percent_cols=["换手率(%)"],
+                         num_cols=["最新价"], color_sign=True)
 
             st.caption("💡 炸板=封涨停后又被打开，反映多空分歧大。炸板次数越多封板越不牢固，次日低开概率较高。")

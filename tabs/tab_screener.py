@@ -5,8 +5,9 @@ from datetime import datetime
 from data.screener import get_combined_data, smart_screen, get_industry_list
 from data.factors import compute_trend_score, compute_ambush_score
 from data.signal_tracker import record_signals
-from utils import (fmt_yuan, format_stock_display, style_pct_col, round_df,
-                   rename_strict)
+from ui.components import page_header
+from utils import (fmt_yuan, format_stock_display, round_df,
+                   rename_strict, render_table, latest_trading_day)
 
 # 基本面逐只 HTTP 取数较慢，不能全市场扫（5,000+ 只会卡死），限制扫描上限为 500 只。
 # 取数前会先按用户选定排序列排序再截断，避免沿用代码序（沪市优先）造成系统性偏差。
@@ -288,14 +289,9 @@ def _render_score_mode(combined: pd.DataFrame, kind: str):
         display, extra_rename={score_col: score_label, "pe": "PE(市盈率)"},
         drop_after=["main_capital"])
 
-    st.dataframe(style_pct_col(display.style, "涨跌幅(%)"), width='stretch', hide_index=True,
-        column_config={
-            "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "换手率(%)": st.column_config.NumberColumn(format="%.2f%%"),
-            score_label: st.column_config.ProgressColumn(format="%d", min_value=0, max_value=100),
-            "代码": st.column_config.TextColumn(width="small"),
-            "名称": st.column_config.TextColumn(width="small"),
-        })
+    render_table(display, pct_cols=["涨跌幅(%)"], percent_cols=["换手率(%)"],
+                 num_cols=["最新价", "PE(市盈率)"], progress_cols=[score_label],
+                 color_sign=True)
 
     st.caption(comp_caption)
 
@@ -345,13 +341,8 @@ def _render_result_table(result: pd.DataFrame):
             "roe", "gross_margin", "net_margin", "revenue_yoy", "profit_yoy", "debt_ratio"]
     display = display[[c for c in display.columns if c not in drop]]
 
-    st.dataframe(style_pct_col(display.style, "涨跌幅(%)"), width='stretch', hide_index=True,
-        column_config={
-            "涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "换手率(%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "代码": st.column_config.TextColumn(width="small"),
-            "名称": st.column_config.TextColumn(width="small"),
-        })
+    render_table(display, pct_cols=["涨跌幅(%)"], percent_cols=["换手率(%)"],
+                 num_cols=["最新价"], color_sign=True)
 
     st.caption("⚠️ 样本仅含当前仍在交易的股票，未纳入已退市股票（幸存者偏差），历史收益可能系统性高估。")
 
@@ -395,12 +386,7 @@ def _render_factor_mode():
                  "dd_score", "max_dd_60d"})
     cols = [c for c in ["代码", "名称", "排名", "综合分", "动量分", "20日动量%",
                         "波动率分", "趋势分", "回撤分", "60日回撤%"] if c in show.columns]
-    st.dataframe(round_df(show[cols]), width='stretch', hide_index=True,
-                 column_config={
-                     "综合分": st.column_config.ProgressColumn(format="%.0f", min_value=0, max_value=100),
-                     "代码": st.column_config.TextColumn(width="small"),
-                     "名称": st.column_config.TextColumn(width="small"),
-                 })
+    render_table(round_df(show[cols]), progress_cols=["综合分"])
 
     if st.button("📝 记录 TOP 信号（用于后验证）", key="fm_record_signal", width='stretch'):
         # 🔴 这里是「写信号记录」入口：symbol/composite 静默丢失会把脏数据写进
@@ -412,8 +398,8 @@ def _render_factor_mode():
 
 
 def render():
-    st.title("🧠 智能选股")
-    st.caption("多维度筛选 + 值博率排名 — 统一选股工具")
+    page_header("智能选股", "多维度筛选 + 值博率排名 — 统一选股工具",
+                asof=f"数据截止 {latest_trading_day().strftime('%Y-%m-%d')}")
 
     # 模式切换
     mode = st.radio("模式", ["🔍 多维度筛选", "🚀 顺势榜", "🪤 埋伏榜", "📊 多因子综合"],

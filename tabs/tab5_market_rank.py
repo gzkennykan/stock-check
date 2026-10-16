@@ -1,8 +1,9 @@
 """Tab 5: 资金排名 — 资金净额/成交额 TOP50"""
 import streamlit as st
 from data.screener import get_fund_flow_data, get_stock_list, get_top_turnover
-from utils import (fmt_yuan, search_stocks, format_stock_display, style_pct_col,
-                   rename_strict)
+from ui.components import page_header
+from utils import (fmt_yuan, search_stocks, format_stock_display,
+                   rename_strict, render_table)
 
 VIEWS = {
     "inflow": {"title": "资金净流入 TOP50", "source": "同花顺"},
@@ -12,7 +13,9 @@ VIEWS = {
 
 
 def render():
-    st.title("资金排名")
+    _asof_date = st.session_state.get("_fund_flow_date")
+    page_header("资金排名", "资金净额 / 成交额 TOP50（DuckDB）",
+                asof=f"数据截止 {_asof_date}" if _asof_date else None)
     st.caption("ℹ️ 「资金净流入/净流出」采用同花顺统计口径（按单笔成交额分档推断主力，非逐笔精确数据）；"
                "同一股票在不同软件(同花顺/东财/通达信)口径下数值可能有差异，建议用于方向与相对强弱参考。")
 
@@ -93,13 +96,5 @@ def render():
     display = rename_strict(display, {"成交额显示": "成交额"},
                             where="tabs/tab5_market_rank.py:资金排名表")
 
-    col_cfg = {"涨跌幅(%)": st.column_config.NumberColumn(format="%.2f%%")}
-    if "最新价" in display.columns:
-        col_cfg["最新价"] = st.column_config.NumberColumn(format="%.2f")
-    if "换手率(%)" in display.columns:
-        col_cfg["换手率(%)"] = st.column_config.NumberColumn(format="%.2f%%")
-
-    st.dataframe(
-        style_pct_col(display.style, "涨跌幅(%)"), width='stretch', hide_index=True,
-        column_config=col_cfg,
-    )
+    render_table(display, pct_cols=["涨跌幅(%)"], percent_cols=["换手率(%)"],
+                 num_cols=["最新价"], color_sign=True)
