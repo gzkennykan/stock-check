@@ -36,7 +36,7 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-import data.database as dbmod  # noqa: E402
+import data.database as dbmod
 
 CLI_PATH = _ROOT / "tools" / "check_db_integrity.py"
 
@@ -54,6 +54,8 @@ _CLI = _load_cli()
 compare_value_counts = _CLI.compare_value_counts
 list_index_targets = _CLI.list_index_targets
 probe_all_indexes = _CLI.probe_all_indexes
+_unquote_ident = _CLI._unquote_ident
+split_unmatchable_keys = _CLI.split_unmatchable_keys
 
 
 def _build_db(path) -> None:
@@ -163,6 +165,97 @@ def test_probe_all_healthy_ok_and_checked(tmp_path):
     assert r["checked_targets"] >= 1, r
     assert r["checked_targets"] + len(r["skipped"]) == len(r["targets"]), r
     assert {t["column"] for t in r["targets"]} >= {"a", "b"}, r["targets"]
+
+
+# ─────────── 纯函数：_unquote_ident / split_unmatchable_keys（M13-B2） ───────────
+
+def test_pure_unquote_ident_unescapes_doubled_quotes():
+    """🔴 承重：SQL 的「引号翻倍」转义必须还原（``"we""ird"`` → ``we\"ird``）。
+
+    修前只做 ``s[1:-1]`` ⇒ 解析出 ``we""ird`` ⇒ ``_column_counts`` 抛 Binder Error
+    ⇒ 该索引被**静默跳过**。
+    """
+    assert _unquote_ident('"we""ird"') == 'we"ird'
+    assert _unquote_ident('"plain"') == "plain"
+    assert _unquote_ident("`a``b`") == "a`b"
+    assert _unquote_ident("'x''y'") == "x'y"
+    assert _unquote_ident("bare") == "bare"
+    assert _unquote_ident('"a"') == "a"
+
+
+def test_pure_split_unmatchable_keys_detects_nan():
+    """纯函数：NaN 必须被单独计数，而不是混进可对照的值里。"""
+    usable, nan = split_unmatchable_keys([1.0, float("nan"), None, 2.0, float("nan")])
+    assert usable == [1.0, 2.0]
+    assert nan == 2
+
+    assert split_unmatchable_keys([]) == ([], 0)
+    assert split_unmatchable_keys([None, None]) == ([], 0)
+    assert split_unmatchable_keys(["a", "b"]) == (["a", "b"], 0)
+
+
+# ──────── 端到端：转义引号列名 / NaN 采样（M13-B2 覆盖缺口） ────────
+
+def test_escaped_quote_column_index_is_not_silently_skipped(tmp_path):
+    """🔴 承重：列名含转义双引号（``we"ird``）的索引必须被枚举，且**不**进 ``skipped``。
+
+    修前：``_parse_index_columns`` 解析出 ``we""ird`` ⇒ ``_column_counts`` 抛
+    ``Binder Error: column "we""ird" not found`` ⇒ 该索引静默消失（不误报但漏检）。
+    """
+    db = tmp_path / "esc.duckdb"
+    con = duckdb.connect(str(db))
+    try:
+        con.execute('CREATE TABLE t ("we""ird" INTEGER)')
+        con.execute('CREATE INDEX idx_weird ON t("we""ird")')
+        con.execute("INSERT INTO t VALUES (1), (1), (2)")
+    finally:
+        con.close()
+
+    conn = duckdb.connect(str(db), read_only=True)
+    try:
+        targets = list_index_targets(conn)
+        assert any(t["name"] == "idx_weird" and t["columns"] == ['we"ird']
+                   for t in targets), targets
+        r = probe_all_indexes(conn, sample_size=10)
+    finally:
+        conn.close()
+
+    assert r["ok"] is True, r
+    assert not [s for s in r["skipped"] if s.get("column") == 'we"ird'], r["skipped"]
+    assert r["checked_values"] > 0, r
+
+
+def test_nan_sampled_value_is_explicitly_reported(tmp_path):
+    """🔴 承重：DOUBLE 列里的 NaN 必须**显式**进 ``skipped``（不再静默丢出采样）。
+
+    修前：``float('nan') in {…}`` 恒为 False（实测，两次查询拿到的是不同 float 对象）
+    ⇒ NaN 被 ``if v not in baseline: continue`` 静默丢掉，``checked_values`` 莫名少几个。
+    """
+    db = tmp_path / "nan.duckdb"
+    con = duckdb.connect(str(db))
+    try:
+        con.execute("CREATE TABLE t (id INTEGER, d DOUBLE, PRIMARY KEY(id))")
+        con.execute("CREATE INDEX idx_d ON t(d)")
+        con.execute("INSERT INTO t VALUES (1, 1.0), (2, 2.0)")
+        con.execute("INSERT INTO t VALUES (3, CAST('NaN' AS DOUBLE))")
+    finally:
+        con.close()
+
+    conn = duckdb.connect(str(db), read_only=True)
+    try:
+        r = probe_all_indexes(conn, sample_size=10)
+    finally:
+        conn.close()
+
+    assert r["ok"] is True, r
+    nan_entries = [s for s in r["skipped"] if s.get("value") == "NaN"]
+    assert nan_entries, r["skipped"]
+    assert nan_entries[0]["column"] == "d", nan_entries
+    assert "NaN" in nan_entries[0]["reason"], nan_entries
+
+    # 值级缺口不参与「目标级」不变量；目标级不变量必须仍然成立
+    tgt_level = [s for s in r["skipped"] if "value" not in s]
+    assert r["checked_targets"] + len(tgt_level) == len(r["targets"]), r
 
 
 class _ZeroRel:

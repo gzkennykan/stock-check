@@ -175,6 +175,102 @@ def test_guard_copy_name_must_be_bare_filename(tmp_path):
         probe.resolve_copy_path(db, workdir=tmp_path, copy_name="sub/x.duckdb")
 
 
+def _ext(path) -> str:
+    """Windows **扩展长度路径**写法（``\\?\\`` 前缀）。
+
+    ``pathlib.Path.resolve()`` 会**保留**该前缀（实测），因此同一文件会出现「带前缀」
+    与「不带前缀」两种字符串形式 —— 这是 M13-B2 缺陷 1 的根因。
+    """
+    return "\\\\?\\" + str(path)
+
+
+def test_guard_extended_length_db_path_raises(tmp_path):
+    """🔴 承重：``\\?\\`` 前缀的 ``db_path`` 必须仍被判为「与源库同一文件」→ ValueError。
+
+    修前：``Path("\\\\?\\D:\\…\\A.duckdb").resolve()`` 保留前缀 ⇒ 与归一化的 ``dst``
+    字符串不等 ⇒ 护栏放行（实测 str_eq=False / samefile=True）。
+    """
+    db = tmp_path / "A.duckdb"
+    _build_db(db)
+
+    # 先证明这确实是「同一文件」而不是字符串相等（否则用例失去意义）
+    assert probe._normalize_path(_ext(db)) == probe._normalize_path(db)
+
+    with pytest.raises(ValueError):
+        probe.resolve_copy_path(_ext(db), workdir=tmp_path, copy_name="A.duckdb")
+
+
+def test_guard_extended_length_workdir_raises(tmp_path):
+    """🔴 承重：``workdir`` 带 ``\\?\\`` 前缀时也必须被拦住（同一文件的另一种写法）。"""
+    db = tmp_path / "A.duckdb"
+    _build_db(db)
+
+    with pytest.raises(ValueError):
+        probe.resolve_copy_path(db, workdir=_ext(tmp_path), copy_name="A.duckdb")
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "a/b", "a\\b", "../x.duckdb", "C:x.duckdb"])
+def test_guard_rejects_non_filename_copy_name(tmp_path, bad):
+    """``copy_name`` 必须是纯文件名：空 / ``.`` / ``..`` / 含分隔符或 ``:`` 一律拒绝。
+
+    （``Path("..").name == ".."`` 会让旧校验 ``Path(copy_name).name != copy_name`` 失效。）
+    """
+    db = tmp_path / "A.duckdb"
+    with pytest.raises(ValueError):
+        probe.resolve_copy_path(db, workdir=tmp_path / "wd", copy_name=bad)
+
+
+def test_extended_length_path_never_deletes_source(tmp_path):
+    """🔴 承重（缺陷 1 的后果）：``\\?\\`` 前缀调用端到端探针 ⇒ 抛 ValueError 且**源库仍在**。
+
+    修前实测：护栏放行 → ``copy2`` 抛 WinError 32 → 被吞成 ``ok=None`` → ``finally``
+    把 ``dst``（=源库实路径）``unlink`` ⇒ **源库被删除**。
+    """
+    db = tmp_path / "A.duckdb"
+    _build_db(db)
+    before = db.stat()
+
+    with pytest.raises(ValueError):
+        probe.probe_index_write_path(_ext(db), workdir=str(tmp_path),
+                                     copy_name="A.duckdb", sample_size=1)
+
+    assert db.exists(), "🔴 源库被删除！"
+    after = db.stat()
+    assert after.st_size == before.st_size
+    assert after.st_mtime_ns == before.st_mtime_ns
+
+
+def test_failed_copy_does_not_delete_target_and_keeps_source(tmp_path, monkeypatch):
+    """🔴 承重（纵深防御）：``copy2`` 失败 ⇒ ``ok=None``，且**只删自己创建的副本**。
+
+    场景：副本目标位置已存在一个**别人的**文件，此时 ``copy2`` 因文件被占用而失败。
+    若 ``finally`` 无条件 ``_remove_copy(dst)``，就会把这个无关文件删掉；
+    有 ``created`` 标志时它必须原样保留，源库也必须原样保留。
+    """
+    db = tmp_path / "src.duckdb"
+    _build_db(db)
+    workdir = tmp_path / "wd"
+    workdir.mkdir()
+    victim = workdir / "idxprobe_copy.duckdb"   # 已存在的「别人的」文件
+    victim.write_bytes(b"preexisting-content")
+    before = db.stat()
+
+    def _boom(*_a, **_k):
+        raise PermissionError(32, "另一个程序正在使用此文件，进程无法访问。")
+
+    monkeypatch.setattr(probe.shutil, "copy2", _boom)
+
+    r = probe.probe_index_write_path(db, workdir=str(workdir), sample_size=1)
+
+    assert r["ok"] is None, r
+    assert r["error"], r
+    assert victim.exists(), "🔴 删掉了不是自己创建的文件！"
+    assert victim.read_bytes() == b"preexisting-content"
+    assert db.exists(), "🔴 源库被删除！"
+    after = db.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+
+
 def test_guard_probe_raises_on_equal_copy_path(tmp_path):
     """端到端：把 copy_name 设成源库文件名 → probe_index_write_path 抛 ValueError。"""
     db = tmp_path / "syn.duckdb"

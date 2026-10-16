@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -201,25 +202,72 @@ def classify_write_probe(results: list[dict]) -> dict:
     return {"ok": not corrupt, "corrupt": corrupt, "clean": clean}
 
 
+# Windows 扩展长度 / 设备路径前缀。``Path.resolve()`` **会保留**它们，于是同一个文件
+# 会出现「带前缀」与「不带前缀」两种字符串形式 —— 纯字符串比较的护栏会被绕过
+# （M13-B2 实测：``Path(r"\\?\D:\…\X.duckdb").resolve()`` 仍带前缀，与归一化的 dst
+# 不相等 ⇒ 护栏放行 ⇒ finally 把**源库**删掉）。
+_EXTENDED_PREFIXES = ("\\\\?\\", "\\\\.\\")
+# 非文件名取值（`Path("..").name == ".."` 让旧校验失效）。
+_BAD_COPY_NAMES = frozenset({"", ".", ".."})
+
+
+def _normalize_path(p) -> str:
+    """归一成**可比较的规范串**：剥 ``\\?\\`` / ``\\.\\`` 前缀 + ``realpath`` + ``normcase``。
+
+    :param p: 任意路径（``str`` / ``Path``）。
+    :return: 规范化后的字符串（同一文件的不同写法应得到同一结果）。
+    """
+    s = str(p)
+    # ``\\?\UNC\server\share`` → ``\\server\share``；``\\?\C:\...`` → ``C:\...``。
+    for pre in _EXTENDED_PREFIXES:
+        while s.startswith(pre):
+            s = s[len(pre):]
+    if s.startswith("UNC\\"):
+        s = "\\\\" + s[4:]
+    return os.path.normcase(os.path.realpath(s))
+
+
+def _same_file(a, b) -> bool:
+    """判断 ``a`` / ``b`` 是否指向**同一个文件**（多层判定，任一为真即视为同一）。
+
+    1. 前缀剥离 + ``realpath`` + ``normcase`` 后字符串相等；
+    2. 两者都存在时再用 ``os.path.samefile()`` 兜底（覆盖 8.3 短名 / 硬链接 / 大小写）。
+
+    :return: 同一文件 → ``True``；任一层判定失败或无法判定 → ``False``。
+    """
+    if _normalize_path(a) == _normalize_path(b):
+        return True
+    try:
+        return os.path.samefile(str(a), str(b))
+    except OSError:
+        return False
+
+
 def resolve_copy_path(db_path, workdir=None, copy_name: str = _DEFAULT_COPY_NAME) -> Path:
-    """解析副本路径，并施加**安全护栏**（副本 == 源库 → ``ValueError``）。
+    r"""解析副本路径，并施加**安全护栏**（副本与源库指向同一文件 → ``ValueError``）。
 
     :param db_path: 源库路径（探针**只读**它）。
     :param workdir: 副本目录；``None`` → ``<源库目录>/_idxprobe``（与源库**同盘**，
         避免跨盘复制把 C 盘塞满）。
-    :param copy_name: 副本文件名（必须是纯文件名，不得含路径分隔符）。
+    :param copy_name: 副本文件名（必须是**纯文件名**）。
     :return: 副本绝对路径（``Path.resolve()`` 后）。
-    :raises ValueError: ``copy_name`` 含路径分隔符，**或**解析后的副本路径与源库路径相同
-        —— 后者会让「在副本上做写操作」变成「在源库上做写操作」，必须响亮拒绝。
+    :raises ValueError: ``copy_name`` 为空 / ``"."`` / ``".."`` / 含路径分隔符，**或**
+        解析后的副本路径与源库路径指向同一文件（含 ``\\?\`` 扩展长度路径、大小写差异、
+        8.3 短名等写法）—— 后者会让「在副本上做写操作」变成「在源库上做写操作」，
+        必须响亮拒绝。
     """
-    if Path(copy_name).name != copy_name:
-        raise ValueError(f"copy_name 必须是纯文件名，不得含路径分隔符：{copy_name!r}")
+    name = copy_name if isinstance(copy_name, str) else str(copy_name)
+    if name in _BAD_COPY_NAMES or any(ch in name for ch in "/\\:"):
+        raise ValueError(
+            "copy_name 必须是纯文件名（不得为空 / '.' / '..' / 含路径分隔符或 ':'）："
+            f"{copy_name!r}")
     src = Path(db_path).resolve()
     base = Path(workdir).resolve() if workdir is not None else (src.parent / "_idxprobe")
-    dst = (base / copy_name).resolve()
-    if dst == src:
+    dst = (base / name).resolve()
+    if _same_file(dst, src):
         raise ValueError(
-            f"副本路径与源库路径相同（{dst}）—— 探针绝不允许在源库上做写操作，已拒绝执行。")
+            f"副本路径与源库指向同一文件（{dst}）"
+            "—— 探针绝不允许在源库上做写操作，已拒绝执行。")
     return dst
 
 
@@ -488,7 +536,12 @@ def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
         4. 打开**副本**执行 ``CHECKPOINT``（折 WAL，使副本自洽；无 WAL 时为 no-op），
            并在同一连接上枚举 targets、采样 key；
         5. 逐用例起**独立子进程**（见 :func:`run_case_in_subprocess`）；
-        6. ``finally`` 清理副本（``keep_copy=True`` 则保留）。
+        6. ``finally`` 清理副本（``keep_copy=True`` 则保留）—— **只删自己创建的那份**
+           （``created`` 标志，见下）。
+
+    🔴 纵深防御：``finally`` 只在 ``shutil.copy2`` **成功之后**（``created = True``）
+    才删副本。即便 :func:`resolve_copy_path` 的护栏被某种未知写法绕过，最坏结果也只是
+    留下一份垃圾副本，**绝不会删掉源库**（M13-B2 修复的正是这个后果）。
 
     :param db_path: 源库路径（**只读**）。
     :param targets: ``list[dict]``，每项 ``{"table","column","name"[,"kind"]}``；
@@ -518,6 +571,8 @@ def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
 
     # 安全护栏：此处是**唯一**允许抛异常的路径（调用方参数把副本指到了源库上）。
     dst = resolve_copy_path(db_path, workdir, copy_name)
+    # 🔴 纵深防御：只有「本函数亲手 copy2 出来」的副本才会在 finally 被删。
+    created = False
 
     try:
         src = Path(db_path)
@@ -544,6 +599,7 @@ def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
 
         # 3) 复制源库（只读文件，绝不对源库执行任何 SQL）
         shutil.copy2(str(src), str(dst))
+        created = True  # 🔴 此后 finally 才允许删 dst
         wal_src = Path(str(src) + ".wal")
         if wal_src.exists():
             shutil.copy2(str(wal_src), str(dst) + ".wal")
@@ -598,8 +654,8 @@ def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
     finally:
         result["elapsed_s"] = round(time.time() - t0, 3)
         if keep_copy:
-            result["copy_path"] = str(dst)
-        else:
+            result["copy_path"] = str(dst) if created else None
+        elif created:
             _remove_copy(dst)
 
 

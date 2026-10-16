@@ -98,6 +98,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -307,11 +308,42 @@ def _quote_ident(name) -> str:
 
 
 def _unquote_ident(name) -> str:
-    """去掉标识符两侧的引号（``"`` / `` ` `` / ``'``）。"""
+    """去掉标识符两侧的引号（``"`` / `` ` `` / ``'``），并把**转义引号**还原。
+
+    SQL 里引号内的同种引号以「翻倍」转义：``"we""ird"`` 代表列名 ``we"ird``。
+    旧实现只做 ``s[1:-1]``（不还原转义），遇到这种列名会解析出 ``we""ird``，
+    随后 :func:`_column_counts` 抛
+    ``Binder Error: column "we""ird" not found`` ⇒ 该索引被**静默跳过**（漏检）。
+    """
     s = str(name).strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "`", "'"):
-        s = s[1:-1]
+        q = s[0]
+        s = s[1:-1].replace(q + q, q)
     return s.strip()
+
+
+def split_unmatchable_keys(values) -> tuple[list, int]:
+    """纯函数：把采样值拆成 ``(可用于等值对照的值, 被剔除的 NaN 个数)``。
+
+    ``NaN`` **不能**用等值谓词匹配（``WHERE col = NaN`` 在 SQL 里恒为空），且
+    ``float('nan') in {…}`` 恒为 ``False`` —— 旧实现靠
+    ``if v not in baseline: continue`` 把 NaN **静默**丢出采样，使
+    ``checked_values`` 莫名少于采样数。这里显式识别 NaN（``math.isnan``）并单独计数，
+    由调用方写进 ``skipped``，把**静默**缺口变成**显式**缺口。
+
+    :param values: 采样到的值（可含 ``None`` / ``NaN``）。
+    :return: ``(usable, nan_count)``；``None`` 一律丢弃（NULL 不参与等值对照）。
+    """
+    usable: list = []
+    nan_count = 0
+    for v in values:
+        if v is None:
+            continue
+        if isinstance(v, float) and math.isnan(v):
+            nan_count += 1
+            continue
+        usable.append(v)
+    return usable, nan_count
 
 
 def _parse_index_columns(sql, expressions) -> list[str]:
@@ -324,7 +356,7 @@ def _parse_index_columns(sql, expressions) -> list[str]:
     """
     text = str(sql) if sql is not None else ""
     if text:
-        m = re.search(r"\(([^()]*)\)\s*;?\s*$", text, re.S)
+        m = re.search(r"\(([^()]*)\)\s*;?\s*$", text, re.DOTALL)
         if m:
             cols = [_unquote_ident(c) for c in m.group(1).split(",")]
             cols = [c for c in cols if c]
@@ -458,7 +490,10 @@ def probe_all_indexes(conn, sample_size: int = 30, targets=None) -> dict:
               "targets":    [{"table","column","name","kind"}],
             }
 
-        **不变量**：``checked_targets + len(skipped) == len(targets)``。
+        **不变量**：``checked_targets + len(目标级 skipped) == len(targets)``，
+        其中「目标级 skipped」= **不含** ``value`` 键的条目。``skipped`` 里还可能
+        带 ``value`` 键的**值级**缺口（如 NaN 无法用等值谓词匹配，见
+        :func:`split_unmatchable_keys`），它们不参与该等式。
         不支持的类型（LIST/STRUCT 的 GROUP BY 会报错）、全 NULL 列、标识符
         异常等一律进 ``skipped`` 并带 reason，**不抛异常、不误报 mismatch**。
     """
@@ -495,7 +530,12 @@ def probe_all_indexes(conn, sample_size: int = 30, targets=None) -> dict:
                             "reason": str(exc)})
             continue
 
-        values = [v for v in sampled if v is not None]
+        values, nan_count = split_unmatchable_keys(sampled)
+        if nan_count:
+            # **值级**缺口（不是目标级）：NaN 无法用等值谓词匹配 —— 显式记录，
+            # 不再像旧实现那样被 `v not in baseline` 静默丢掉。
+            skipped.append({"table": table, "column": column, "value": "NaN",
+                            "reason": f"{nan_count} 个 NaN 无法用等值谓词匹配"})
         if not values:
             skipped.append({"table": table, "column": column,
                             "reason": "no non-null keys"})
