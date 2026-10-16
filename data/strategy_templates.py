@@ -127,6 +127,62 @@ def _run_rsi_oversold(end_date: str, params: dict) -> pd.DataFrame:
         conn.close()
 
 
+def _run_daily_pullback(end_date: str, params: dict) -> pd.DataFrame:
+    """放量回踩缩量：前日涨 ≥ prev_min 后次日缩量小幅回踩 —— 唯一通过置换检验的选股规则。
+
+    口径限定语（引用本结论时必须带上，勿越界）
+    ------------------------------------------
+    ``strategies/daily_pullback.py`` 的 z=+9.72 是**逐股择时**口径
+    （该股回踩日买 vs 该股随机日买），**不是**「选这只股」的选股 alpha；
+    选股 alpha 的唯一决策口径是**组合层 universe 对照**，实测仅 +0.0818%/笔
+    （z=+2.48），来回成本 0.312% 是其约 3.8 倍 —— alpha 薄且时变。
+    详见 ``strategies/daily_pullback.py:2-47`` 与 ``backtest/_portfolio_conclusion.md``。
+
+    实现：取 end_date 前 40 个自然日（≈27 个交易日，覆盖 vol_window 上限 20 + 2 根
+    warmup）的 ``symbol/trade_date/close/volume``，按 symbol 分组调用单票时序
+    ``generate_signals``，保留「最后一根 K 线（即 end_date 当日）为 True」的 symbol。
+    与其余 6 条模板一致：**不做股票池过滤**（ST/退市等由上层口径处理）。
+    """
+    # 函数级导入：避免让 UI 模块（tabs/tab_strategy_templates）连带拉起 strategies 包。
+    from strategies.daily_pullback import DEFAULT_PARAMS, generate_signals
+
+    p = dict(DEFAULT_PARAMS)
+    p.update(params or {})
+
+    conn = get_connection(read_only=True)
+    try:
+        if not _table_exists(conn, "daily_kline"):
+            return pd.DataFrame()
+        base = (pd.to_datetime(end_date) - pd.Timedelta(days=40)).strftime("%Y-%m-%d")
+        df = conn.execute(
+            "SELECT symbol, trade_date, close, volume FROM daily_kline "
+            "WHERE trade_date BETWEEN ? AND ?",
+            [base, end_date],
+        ).df()
+    finally:
+        conn.close()
+
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["symbol", "close"])
+
+    df["trade_date"] = pd.to_datetime(df["trade_date"])
+    end_ts = pd.Timestamp(end_date)
+
+    rows = []
+    for symbol, g in df.groupby("symbol", sort=True):
+        g = g.sort_values("trade_date")
+        if g["trade_date"].iloc[-1] != end_ts:
+            continue  # 当日停牌 / 无 end_date K 线 → 不产生信号
+        sig = generate_signals(g, p)
+        if bool(sig[-1]):
+            rows.append({"symbol": symbol, "close": float(g["close"].iloc[-1])})
+
+    if not rows:
+        return pd.DataFrame(columns=["symbol", "close"])
+    return (pd.DataFrame(rows).sort_values("symbol")
+            .reset_index(drop=True)[["symbol", "close"]])
+
+
 def _run_multi_factor(end_date: str, params: dict) -> pd.DataFrame:
     """综合多因子评分 TOP N（较慢，全市场因子计算）。"""
     from .factors import compute_composite_ranking
@@ -214,6 +270,23 @@ TEMPLATES: list[dict] = [
         ],
         "run_fn": _run_multi_factor,
         "score_col": "composite",
+        "slow": True,
+    },
+    {
+        # score_col=None：本规则是布尔过滤、无天然排序（同 ma_golden_cross / new_high）。
+        # v1 不支持 PRESETS["novol"]（vol_max=None）—— UI 的 float 控件无法表达 None。
+        "id": "daily_pullback",
+        "name": "放量回踩缩量",
+        "desc": "前日涨 ≥N% 后次日缩量小幅回踩 —— 唯一通过置换检验的选股规则（alpha 薄且时变，见结论文档）",
+        "params_schema": [
+            {"key": "prev_min",  "label": "前日涨幅下限", "default": 0.03, "min": 0.0,   "max": 0.10, "step": 0.01},
+            {"key": "cur_lo",    "label": "当日涨幅下限", "default": -0.02, "min": -0.10, "max": 0.05, "step": 0.01},
+            {"key": "cur_hi",    "label": "当日涨幅上限", "default": 0.01, "min": -0.05, "max": 0.10, "step": 0.01},
+            {"key": "vol_max",   "label": "量比上限",     "default": 0.9,  "min": 0.1,   "max": 2.0,  "step": 0.1},
+            {"key": "vol_window", "label": "量能均线窗口", "default": 5,   "min": 3,     "max": 20},
+        ],
+        "run_fn": _run_daily_pullback,
+        "score_col": None,
         "slow": True,
     },
 ]
