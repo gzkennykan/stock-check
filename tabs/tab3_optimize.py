@@ -5,48 +5,11 @@ from utils import round_df
 from visualization.plotly_charts import plot_optimization_history
 
 
-# 每个策略的可优化参数定义
+# 每个策略的可优化参数定义 —— 派生自单一注册表（strategies/registry.py）；
+# 新增策略只需在注册表条目里补 opt_params，此处无需改动。
 # 每项: {"name": 参数名, "label": 显示名, "type": int/float, "min": 最小值, "max": 最大值, "default": 默认, "step": 步长}
-STRATEGY_OPT_PARAMS = {
-    "双均线 (MA Cross)": [
-        {"name": "fast_period", "label": "快线周期", "type": "int", "min": 2, "max": 30, "default": 5},
-        {"name": "slow_period", "label": "慢线周期", "type": "int", "min": 10, "max": 60, "default": 20},
-    ],
-    "MACD": [
-        {"name": "fast_period", "label": "快线", "type": "int", "min": 6, "max": 24, "default": 12},
-        {"name": "slow_period", "label": "慢线", "type": "int", "min": 20, "max": 52, "default": 26},
-        {"name": "signal_period", "label": "信号线", "type": "int", "min": 5, "max": 15, "default": 9},
-    ],
-    "RSI 超买超卖": [
-        {"name": "rsi_period", "label": "RSI 周期", "type": "int", "min": 5, "max": 30, "default": 14},
-        {"name": "oversold", "label": "超卖阈值", "type": "int", "min": 15, "max": 45, "default": 30},
-        {"name": "overbought", "label": "超买阈值", "type": "int", "min": 60, "max": 90, "default": 70},
-    ],
-    "布林带 (Bollinger)": [
-        {"name": "period", "label": "布林带周期", "type": "int", "min": 5, "max": 50, "default": 20},
-        {"name": "devfactor", "label": "标准差倍数", "type": "float", "min": 1.0, "max": 4.0, "default": 2.0, "step": 0.5},
-    ],
-    "三均线 (Triple MA)": [
-        {"name": "fast_period", "label": "快线周期", "type": "int", "min": 2, "max": 15, "default": 5},
-        {"name": "mid_period", "label": "中线周期", "type": "int", "min": 10, "max": 30, "default": 20},
-        {"name": "slow_period", "label": "慢线周期", "type": "int", "min": 30, "max": 90, "default": 60},
-    ],
-    "KDJ": [
-        {"name": "period", "label": "KDJ 周期", "type": "int", "min": 5, "max": 20, "default": 9},
-        {"name": "period_dfast", "label": "K值平滑", "type": "int", "min": 2, "max": 5, "default": 3},
-        {"name": "upper", "label": "超买区", "type": "int", "min": 60, "max": 90, "default": 80},
-        {"name": "lower", "label": "超卖区", "type": "int", "min": 10, "max": 40, "default": 20},
-    ],
-    "唐奇安通道 (Donchian)": [
-        {"name": "period", "label": "通道周期", "type": "int", "min": 10, "max": 60, "default": 20},
-    ],
-    "ATR动态跟踪": [
-        {"name": "fast_period", "label": "快线周期", "type": "int", "min": 5, "max": 20, "default": 10},
-        {"name": "slow_period", "label": "慢线周期", "type": "int", "min": 20, "max": 60, "default": 30},
-        {"name": "atr_period", "label": "ATR 周期", "type": "int", "min": 7, "max": 21, "default": 14},
-        {"name": "atr_mult", "label": "ATR 倍数", "type": "float", "min": 1.0, "max": 6.0, "default": 3.0, "step": 0.5},
-    ],
-}
+from strategies.registry import STRATEGIES
+STRATEGY_OPT_PARAMS = {s["label"]: s["opt_params"] for s in STRATEGIES}
 
 
 def render():

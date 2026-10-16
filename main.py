@@ -12,17 +12,16 @@ import sys
 
 from config import DEFAULT_START, DEFAULT_END, INITIAL_CASH
 from data.fetcher import fetch_data
-from strategies import MACrossStrategy, MACDStrategy, RSIStrategy
+from strategies.registry import STRATEGIES
 from backtest.engine import run_backtest, run_multi_backtest
 from analysis.report import print_report
 from analysis.metrics import compute_metrics
 from visualization.charts import plot_backtest, plot_kline_with_signals
 
-STRATEGY_MAP = {
-    "ma_cross": MACrossStrategy,
-    "macd": MACDStrategy,
-    "rsi": RSIStrategy,
-}
+# CLI 刻意只保留既有的 3 个策略（ma_cross/macd/rsi）——该子集是既有行为，
+# 勿改为全量；清单与顺序派生自注册表，键为 id（小写）。
+_CLI_STRATEGY_IDS = ("ma_cross", "macd", "rsi")
+STRATEGY_MAP = {s["id"]: s["cls"] for s in STRATEGIES if s["id"] in _CLI_STRATEGY_IDS}
 
 
 def parse_args():

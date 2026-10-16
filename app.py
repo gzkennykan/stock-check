@@ -8,9 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import streamlit as st
 
-from strategies import MACrossStrategy, MACDStrategy, RSIStrategy
-from strategies import BollingerStrategy, TripleMAStrategy, KDJStrategy
-from strategies import DonchianStrategy, ATRStrategy
+from strategies.registry import STRATEGIES
 
 st.set_page_config(page_title="WinnerK股票查询系统", page_icon="📈", layout="wide")
 
@@ -272,16 +270,9 @@ _startup_qfq_refresh()
 _startup_fund_flow_sync()
 
 
-STRATEGY_MAP = {
-    "双均线 (MA Cross)": MACrossStrategy,
-    "MACD": MACDStrategy,
-    "RSI 超买超卖": RSIStrategy,
-    "布林带 (Bollinger)": BollingerStrategy,
-    "三均线 (Triple MA)": TripleMAStrategy,
-    "KDJ": KDJStrategy,
-    "唐奇安通道 (Donchian)": DonchianStrategy,
-    "ATR动态跟踪": ATRStrategy,
-}
+# 策略清单派生自单一注册表（strategies/registry.py），勿在此硬编码；
+# 顺序与显示名完全由注册表决定。
+STRATEGY_MAP = {s["label"]: s["cls"] for s in STRATEGIES}
 
 HOT_STOCKS = {
     "招商银行": "600036",

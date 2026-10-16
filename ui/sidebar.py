@@ -15,6 +15,11 @@ from datetime import date
 import config
 
 from .theme import BG_APP, ACCENT
+from strategies.registry import STRATEGIES
+
+# 显示名 → 策略参数字段规格（单一权威来源：strategies/registry.py，见该文件顶部说明）。
+# 新增策略只需改注册表，此处无需改动。
+_SCHEMA_BY_LABEL = {s["label"]: s["params_schema"] for s in STRATEGIES}
 
 # 导航项容器 key 前缀。Streamlit 会把 st.container(key=K) 渲染成 class="st-key-K"，
 # 这是官方支持的 CSS 挂载点（真机 DOM 已确认），比 st-emotion-cache-* 哈希类名可靠。
@@ -221,36 +226,18 @@ def render_backtest_params(strategy_map: dict) -> None:
 
         st.subheader("策略参数")
         params = {}
-        if strategy_name == "双均线 (MA Cross)":
-            params["fast_period"] = st.number_input("快线周期", 2, 30, 5, step=1)
-            params["slow_period"] = st.number_input("慢线周期", 10, 60, 20, step=1)
-        elif strategy_name == "MACD":
-            params["fast_period"] = st.number_input("快线", 6, 20, 12, step=1)
-            params["slow_period"] = st.number_input("慢线", 20, 40, 26, step=1)
-            params["signal_period"] = st.number_input("信号线", 5, 15, 9, step=1)
-        elif strategy_name == "RSI 超买超卖":
-            params["rsi_period"] = st.number_input("RSI 周期", 5, 30, 14, step=1)
-            params["oversold"] = st.number_input("超卖阈值", 15, 40, 30, step=1)
-            params["overbought"] = st.number_input("超买阈值", 60, 90, 70, step=1)
-        elif strategy_name == "布林带 (Bollinger)":
-            params["period"] = st.number_input("布林带周期", 5, 50, 20, step=1)
-            params["devfactor"] = st.number_input("标准差倍数", 1.0, 4.0, 2.0, step=0.5)
-        elif strategy_name == "三均线 (Triple MA)":
-            params["fast_period"] = st.number_input("快线周期", 2, 15, 5, step=1)
-            params["mid_period"] = st.number_input("中线周期", 10, 30, 20, step=1)
-            params["slow_period"] = st.number_input("慢线周期", 30, 90, 60, step=1)
-        elif strategy_name == "KDJ":
-            params["period"] = st.number_input("KDJ周期", 5, 20, 9, step=1)
-            params["period_dfast"] = st.number_input("K值平滑", 2, 5, 3, step=1)
-            params["upper"] = st.number_input("超买区", 60, 90, 80, step=1)
-            params["lower"] = st.number_input("超卖区", 10, 40, 20, step=1)
-        elif strategy_name == "唐奇安通道 (Donchian)":
-            params["period"] = st.number_input("通道周期", 10, 60, 20, step=1)
-        elif strategy_name == "ATR动态跟踪":
-            params["fast_period"] = st.number_input("快线周期", 5, 20, 10, step=1)
-            params["slow_period"] = st.number_input("慢线周期", 20, 60, 30, step=1)
-            params["atr_period"] = st.number_input("ATR周期", 7, 21, 14, step=1)
-            params["atr_mult"] = st.number_input("ATR倍数", 1.0, 6.0, 3.0, step=0.5)
+        for item in _SCHEMA_BY_LABEL.get(strategy_name, []):
+            if item.get("type") == "select":
+                opts = item["options"]
+                params[item["key"]] = st.selectbox(
+                    item["label"], opts, index=opts.index(item["default"]))
+            else:
+                # 控件类型由 default 的 Python 类型决定（int → int 控件，float → float 控件），
+                # step 亦取自 schema；与历史 if/elif 链的
+                # st.number_input(label, min, max, default, step) 调用逐字等价。
+                params[item["key"]] = st.number_input(
+                    item["label"], item["min"], item["max"], item["default"],
+                    step=item["step"])
 
         st.subheader("风控参数")
         params["stop_loss"] = st.number_input("止损比例 (%)", 0, 20, 5, step=1) / 100

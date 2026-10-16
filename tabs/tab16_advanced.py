@@ -493,14 +493,14 @@ def _render_correlation():
 def _render_batch_backtest():
     st.subheader("🚀 批量回测")
 
-    from strategies import MACrossStrategy, MACDStrategy, RSIStrategy, BollingerStrategy
+    # 策略清单派生自注册表；此处刻意只保留既有 4 个策略子集
+    # （勿改为全量 8 条：那会改变该页可见策略，属于行为变更）。
+    from strategies.registry import STRATEGIES
 
-    strategies_db = {
-        "双均线 (MA Cross)": MACrossStrategy,
-        "MACD": MACDStrategy,
-        "RSI 超买超卖": RSIStrategy,
-        "布林带 (Bollinger)": BollingerStrategy,
-    }
+    _BATCH_IDS = ("ma_cross", "macd", "rsi", "bollinger")
+    _batch = [s for s in STRATEGIES if s["id"] in _BATCH_IDS]
+    strategies_db = {s["label"]: s["cls"] for s in _batch}
+    _schema_by_label = {s["label"]: s["params_schema"] for s in _batch}
 
     industries = get_industry_list_from_db()
     if not industries:
@@ -523,15 +523,8 @@ def _render_batch_backtest():
 
     if st.button("🚀 运行批量回测", type="primary", width='stretch', key="bb_run"):
         cls = strategies_db[strat_name]
-        params = {}
-        if strat_name == "双均线 (MA Cross)":
-            params = {"fast_period": 5, "slow_period": 20}
-        elif strat_name == "MACD":
-            params = {"fast_period": 12, "slow_period": 26, "signal_period": 9}
-        elif strat_name == "RSI 超买超卖":
-            params = {"rsi_period": 14, "oversold": 30, "overbought": 70}
-        elif strat_name == "布林带 (Bollinger)":
-            params = {"period": 20, "devfactor": 2.0}
+        # 默认参数派生自注册表 schema（与历史硬编码值逐字等价）
+        params = {p["key"]: p["default"] for p in _schema_by_label[strat_name]}
         params.update({"stop_loss": 0.05, "take_profit": 0.15, "position_pct": 0.95})
 
         with st.spinner(f"回测「{ind}」成分股（最多 {max_n} 只）..."):

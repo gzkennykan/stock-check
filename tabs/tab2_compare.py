@@ -21,22 +21,9 @@ def render():
 
     st.title("多策略对比")
 
-    # 导入策略映射
-    from strategies import (
-        MACrossStrategy, MACDStrategy, RSIStrategy,
-        BollingerStrategy, TripleMAStrategy, KDJStrategy,
-        DonchianStrategy, ATRStrategy,
-    )
-    STRATEGY_MAP = {
-        "双均线 (MA Cross)": MACrossStrategy,
-        "MACD": MACDStrategy,
-        "RSI 超买超卖": RSIStrategy,
-        "布林带 (Bollinger)": BollingerStrategy,
-        "三均线 (Triple MA)": TripleMAStrategy,
-        "KDJ": KDJStrategy,
-        "唐奇安通道 (Donchian)": DonchianStrategy,
-        "ATR动态跟踪": ATRStrategy,
-    }
+    # 策略清单派生自单一注册表（strategies/registry.py）
+    from strategies.registry import STRATEGIES
+    STRATEGY_MAP = {s["label"]: s["cls"] for s in STRATEGIES}
 
     compare_btn = st.button("🔍 开始对比", key="compare_btn")
     if compare_btn and symbol:
