@@ -170,13 +170,41 @@ def test_render_table_callpoints_runnable(tmp_path):
     AppTest = _apptest_or_skip()
     driver = tmp_path / "_drive_render_table.py"
     driver.write_text(_RENDER_TABLE_DRIVER.replace("__ROOT__", str(_ROOT)), encoding="utf-8")
-    at = AppTest.from_file(str(driver))
+    at = AppTest.from_file(str(driver), default_timeout=_APPTEST_TIMEOUT)
     at.run()
     assert len(at.exception) == 0, f"render_table 渲染抛异常：{at.exception}"
     assert len(at.dataframe) >= 3, "未渲染出预期的 3 张表"
 
 
 # ───────────────────────── 4. AppTest 真实渲染 4 个试点页 ─────────────────────────
+
+# 🔴 AppTest 的 default_timeout 默认只有 3s。试点页里 ``tab_home`` 在**数据库可达时**
+#    会真读库（数据新鲜度 / 今日资金 / 自选），远超 3s；只有在「库被其它进程独占、
+#    读库立即抛错」的巧合下才恰好通过 —— 实测库空闲时 test_pilot_home_renders 报
+#    ``RuntimeError: AppTest script run timed out after 3(s)``。
+#    ⇒ 显式放宽超时，避免「因环境巧合而绿」的假绿测试。
+_APPTEST_TIMEOUT = 60.0
+
+
+def test_apptest_calls_set_explicit_timeout():
+    """本文件每一处 ``AppTest.from_file`` 都必须显式传 ``default_timeout``。
+
+    证伪点：去掉任一处的 ``default_timeout=_APPTEST_TIMEOUT`` → 红。
+    （框架默认 3s，会让本文件在全量套件下超时 —— 这是实测过的「假绿」陷阱：
+    库被独占时读库立即失败恰好跑得完，库空闲时反而红。）
+    """
+    src = (_ROOT / "tests" / "test_ui_table_landing.py").read_text(encoding="utf-8")
+    offenders = []
+    for node in ast.walk(ast.parse(src)):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "from_file"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "AppTest"):
+            if not any(k.arg == "default_timeout" for k in node.keywords):
+                offenders.append(node.lineno)
+    assert not offenders, (
+        f"AppTest.from_file 未显式设 default_timeout（默认 3s 会假绿）: 行 {offenders}")
+
 
 def _apptest_or_skip():
     """取 AppTest（streamlit.testing 不可用则精确 skip，不静默 pass）。"""
@@ -203,7 +231,7 @@ def test_pilot_home_renders(tmp_path):
         "th.render()\n",
         encoding="utf-8",
     )
-    at = AppTest.from_file(str(driver))
+    at = AppTest.from_file(str(driver), default_timeout=_APPTEST_TIMEOUT)
     at.run()
     assert len(at.exception) == 0, f"tab_home.render() 抛异常：{at.exception}"
     assert "今日概览" in _markdown_text(at), "页头「今日概览」未渲染"
@@ -217,7 +245,8 @@ def test_pilot_screener_renders(monkeypatch):
         pytest.skip(f"缺少离线快照 {cache}，无法验证渲染路径（不伪造数据）")
 
     monkeypatch.setenv("SCREEN_MODE", "trend")
-    at = AppTest.from_file(str(_ROOT / "tests" / "_apptest_screener_score_page.py"))
+    at = AppTest.from_file(str(_ROOT / "tests" / "_apptest_screener_score_page.py"),
+                           default_timeout=_APPTEST_TIMEOUT)
     at.run()
     assert len(at.exception) == 0, f"tab_screener.render() 抛异常：{at.exception}"
     assert len(at.dataframe) >= 1, "榜单未渲染出表格（疑似静默跳过）"
@@ -258,7 +287,7 @@ def test_pilot_market_rank_renders(tmp_path):
     AppTest = _apptest_or_skip()
     driver = tmp_path / "_drive_market_rank.py"
     driver.write_text(_MARKET_RANK_DRIVER.replace("__ROOT__", str(_ROOT)), encoding="utf-8")
-    at = AppTest.from_file(str(driver))
+    at = AppTest.from_file(str(driver), default_timeout=_APPTEST_TIMEOUT)
     at.run()
     assert len(at.exception) == 0, f"tab5_market_rank.render() 抛异常：{at.exception}"
     assert len(at.dataframe) >= 1, "资金排名表未渲染（疑似静默跳过）"
@@ -330,7 +359,7 @@ def test_pilot_lhb_renders(tmp_path):
     AppTest = _apptest_or_skip()
     driver = tmp_path / "_drive_lhb.py"
     driver.write_text(_LHB_DRIVER.replace("__ROOT__", str(_ROOT)), encoding="utf-8")
-    at = AppTest.from_file(str(driver))
+    at = AppTest.from_file(str(driver), default_timeout=_APPTEST_TIMEOUT)
     at.run()
     assert len(at.exception) == 0, f"tab9_lhb.render() 抛异常：{at.exception}"
     assert len(at.dataframe) >= 3, f"龙虎榜/席位/涨停表未全部渲染：{len(at.dataframe)} 张"
