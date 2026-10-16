@@ -1082,10 +1082,11 @@ def get_signal_records(source: str = None, start: str = None, end: str = None) -
 
 # ────────────────────────── 资金流向快照 ──────────────────────────
 
-def _ensure_trade_dates_are_trading_days(conn, trade_dates) -> None:
+def _ensure_trade_dates_are_trading_days(conn, trade_dates,
+                                         subject: str = "资金流快照归属日") -> None:
     """守卫(a)：校验待写入的每个归属日都落在 ``daily_kline`` 交易日历内。
 
-    资金流快照的归属日与日线同源，**只允许真实交易日**。任何落在非交易日
+    归属日与日线同源，**只允许真实交易日**。任何落在非交易日
     （周末 / 节假日，或 wall-clock 兜底产生的日期）的归属日都说明上游判定失效，
     必须**响亮失败**而非静默写入脏数据。
 
@@ -1097,6 +1098,8 @@ def _ensure_trade_dates_are_trading_days(conn, trade_dates) -> None:
 
     :param conn: 已打开的 DuckDB 连接（与写入同一条）。
     :param trade_dates: 待写入归属日序列（``str`` / ``datetime.date`` 皆可）。
+    :param subject: 报错文案里的主语。默认值刻意保持为「资金流快照归属日」，
+        使既有调用方的报错文案**逐字节不变**；新增调用方（如涨停池）可传自己的主语。
     :raises ValueError: 日历表缺失，或存在非交易日归属日。
     """
     table = conn.execute(
@@ -1104,12 +1107,12 @@ def _ensure_trade_dates_are_trading_days(conn, trade_dates) -> None:
         "WHERE table_schema='main' AND table_name='daily_kline'").fetchone()
     if not table:
         raise ValueError(
-            "无法校验资金流快照归属日：daily_kline 交易日历表不存在（配置错误，拒绝写入）")
+            f"无法校验{subject}：daily_kline 交易日历表不存在（配置错误，拒绝写入）")
 
     normalized = []
     for v in trade_dates:
         if v is None:
-            raise ValueError("资金流快照归属日存在空值（trade_date 不得为空），拒绝写入")
+            raise ValueError(f"{subject}存在空值（trade_date 不得为空），拒绝写入")
         s = str(v).strip()[:10]
         if s not in normalized:
             normalized.append(s)
@@ -1120,7 +1123,7 @@ def _ensure_trade_dates_are_trading_days(conn, trade_dates) -> None:
            ).fetchone() is None]
     if bad:
         raise ValueError(
-            "资金流快照归属日必须是真实交易日（须在 daily_kline 日历内），"
+            f"{subject}必须是真实交易日（须在 daily_kline 日历内），"
             f"以下日期不在日历中（非交易日 / 不在 daily_kline 日历内）：{', '.join(bad)}")
 
 
@@ -2764,6 +2767,13 @@ def insert_zt_pool(df: pd.DataFrame, trade_date: str, pool_type: str) -> int:
         td = pd.to_datetime(trade_date).date()
         df["trade_date"] = td
         df["pool_type"] = pool_type
+        # 守卫(a)：涨停池归属日必须是真实交易日（须在 daily_kline 日历内）。
+        # 🔴 必须放在 DELETE **之前** —— 一旦拒写，则「一行不删、一行不落」，
+        #    否则会出现「旧数据已删、新数据被拒」的空洞。
+        # 根因：调用方 data/zt_pool.py 用 wall-clock `_today_str()` 定归属日，
+        # 节假日跑调度就会把非交易日当成交易日写入（实测污染 2026-10-07 / 52 行）。
+        # 同族先例：insert_fund_flow_snapshot（本文件守卫(a)）。
+        _ensure_trade_dates_are_trading_days(conn, [td], subject="涨停板池归属日")
         conn.execute("DELETE FROM zt_pool_daily WHERE trade_date = ? AND pool_type = ?",
                       [td, pool_type])
         return _explicit_insert(conn, "zt_pool_daily", df,
