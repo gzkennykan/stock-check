@@ -182,6 +182,30 @@ REM ③ 全量回补（5872 只 × 约 1.1s/只 ≈ 2 小时）
 
 ---
 
+### 6.1 🔴 2026-10-18 实测：`push2his` 对**出口 IP + 路径**限流（`RemoteDisconnected`）
+
+用户按 §0 跑 `--dry-run --limit 5`，5 只全 `ConnectionError: Remote end closed connection`。
+鉴别实验（同一台机器，逐条间隔 3s，未走代理）：
+
+| 请求 | 结果 |
+|---|---|
+| `push2.eastmoney.com/api/qt/clist/get`（普通行情） | **200 ✅** |
+| `push2his.../api/qt/stock/fflow/daykline/get`（本工具用的那条） | `RemoteDisconnected` ❌ |
+| `push2his.../api/qt/stock/fflow/kline/get`（同族变体） | 首次 **200**，30 秒后重试同样被掐 ❌ |
+| `curl.exe`（Schannel，与 requests 不同的 TLS 栈） | `curl: (56) Failure when receiving data` ❌ |
+| 先 GET `data.eastmoney.com/zjlx/detail.html` 拿 cookie 再调 API | 页面 200 但**不下发 cookie**，API 仍被掐 ❌ |
+
+⇒ **不是请求头 / TLS 指纹 / 代理问题**（代理已在 bat 里清空），是**按出口 IP + 路径的限流/风控**。
+
+**处置协议（照这个来，别循环重试）**：
+
+1. **停 2~4 小时**再试；或**换网络**（手机热点）立刻验证——两者任一即可判断是否 IP 被封。
+2. 通了先跑 `--dry-run --limit 5`，再 `--limit 20`，最后 `--all`。
+3. **不要连续重试**：每次失败都在延长限流窗口（实测一次成功后 30 秒内再请求即被掐）。
+4. 工具是**幂等**的：通了以后重跑 `--all` 会跳过已入库部分，不用重头来。
+5. 若换网络仍不通 → 大概率该接口已对非浏览器客户端收紧，请把 `[FAIL]` 原文发维护者，
+   再考虑换数据源（同花顺只能逐日累积；通达信连接器只有最近 20 个交易日）。
+
 ## 7. 回补完成后怎么用
 
 回补写的是**独立表**，现有代码**不会自动用到它**。要用必须显式写下游：

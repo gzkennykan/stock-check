@@ -44,9 +44,11 @@ echo [2/5] 试跑 5 只（--dry-run 只取数不写库）...
 "%PY%" "%TOOL%" --dry-run --limit 5
 if errorlevel 1 (
     echo.
-    echo [err] 试跑失败。常见原因：
-    echo       - 网络到 push2his.eastmoney.com 不通（换网络/关代理再试）
-    echo       - 被东财限流（等 10~30 分钟再试）
+    echo [err] 试跑失败 —— 看上面第一条 [FAIL] 的原因，分三种：
+    echo       * ProxyError          = 还有代理/VPN 在拦，关掉系统代理或 VPN
+    echo       * RemoteDisconnected  = 东财对该出口 IP 限流【最常见】
+    echo                               停 2~4 小时再试，或换手机热点；不要连续重试
+    echo       * KeyError / 列名不符  = 上游改版，请把报错原文发维护者
     pause
     exit /b 2
 )
