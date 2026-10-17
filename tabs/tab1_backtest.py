@@ -3,6 +3,7 @@ import streamlit as st
 from datetime import datetime
 from backtest_utils import run_single_backtest, display_metric_cards, display_benchmark_metrics, get_trade_list
 from visualization.plotly_charts import plot_equity_drawdown, plot_kline
+from utils import render_table
 
 
 def _store_backtest_meta(symbol, strategy_name, params, start_date, end_date):
@@ -108,6 +109,12 @@ def render():
     st.subheader("交易明细")
     trade_df = get_trade_list(data["result"]["strategy"])
     if not trade_df.empty:
-        st.dataframe(trade_df, width='stretch', hide_index=True)
+        render_table(
+            trade_df,
+            pct_cols=("收益率(%)",),
+            money_cols=("盈亏(元)",),
+            num_cols=("开仓价", "平仓价", "数量(股)"),
+            color_sign=True,
+        )
     else:
         st.info("该时段内无交易记录")

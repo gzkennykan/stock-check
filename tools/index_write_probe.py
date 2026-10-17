@@ -508,19 +508,30 @@ def _plan_cases(conn, targets, sample_size):
     return cases, skipped
 
 
-def _remove_copy(dst: Path) -> None:
-    """删除副本（含其 ``.wal``）；若自动创建的 ``_idxprobe`` 目录已空则一并删掉。"""
+def _remove_copy(dst: Path) -> list[str]:
+    """删除副本（含其 ``.wal``）；若自动创建的 ``_idxprobe`` 目录已空则一并删掉。
+
+    :return: **残留路径列表**（空列表 = 全部删净）。
+
+    🔴 为什么返回而不是静默吞（M19-D）：旧实现是 ``except OSError: pass``，
+    删除失败（杀软占用 / 权限 / 残留句柄）时会**无声**留下一份整库副本
+    （本库实测约 581.8 MB），而 ``copy_path`` 在 ``keep_copy=False`` 时恒为
+    ``None`` ⇒ 调用方连「留了东西」都不知道，反复 ``--write-probe`` 会一块块累积。
+    现在把失败路径原样带出，由调用方写进结果并打 warning，**失败必须可见**。
+    """
+    leftovers: list[str] = []
     for p in (dst, Path(str(dst) + ".wal")):
         try:
             if p.exists():
                 p.unlink()
-        except OSError:
-            pass
+        except OSError as exc:
+            leftovers.append(f"{p} ({type(exc).__name__}: {exc})")
     try:
         if dst.parent.name == "_idxprobe" and dst.parent.is_dir() and not any(dst.parent.iterdir()):
             dst.parent.rmdir()
-    except OSError:
-        pass
+    except OSError as exc:
+        leftovers.append(f"{dst.parent} ({type(exc).__name__}: {exc})")
+    return leftovers
 
 
 def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
@@ -558,6 +569,7 @@ def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
               "clean":   [{"table","column","key","result":"COMMIT_OK"}],
               "skipped": [{"table","column","reason"}],
               "copy_path": str | None,     # keep_copy=True 时为副本路径，否则 None（已清理）
+              "copy_leftover": list[str] | None,  # 清理失败时的残留路径（None = 无残留）
               "elapsed_s": float,
               "error": str | None,         # ok=None 时给出原因
             }
@@ -567,7 +579,8 @@ def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
     """
     t0 = time.time()
     result = {"ok": None, "corrupt": [], "clean": [], "skipped": [],
-              "copy_path": None, "elapsed_s": 0.0, "error": None}
+              "copy_path": None, "copy_leftover": None,
+              "elapsed_s": 0.0, "error": None}
 
     # 安全护栏：此处是**唯一**允许抛异常的路径（调用方参数把副本指到了源库上）。
     dst = resolve_copy_path(db_path, workdir, copy_name)
@@ -656,7 +669,12 @@ def probe_index_write_path(db_path, *, targets=None, sample_size: int = 5,
         if keep_copy:
             result["copy_path"] = str(dst) if created else None
         elif created:
-            _remove_copy(dst)
+            # 🔴 删除失败必须可见（旧实现静默吞 OSError ⇒ 无声泄漏整库副本）。
+            #    注意：本库函数**不 print**——CLI 的 --json 模式要求 stdout 只有 JSON。
+            #    这里只写进结果字典，由 _print_summary 负责人类可读输出。
+            leftovers = _remove_copy(dst)
+            if leftovers:
+                result["copy_leftover"] = leftovers
 
 
 class _copy_connection:
@@ -699,7 +717,13 @@ def _print_summary(r: dict) -> None:
     """人类可读摘要（``--json`` 时不调用，保证 stdout 只含 JSON）。"""
     print("=== DuckDB 索引写侧探针（UPDATE 写回 → 触发索引删除）===")
     print(f"  耗时        : {r.get('elapsed_s')}s")
-    print(f"  库副本      : {r.get('copy_path') or '(已清理)'}")
+    leftover = r.get("copy_leftover") or []
+    if leftover:
+        print(f"  库副本      : ⚠ 清理失败，残留 {len(leftover)} 项（约一个库大小，请手动删除）")
+        for it in leftover:
+            print(f"                - {it}")
+    else:
+        print(f"  库副本      : {r.get('copy_path') or '(已清理)'}")
     if r.get("error"):
         print(f"  ⚠ 探针未能给出定论：{r['error']}")
     print(f"  确认损坏    : {len(r.get('corrupt') or [])}")
@@ -742,7 +766,8 @@ def main(argv=None) -> int:
     except ValueError as exc:
         # 安全护栏（副本==源库 / copy_name 非法）→ 降级为「探针未能运行」。
         result = {"ok": None, "corrupt": [], "clean": [], "skipped": [],
-                  "copy_path": None, "elapsed_s": 0.0, "error": str(exc)}
+                  "copy_path": None, "copy_leftover": None,
+                  "elapsed_s": 0.0, "error": str(exc)}
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))

@@ -13,8 +13,11 @@
 | ``render_table`` 破坏向后兼容（旧调用点抛错） | ``test_render_table_callpoints_runnable`` 红 |
 | 4 个试点页渲染即抛异常 / 页头丢失 | ``test_pilot_*_renders`` 红 |
 
-背景：试点 4 页 = ``tab_home``（今日概览）/ ``tab_screener``（智能选股）/
+背景：首批试点 4 页 = ``tab_home``（今日概览）/ ``tab_screener``（智能选股）/
 ``tab5_market_rank``（资金排名）/ ``tab9_lhb``（龙虎榜 & 涨停板）。
+M19 扩面 4 页 = ``tab_workflow``（每日工作流）/ ``tab16_advanced``（高级分析）/
+``tab_performance``（绩效）/ ``tab1_backtest``（回测）—— 共 22 处裸表格清零，
+只纳入**静态**零命中守卫（不做 AppTest 渲染，避免把重页拖进单测）。
 全站唯一配色语义：涨/正/流入 = 红 ``#E4393F``；跌/负/流出 = 绿 ``#2E9E44``。
 """
 from __future__ import annotations
@@ -32,10 +35,16 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 _PILOT_PAGES = [
+    # ── 首批 4 页（P1-B 试点，含 AppTest 真实渲染） ──
     "tabs/tab_home.py",
     "tabs/tab_screener.py",
     "tabs/tab5_market_rank.py",
     "tabs/tab9_lhb.py",
+    # ── M19-A/B/C 扩面 4 页（22 处裸 st.dataframe 清零；静态守卫，无渲染用例） ──
+    "tabs/tab_workflow.py",
+    "tabs/tab16_advanced.py",
+    "tabs/tab_performance.py",
+    "tabs/tab1_backtest.py",
 ]
 
 # 🔴 AppTest 驱动脚本在**本进程内**执行，其 ``module.attr = fake`` 形式的打桩

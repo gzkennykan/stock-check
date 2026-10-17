@@ -398,8 +398,8 @@ def style_pct_col(style, col: str):
 
 
 def render_table(df: pd.DataFrame, *, pct_cols=(), money_cols=(), num_cols=(),
-                 percent_cols=(), progress_cols=(), width="stretch",
-                 hide_index=True, color_sign=False) -> None:
+                 percent_cols=(), progress_cols=(), progress_format="%.0f",
+                 width="stretch", hide_index=True, color_sign=False) -> None:
     """统一表格渲染：金额/百分比列用 NumberColumn 格式化（保留可排序）。
 
     参数:
@@ -409,10 +409,12 @@ def render_table(df: pd.DataFrame, *, pct_cols=(), money_cols=(), num_cols=(),
         num_cols:      其余保留 2 位小数的数值列
         percent_cols:  无符号百分比列（显示为 x.xx%），用于换手率/占比等「非涨跌」比率
         progress_cols: 进度条列（ProgressColumn，0~100），用于评分 / 综合分等分值列
+        progress_format: 进度条列的数值格式（默认 ``%.0f``；需要小数精度时传 ``%.1f``）
         color_sign:    True 时给第一个 pct_col 加红涨绿跌着色（该列不可排序）
 
     说明：金额保留数值而非转成"1.23亿"字符串，以便排序；对比体验参见 round_df。
-    新增 percent_cols / progress_cols 均为可选关键字参数，旧调用点行为不变（向后兼容）。
+    新增 percent_cols / progress_cols / progress_format 均为可选关键字参数，
+    旧调用点行为不变（向后兼容）。
     """
     cfg = {}
     for c in pct_cols:
@@ -429,7 +431,8 @@ def render_table(df: pd.DataFrame, *, pct_cols=(), money_cols=(), num_cols=(),
             cfg[c] = st.column_config.NumberColumn(format="%.2f")
     for c in progress_cols:
         if c in df.columns:
-            cfg[c] = st.column_config.ProgressColumn(format="%.0f", min_value=0, max_value=100)
+            cfg[c] = st.column_config.ProgressColumn(
+                format=progress_format, min_value=0, max_value=100)
     for c in ("代码", "名称", "code", "name", "symbol"):
         if c in df.columns:
             cfg[c] = st.column_config.TextColumn(width="small")

@@ -633,3 +633,78 @@ def test_cli_human_summary_not_json(tmp_path, capsys):
     assert rc == 0, out
     assert "索引写侧探针" in out
     assert "退出码 0" in out
+
+
+# ─────────────────── 6. 副本清理失败必须可见（M19-D） ───────────────────
+
+def test_remove_copy_clean_returns_empty(tmp_path):
+    """正常删除：返回空列表，副本与其 ``.wal`` 都不在了。"""
+    dst = tmp_path / "idxprobe_copy.duckdb"
+    wal = Path(str(dst) + ".wal")
+    dst.write_bytes(b"x")
+    wal.write_bytes(b"y")
+
+    assert probe._remove_copy(dst) == []
+    assert not dst.exists() and not wal.exists()
+
+
+def test_remove_copy_missing_files_is_noop(tmp_path):
+    """文件本就不存在 → 空列表（不报假故障）。"""
+    assert probe._remove_copy(tmp_path / "nope.duckdb") == []
+
+
+def test_remove_copy_reports_unlink_failure(tmp_path, monkeypatch):
+    """🔴 承重用例：``unlink`` 抛 OSError ⇒ **不得静默吞**，必须把路径带出来。
+
+    证伪点：把 ``except OSError as exc: leftovers.append(...)`` 改回
+    ``except OSError: pass`` → 本用例红（旧行为：无声泄漏整库副本）。
+    """
+    dst = tmp_path / "idxprobe_copy.duckdb"
+    dst.write_bytes(b"x")
+
+    def _boom(self, *a, **k):
+        raise PermissionError("模拟杀软占用")
+
+    monkeypatch.setattr(Path, "unlink", _boom)
+    leftovers = probe._remove_copy(dst)
+
+    assert leftovers, "删除失败被静默吞掉了（旧行为回归）"
+    assert str(dst) in leftovers[0]
+    assert "PermissionError" in leftovers[0], f"未带上异常类型：{leftovers[0]}"
+    assert dst.exists(), "模拟的是删除失败，文件应仍在（否则用例前提不成立）"
+
+
+def test_remove_copy_reports_rmdir_failure(tmp_path, monkeypatch):
+    """目录清理失败同样要上报（否则空的 ``_idxprobe`` 目录静默残留）。"""
+    d = tmp_path / "_idxprobe"
+    d.mkdir()
+    dst = d / "idxprobe_copy.duckdb"
+    dst.write_bytes(b"x")
+
+    def _boom(self, *a, **k):
+        raise OSError("模拟目录占用")
+
+    monkeypatch.setattr(Path, "rmdir", _boom)
+    leftovers = probe._remove_copy(dst)
+
+    assert leftovers and str(d) in leftovers[0], leftovers
+
+
+def test_probe_surfaces_copy_leftover(tmp_path, monkeypatch):
+    """🔴 承重用例（接线）：探针结果必须暴露 ``copy_leftover``。
+
+    证伪点：把调用点改回「忽略 ``_remove_copy`` 返回值」→ 本用例红。
+    """
+    db = tmp_path / "plain.duckdb"
+    conn = duckdb.connect(str(db))
+    try:
+        conn.execute("CREATE TABLE t (a INTEGER)")
+        conn.execute("INSERT INTO t VALUES (1)")
+    finally:
+        conn.close()
+
+    monkeypatch.setattr(probe, "_remove_copy", lambda dst: [str(dst) + " (模拟残留)"])
+    r = probe.probe_index_write_path(db, workdir=tmp_path / "wd_left")
+
+    assert r["copy_leftover"], "清理失败未反映到结果字典（静默泄漏整库副本）"
+    assert "模拟残留" in r["copy_leftover"][0]

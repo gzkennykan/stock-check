@@ -4,7 +4,7 @@ import pandas as pd
 from datetime import datetime
 
 from data.database import get_latest_trading_date, get_stocks_in_db, get_stock_name_map, today_or_latest_trading_day
-from utils import round_df, rename_strict
+from utils import round_df, rename_strict, render_table
 from data.factors import compute_composite_ranking
 from data.correlation import (
     compute_full_correlation_matrix, find_low_correlation_pairs,
@@ -171,11 +171,7 @@ def _render_factor_ranking():
         priority = ["代码", "名称"]
         ordered = [c for c in priority if c in cols] + [c for c in cols if c not in priority]
         display = display[ordered]
-        st.dataframe(display, width='stretch', hide_index=True,
-                     column_config={
-                         "综合分": st.column_config.ProgressColumn(
-                             min_value=0, max_value=100, format="%.0f", width="medium"),
-                     })
+        render_table(display, progress_cols=["综合分"])
 
     # 导出
     csv = df.to_csv(index=False).encode("utf-8")
@@ -299,7 +295,7 @@ def _render_industry_rotation():
                     "ret_5d": "5日%", "ret_10d": "10日%",
                     "ret_20d": "20日%", "ret_60d": "60日%",
                 }, where="tabs/tab16_advanced.py:行业动量完整排名")
-                st.dataframe(round_df(display), width='stretch', hide_index=True)
+                render_table(round_df(display))
 
     # ── 行业轮动热力图 ──
     st.markdown("---")
@@ -457,18 +453,18 @@ def _render_correlation():
         st.markdown("**低相关对（最优组合）**")
         low = find_low_correlation_pairs(corr, 10)
         if not low.empty:
-            st.dataframe(round_df(rename_strict(
+            render_table(round_df(rename_strict(
                 low, {"stock_a": "A", "stock_b": "B", "correlation": "相关度"},
                 where="tabs/tab16_advanced.py:低相关对")),
-                         width='stretch', hide_index=True)
+                num_cols=["相关度"])
     with col_b:
         st.markdown("**对冲对（负相关>0.3）**")
         hedge = find_hedge_pairs(corr, 10)
         if not hedge.empty:
-            st.dataframe(round_df(rename_strict(
+            render_table(round_df(rename_strict(
                 hedge, {"stock_a": "A", "stock_b": "B", "correlation": "负相关"},
                 where="tabs/tab16_advanced.py:对冲对")),
-                         width='stretch', hide_index=True)
+                num_cols=["负相关"])
 
     # 聚类
     if len(corr) >= 5:
@@ -576,7 +572,7 @@ def _render_batch_backtest():
         "symbol": "代码", "rank": "排名", "total_return": "总收益%",
         "sharpe": "夏普", "max_dd": "最大回撤%", "win_rate": "胜率%", "trades": "交易数",
     }, where="tabs/tab16_advanced.py:批量回测排名")
-    st.dataframe(round_df(display), width='stretch', hide_index=True)
+    render_table(round_df(display), percent_cols=["胜率%"])
 
 
 # ══════════════════════════════════════════════════
@@ -635,7 +631,7 @@ def _render_quant_signals():
             events = detect_market_extremes(bd)
             if not events.empty:
                 with st.expander(f"近期顶底信号 ({len(events)} 次)"):
-                    st.dataframe(round_df(events), width='stretch', hide_index=True)
+                    render_table(round_df(events))
 
     st.markdown("---")
 
@@ -658,7 +654,7 @@ def _render_quant_signals():
                 "spread": "超额收益%", "factor_valid": "有效",
             }, where="tabs/tab16_advanced.py:因子有效性表",
                optional={"top", "bottom", "spread", "factor_valid"})
-            st.dataframe(round_df(display), width='stretch', hide_index=True)
+            render_table(round_df(display), pct_cols=["超额收益%"], color_sign=True)
             valid_count = fbt["factor_valid"].sum() if "factor_valid" in fbt.columns else 0
             if valid_count > 0:
                 st.success(f"因子在 {valid_count}/{len(fbt)} 个周期有效（高分组合>低分组）")
@@ -795,12 +791,7 @@ def _render_fund_flow():
            optional={"主力净额", "capital_inflow", "capital_outflow", "turnover",
                      "turnover_rate"})
 
-        st.dataframe(
-            round_df(tbl), width='stretch', hide_index=True,
-            column_config={
-                "涨跌幅(%)": st.column_config.NumberColumn(format="%+.2f%%"),
-            },
-        )
+        render_table(round_df(tbl), pct_cols=["涨跌幅(%)"], color_sign=True)
 
     # ── Part C: 资金流 vs 收盘价 双轴图 ──
     st.divider()
@@ -1056,7 +1047,7 @@ def _render_stock_diagnosis():
             "下沿为强支撑、上沿为强压力；现价跌破平均成本且套牢盘高 → 上方抛压大"
         )
         with st.expander("筹码分布明细"):
-            st.dataframe(cd_df.round(2), width='stretch', hide_index=True)
+            render_table(cd_df.round(2))
     else:
         st.info("筹码分布数据不足（需至少20个交易日K线），或该股票历史数据缺失")
 

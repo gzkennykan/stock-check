@@ -12,7 +12,7 @@ from data.patterns import run_all_patterns
 from data.factors import compute_composite_ranking
 from data.industry_db import compute_industry_momentum
 from data.database import get_stock_name_map
-from utils import fmt_yuan, round_df, rename_strict, rename_tolerant
+from utils import fmt_yuan, round_df, rename_strict, rename_tolerant, render_table
 from ui.components import badge, diagnosis_section, conclusion_card, stepper, resolve_page
 
 
@@ -394,9 +394,10 @@ def render():
                 "pct_change": "涨跌幅(%)", "break_count": "炸板",
                 "industry": "行业",
             }, where="tabs/tab_workflow.py:第1步涨停板")
-            st.dataframe(round_df(show[[c for c in ["代码", "名称", "最新价", "涨跌幅(%)",
-                            "封板时间", "封单(万)", "炸板", "行业"] if c in show.columns]]),
-                         width='stretch', hide_index=True)
+            render_table(
+                round_df(show[[c for c in ["代码", "名称", "最新价", "涨跌幅(%)",
+                                "封板时间", "封单(万)", "炸板", "行业"] if c in show.columns]]),
+                pct_cols=["涨跌幅(%)"], num_cols=["最新价"], color_sign=True)
             st.caption(f"✅ {len(st.session_state.wf_candidates)} 只进入候选池")
         else:
             st.info("👆 点击「拉取涨停板」开始")
@@ -430,7 +431,8 @@ def render():
                 "_in_overlap": "标记", "code": "代码", "name": "名称",
                 "price": "最新价", "pct_change": "涨跌幅(%)",
             }, where="tabs/tab_workflow.py:第2步资金流")
-            st.dataframe(round_df(show), width='stretch', hide_index=True)
+            render_table(round_df(show), pct_cols=["涨跌幅(%)"],
+                         num_cols=["最新价"], color_sign=True)
             st.caption("🔥 = 同时出现在涨停池和资金TOP20中")
         else:
             st.info("👆 点击加载资金排名")
@@ -464,7 +466,7 @@ def render():
                             show["名称"] = show["symbol"].map(names).fillna("")
                             cols = [c for c in ["symbol", "名称"] if c in show.columns]
                             show = show[cols]
-                        st.dataframe(round_df(show), width='stretch', hide_index=True)
+                        render_table(round_df(show))
         else:
             st.info("👆 点击扫描异动")
 
@@ -506,7 +508,7 @@ def render():
                         show = df.head(10).copy()
                         if "symbol" in show.columns:
                             show["名称"] = show["symbol"].map(names).fillna("")
-                        st.dataframe(round_df(show), width='stretch', hide_index=True)
+                        render_table(round_df(show))
             else:
                 st.info("未发现看涨形态")
             if bearish_patterns:
@@ -516,7 +518,7 @@ def render():
                         show = df.head(10).copy()
                         if "symbol" in show.columns:
                             show["名称"] = show["symbol"].map(names).fillna("")
-                        st.dataframe(round_df(show), width='stretch', hide_index=True)
+                        render_table(round_df(show))
         else:
             st.info("👆 点击扫描K线形态")
 
@@ -544,7 +546,7 @@ def render():
                 if isinstance(df, pd.DataFrame) and not df.empty:
                     if any(kw in name for kw in ["金叉", "突破", "volume_breakout"]):
                         with st.expander(f"📈 {name} ({len(df)} 条)", expanded=False):
-                            st.dataframe(round_df(df.head(10)), width='stretch', hide_index=True)
+                            render_table(round_df(df.head(10)))
         else:
             st.info("👆 点击扫描技术形态")
 
@@ -573,7 +575,7 @@ def render():
             show["名称"] = show["symbol"].map(names).fillna("")
             if "symbol" in show.columns:
                 show["symbol"] = show["symbol"].astype(str)
-            st.dataframe(round_df(show), width='stretch', hide_index=True)
+            render_table(round_df(show))
             st.caption(f"✅ 候选池累计: {len(st.session_state.wf_candidates)} 只")
         else:
             st.info("👆 点击计算排名")
@@ -598,7 +600,7 @@ def render():
 
         momentum = st.session_state.get("wf_industry_momentum")
         if momentum is not None and not momentum.empty:
-            st.dataframe(round_df(momentum.head(20)), width='stretch', hide_index=True)
+            render_table(round_df(momentum.head(20)))
         else:
             st.info("👆 点击查看行业动量")
 
@@ -628,7 +630,7 @@ def render():
             "已诊断": ["是" if c in st.session_state.get("_wf_diag_done", set()) else "否"
                        for c in cand_list],
         })
-        st.dataframe(cand_df.head(50), width='stretch', hide_index=True)
+        render_table(cand_df.head(50))
 
         selected = st.multiselect(
             "选择候选股进行诊断",
@@ -956,18 +958,10 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
     if _missing_cols:
         st.caption(f"⚠️ 本页暂缺列（上游未提供）: {', '.join(_missing_cols)}")
 
-    st.dataframe(
+    render_table(
         round_df(display),
-        width='stretch',
-        hide_index=True,
-        column_config={
-            "综合分": st.column_config.ProgressColumn(
-                format="%.1f", min_value=0, max_value=100,
-            ),
-            "评级": st.column_config.TextColumn(width="small"),
-            "代码": st.column_config.TextColumn(width="small"),
-            "名称": st.column_config.TextColumn(width="small"),
-        },
+        progress_cols=["综合分"],
+        progress_format="%.1f",
     )
 
     # ── 每只股票详细展开 ──

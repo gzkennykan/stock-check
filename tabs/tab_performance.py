@@ -7,7 +7,7 @@ from data.performance import (
     compute_metrics, compute_rolling_metrics, compute_trade_distribution,
     _compute_monthly_returns,
 )
-from utils import round_df
+from utils import round_df, render_table
 from ui.theme import INFO, UP, DOWN, CATEGORICAL, DIVERGING_5, FLAT, rgba
 
 import plotly.graph_objects as go
@@ -286,8 +286,8 @@ def render():
 
             st.plotly_chart(fig_heat, width='stretch')
 
-        # 年度汇总
-        st.dataframe(round_df(monthly), width='stretch')
+        # 年度汇总（index=年份，保持显示索引）
+        render_table(round_df(monthly), pct_cols=("年度收益%",), color_sign=True, hide_index=False)
 
     # 年度收益柱状图
     yearly = equity.groupby(equity.index.year).agg(["first", "last"])
@@ -412,4 +412,4 @@ def render():
                     "数值": f"{v:.2f}" if isinstance(v, float) else str(v),
                 })
 
-        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
+        render_table(pd.DataFrame(rows))
