@@ -45,9 +45,13 @@ def fetch_industry_list() -> list[str]:
             return sorted(df["name"].tolist())
         elif "板块名称" in df.columns:
             return sorted(df["板块名称"].tolist())
-        # 三级兜底：前两级按列名均未命中（上游把列名也换了）才退到位置取第 0 列；
-        # 可接受——该接口当前就是单列名单，第 0 列即行业名，且真缺列时上方两级先失败。
-        return sorted(df.iloc[:, 0].tolist())
+        # 🔴 依据 akshare 1.18.64 stock_feature/stock_board_industry_ths.py：
+        #    stock_board_industry_name_ths 显式 temp_df.columns = ["name", "code"]，
+        #    真实列名就是 "name"。两级按列名均未命中 ⇒ 上游改版，必须响亮失败。
+        #    （M15-B 删除原 iloc[:, 0] 第三级位置兜底：当前版本位置 0 恰好也是
+        #    name，但位置口径不可依赖——上游前置插列即静默错位。教训同 data/zt_pool.py：
+        #    顺序漂移无所谓，缺列必须炸。）
+        raise ValueError(f"行业列表上游列缺失 [name]；实得列 {list(df.columns)}")
     except Exception as e:
         raise RuntimeError(f"获取行业列表失败: {e}")
 

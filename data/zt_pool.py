@@ -29,6 +29,45 @@ def _is_cache_fresh(cache_path: Path, ttl_minutes: int = _ZT_TTL_MINUTES) -> boo
     return age < ttl_minutes * 60
 
 
+# 🔴 涨停池四上游封装的取列铁律：**一律按列名，严禁按位置/序号兜底**。
+#
+# akshare 1.18.64 stock_feature/stock_ztb_em.py 里四个函数都有**显式** temp_df.columns
+# 赋值，四个函数列名完全一致：0=序号 | 1=代码 | 2=_(占位) | 3=名称 | …：
+#   stock_zt_pool_em         :24   columns :51
+#   stock_zt_pool_strong_em  :187  columns :214
+#   stock_zt_pool_zbgc_em    :357  columns :389
+#   stock_zt_pool_previous_em:110  columns :137
+# ⇒ 位置兜底**曾取错列**（iloc[:,0] 实为「序号」、iloc[:,1] 实为「代码」）：上游一旦缺
+# 列名触发兜底，code 会被静默填成序号串、name 被静默填成股票代码——错得悄无声息。
+# 本轮（M15-B）起删除位置兜底，改为按列名 + 缺列响亮失败（消息范式同 data/lhb.py:109）。
+# 教训留在代码里：**取上游列只认列名；顺序漂移无所谓，缺列必须炸。**
+
+_ZT_REQUIRED_ZH_COLUMNS = ("代码", "名称")
+
+
+def _zt_raw_code_name(raw: pd.DataFrame) -> None:
+    """校验四个涨停池上游封装必需的「代码」「名称」列存在；缺列则 ValueError 响亮失败。
+
+    刻意**不**吞缺列异常：网络/上游故障已由各封装函数按既有策略吞掉，缺列是**数据契约
+    破坏**（上游改版/抓串表），必须穿透到调用方与日志，绝不静默错列。
+    """
+    missing = [zh for zh in _ZT_REQUIRED_ZH_COLUMNS if zh not in raw.columns]
+    if missing:
+        raise ValueError(
+            f"涨停池上游列缺失 {missing}；实得列 {list(raw.columns)}"
+        )
+
+
+def _assign_code_name(df: pd.DataFrame, raw: pd.DataFrame) -> pd.DataFrame:
+    """把上游 raw 的「代码」/「名称」按**列名**写入 df 的 code / name（均 astype(str).str.strip()）。
+
+    位置顺序无关紧要；缺列已由 ``_zt_raw_code_name`` 先行响亮失败。
+    """
+    df["code"] = raw["代码"].astype(str).str.strip()
+    df["name"] = raw["名称"].astype(str).str.strip()
+    return df
+
+
 @retry(times=2, delay=1.0)
 def _fetch_zt_pool(date: str) -> pd.DataFrame:
     """获取当日涨停板池"""
@@ -41,9 +80,8 @@ def _fetch_zt_pool(date: str) -> pd.DataFrame:
     if raw is None or raw.empty:
         return pd.DataFrame()
 
-    df = pd.DataFrame()
-    df["code"] = raw.get("代码", raw.iloc[:, 0] if raw.shape[1] > 0 else pd.Series(dtype=str)).astype(str).str.strip()
-    df["name"] = raw.get("名称", raw.iloc[:, 1] if raw.shape[1] > 1 else pd.Series(dtype=str)).astype(str).str.strip()
+    _zt_raw_code_name(raw)
+    df = _assign_code_name(pd.DataFrame(), raw)
 
     # 处理可能的列名差异
     col_map = {
@@ -129,9 +167,8 @@ def _fetch_zt_strong() -> pd.DataFrame:
     if raw is None or raw.empty:
         return pd.DataFrame()
 
-    df = pd.DataFrame()
-    df["code"] = raw.get("代码", raw.iloc[:, 0] if raw.shape[1] > 0 else pd.Series(dtype=str)).astype(str).str.strip()
-    df["name"] = raw.get("名称", raw.iloc[:, 1] if raw.shape[1] > 1 else pd.Series(dtype=str)).astype(str).str.strip()
+    _zt_raw_code_name(raw)
+    df = _assign_code_name(pd.DataFrame(), raw)
 
     for cn_name, en_name in [
         ("涨跌幅", "pct_change"), ("最新价", "price"),
@@ -173,9 +210,8 @@ def _fetch_zt_broken() -> pd.DataFrame:
     if raw is None or raw.empty:
         return pd.DataFrame()
 
-    df = pd.DataFrame()
-    df["code"] = raw.get("代码", raw.iloc[:, 0] if raw.shape[1] > 0 else pd.Series(dtype=str)).astype(str).str.strip()
-    df["name"] = raw.get("名称", raw.iloc[:, 1] if raw.shape[1] > 1 else pd.Series(dtype=str)).astype(str).str.strip()
+    _zt_raw_code_name(raw)
+    df = _assign_code_name(pd.DataFrame(), raw)
 
     for cn_name, en_name in [
         ("涨跌幅", "pct_change"), ("最新价", "price"),
@@ -207,9 +243,8 @@ def _fetch_zt_previous(date: str) -> pd.DataFrame:
     if raw is None or raw.empty:
         return pd.DataFrame()
 
-    df = pd.DataFrame()
-    df["code"] = raw.get("代码", raw.iloc[:, 0] if raw.shape[1] > 0 else pd.Series(dtype=str)).astype(str).str.strip()
-    df["name"] = raw.get("名称", raw.iloc[:, 1] if raw.shape[1] > 1 else pd.Series(dtype=str)).astype(str).str.strip()
+    _zt_raw_code_name(raw)
+    df = _assign_code_name(pd.DataFrame(), raw)
 
     for cn_name, en_name in [
         ("涨跌幅", "pct_change"), ("最新价", "price"),

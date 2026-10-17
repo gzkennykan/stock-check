@@ -2886,18 +2886,23 @@ def insert_margin_data(df: pd.DataFrame) -> int:
         if df.empty:
             return 0
         conn.register("write_df", df)
-        # 显式按列名映射：write_df 只含表内业务列，避免「按位置 INSERT」因列数/顺序
-        # 不一致而炸。updated_at 由表默认值 CURRENT_TIMESTAMP 填充（对齐 insert_northbound_flow）。
-        conn.execute("""
-            INSERT INTO margin_data
-                (trade_date, market, margin_balance, margin_buy,
-                 short_balance, short_sell, net_margin)
-            SELECT
-                trade_date, market, margin_balance, margin_buy,
-                short_balance, short_sell, net_margin
-            FROM write_df
-        """)
-        conn.unregister("write_df")
+        try:
+            # 显式按列名映射：write_df 只含表内业务列，避免「按位置 INSERT」因列数/顺序
+            # 不一致而炸。updated_at 由表默认值 CURRENT_TIMESTAMP 填充（对齐 insert_northbound_flow）。
+            conn.execute("""
+                INSERT INTO margin_data
+                    (trade_date, market, margin_balance, margin_buy,
+                     short_balance, short_sell, net_margin)
+                SELECT
+                    trade_date, market, margin_balance, margin_buy,
+                    short_balance, short_sell, net_margin
+                FROM write_df
+            """)
+        finally:
+            # 🔴 异常安全：get_connection() 是进程级单例且 close() 为 no-op，execute 抛异常
+            #    （如 df 缺列 → BinderException）时若不走 finally，write_df 注册会残留在
+            #    共享连接上跨调用污染（M14-C）。
+            conn.unregister("write_df")
         return len(df)
     finally:
         conn.close()
