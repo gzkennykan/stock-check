@@ -2,12 +2,13 @@
 
 问题背景
 --------
-下列 6 张表的**唯一刷新入口**是「用户手动打开某个 UI 页面」：没人点就永远不更新。
+下列 7 张表的**唯一刷新入口**是「用户手动打开某个 UI 页面」：没人点就永远不更新。
 实测（基准 = 库内最新交易日 2026-10-09）库内最新值：
 
     northbound_flow  2026-08-06     margin_data  2026-09-24
     lhb_daily        2026-09-30     industry_spot 2026-09-28
     stock_news       2026-09-18     northbound_summary （新表，随本工具每交易日刷新）
+    zt_pool_daily    2026-10-12（2026-10-17 实测，lag=4 超阈值 2）
 
 而上游数据源全部活着。本工具把「点 UI 才更新」变成「命令行一次性串行刷新」，
 供 ``sync_daily.bat`` 以**非阻断**方式调用。
@@ -32,6 +33,9 @@
 * ``lhb_daily`` 已改为**逐日回补**（``_run_lhb``，日期取自 ``daily_kline`` 交易日历，
   而非 wall-clock 单日），故**不再**加上述守卫：非交易日也应继续回补
   （周末可补到周五漏掉的当日数据）。
+* ``zt_pool_daily`` 同款**逐日回补**（``_run_zt_pool``，只补 ``pool_type='zt'``）：
+  上游 ``zt`` / ``previous`` 支持 date 参数，``strong`` / ``broken`` **没有** date 参数
+  （只能取当天）→ 不参与历史回补；``previous`` 可由 ``zt`` + ``daily_kline`` 推导，不落库。
 * ``northbound_flow`` / ``northbound_summary`` / ``margin_data`` / ``stock_news`` 的日期来自
   数据源（真实交易日）→ 无此风险。
 * 若某项跑完「一行没写、MAX 日期也没前进」→ 记为 ``SKIP``（理由「无新数据」），不算失败。
@@ -73,6 +77,7 @@ _INSERT_FNS = (
     "insert_industry_spot",
     "insert_stock_news",
     "insert_industry_stocks",
+    "insert_zt_pool",
 )
 
 
@@ -159,6 +164,66 @@ def _run_lhb(base_date: str | None, today: str) -> object:
     return results
 
 
+#: 涨停池单次回补最多向上游发起的请求数（与 lhb 同口径，防横扫）。
+_ZT_BACKFILL_MAX_DAYS = 30
+
+
+def _run_zt_pool(base_date: str | None, today: str) -> object:
+    """按交易日**逐日回补** ``zt_pool_daily`` 的 ``zt`` 类型（只补窗口内缺失日）。
+
+    为什么必须回补：涨停池原先**没有任何每日刷新入口** —— 本工具的 ``ITEMS`` 里
+    从来没有它，唯一写入路径是用户手动打开 UI 的「涨停」页（``get_zt_pool``）。
+    实测 2026-10-17：库内最新仅 ``2026-10-12``，lag=4 超过新鲜度阈值 2。
+
+    🔴 只补 ``zt`` 一类：
+    * ``strong`` / ``broken`` 的上游（``stock_zt_pool_strong_em`` /
+      ``stock_zt_pool_zbgc_em``）**没有 date 参数**，只能取当天，无法历史回补；
+    * ``previous``（昨日涨停今日表现）可由 ``zt`` + ``daily_kline`` 推导，无需落库。
+
+    规则与 ``_run_lhb`` 完全同构（同一条「缺失集合」规则，兜住表为空与历史空洞）：
+
+        recent   = 日历[-_ZT_BACKFILL_MAX_DAYS:]
+        existing = zt_pool_daily 中 pool_type='zt' 的 trade_date 集合
+        todo     = [d for d in recent if d not in existing]
+
+    🔴 ``existing`` 必须**按 pool_type='zt' 过滤**：某日可能只有 ``previous`` 行
+    （实测 2026-09-28 两类都有、其余日只有 zt），若不筛类型会把「只有 previous
+    的日期」误判成已有 zt，从而永久漏补该日。
+
+    单日失败只 ``logger.warning`` 留痕、不拖垮其余日；``todo`` 为空 → 零请求。
+    """
+    import data.database as dbmod
+    import data.zt_pool as m
+
+    conn = dbmod.get_connection(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT trade_date FROM daily_kline "
+            "WHERE trade_date IS NOT NULL ORDER BY trade_date").fetchall()
+        calendar = [r[0] for r in rows if r[0] is not None]
+        existing = {r[0] for r in conn.execute(
+            "SELECT DISTINCT trade_date FROM zt_pool_daily "
+            "WHERE pool_type = 'zt'").fetchall() if r[0] is not None}
+    finally:
+        conn.close()                                   # 读完即关
+
+    recent = calendar[-_ZT_BACKFILL_MAX_DAYS:]
+    todo = [d for d in recent if d not in existing]
+    if not todo:
+        return []
+
+    results: list[dict] = []
+    for d in todo:
+        try:
+            df = m.get_zt_pool(date=d.strftime("%Y%m%d"), force_refresh=True)
+            results.append({"date": d.isoformat(),
+                            "rows": 0 if df is None else len(df)})
+        except Exception as e:                         # 单日失败不拖垮其余日
+            logger.warning("涨停池回补单日失败 date=%s: %r", d, e)
+            results.append({"date": d.isoformat(), "error": repr(e)[:200]})
+    return results
+
+
 def _run_industry_spot(base_date: str | None, today: str) -> object:
     import data.industry as m
     return m.fetch_industry_spot()
@@ -200,6 +265,11 @@ ITEMS: tuple[RefreshItem, ...] = (
     RefreshItem("lhb", "lhb_daily", "trade_date",
                 ("insert_lhb_daily",), _run_lhb,
                 requires_trading_day=False, aliases=("lhb_daily",)),
+    # 🔴 requires_trading_day=False：同 lhb —— 涨停池回补也该在下一个自然日继续
+    #    （周末可补周五漏掉的当日数据）；``todo`` 为空时天然零请求，无副作用。
+    RefreshItem("zt_pool", "zt_pool_daily", "trade_date",
+                ("insert_zt_pool",), _run_zt_pool,
+                requires_trading_day=False, aliases=("zt_pool_daily",)),
     RefreshItem("industry", "industry_spot", "snapshot_date",
                 ("insert_industry_spot",), _run_industry_spot,
                 requires_trading_day=True, aliases=("industry_spot",)),
@@ -408,11 +478,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="sync_market_extras",
         description="串行刷新只靠 UI 点击才更新的市场附件表"
-                    "（northbound/northbound_summary/margin/lhb/industry_spot/stock_news）",
+                    "（northbound/northbound_summary/margin/lhb/zt_pool/industry_spot/stock_news）",
     )
     parser.add_argument("--only", action="append", default=[],
                         help="只跑指定项，可多次或逗号分隔："
-                             "northbound,northbound_summary,margin,lhb,industry,news")
+                             "northbound,northbound_summary,margin,lhb,zt_pool,industry,news")
     parser.add_argument("--dry-run", action="store_true", help="只取数不写库")
     parser.add_argument("--db", default=None, help="覆盖 data.database.DB_PATH（用于副本自测）")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
