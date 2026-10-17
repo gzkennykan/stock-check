@@ -64,31 +64,53 @@ def fetch_industry_index(industry_name: str, end_date: str = "") -> pd.DataFrame
     参数:
         industry_name: 行业名称，如 "半导体及元件"
         end_date: 结束日期 YYYYMMDD，默认当天
+
+    🔴 取数/处理分离（M16，铁律 ㉙ 同族第四例）：``try`` 只包 akshare 调用
+    （网络/上游可用性）并转 ``RuntimeError``；列解析与后处理**不吞异常** ——
+    上游改版（缺日期列 / 缺收盘列）必须响亮失败。旧实现 ``except Exception:
+    return pd.DataFrame()`` 把「取数失败」与「没数据」混为一谈，且缺 close 列时
+    静默返回残局，是 M14/M15 连修三处同族后的最后一处。
+
+    akshare 1.18.64 ``stock_board_industry_index_ths`` 实证列名（本机
+    site-packages）：11 列分支显式 ``[日期, 开盘价, 最高价, 最低价, 收盘价,
+    成交量, 成交额, _, _, _, _]`` ⇒ 真实路径是**中文列名**（``date`` 分支为
+    防御码，当前版本不触发）；``收盘价`` 由下方循环改名为 ``close``。
     """
     import akshare as ak
     from datetime import datetime
+    if not end_date:
+        end_date = datetime.now().strftime("%Y%m%d")
     try:
-        if not end_date:
-            end_date = datetime.now().strftime("%Y%m%d")
         df = ak.stock_board_industry_index_ths(
             symbol=industry_name,
             end_date=end_date,
         )
-        if "date" in df.columns:
-            df["date"] = pd.to_datetime(df["date"])
-            df = df.set_index("date").sort_index()
-        elif "日期" in df.columns:
-            df["日期"] = pd.to_datetime(df["日期"])
-            df = df.set_index("日期").sort_index()
-        # 确保有close列
-        if "close" not in df.columns:
-            for c in df.columns:
-                if "收盘" in str(c) or "close" in str(c).lower():
-                    df = df.rename(columns={c: "close"})
-                    break
-        return df
-    except Exception:
-        return pd.DataFrame()
+    except Exception as e:
+        raise RuntimeError(
+            f"获取行业指数失败 {industry_name}@{end_date}: {e}"
+        ) from e
+    # ↓ 取数成功后的处理：缺列/解析失败一律穿透（数据契约破坏，绝不静默）
+    if "date" in df.columns:
+        df["date"] = pd.to_datetime(df["date"])
+        df = df.set_index("date").sort_index()
+    elif "日期" in df.columns:
+        df["日期"] = pd.to_datetime(df["日期"])
+        df = df.set_index("日期").sort_index()
+    else:
+        raise ValueError(
+            f"行业指数上游缺日期列 [date/日期]；实得列 {list(df.columns)}"
+        )
+    # 确保有 close 列（找不到同义列 = 契约破坏，旧实现静默返回残局）
+    if "close" not in df.columns:
+        for c in df.columns:
+            if "收盘" in str(c) or "close" in str(c).lower():
+                df = df.rename(columns={c: "close"})
+                break
+        else:
+            raise ValueError(
+                f"行业指数上游缺收盘列 [close/收盘价]；实得列 {list(df.columns)}"
+            )
+    return df
 
 
 def fetch_industry_spot() -> pd.DataFrame:
