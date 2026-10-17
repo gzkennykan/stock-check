@@ -249,3 +249,63 @@ def test_retry_recovers_after_transient_failure(tmp_path):
     assert res["done"] == 1 and res["failed"] == 0
     assert _count(con) == 1
     con.close()
+
+
+# ───────────────────── CLI 参数契约（M20） ─────────────────────
+
+def test_cli_rejects_zero_limit_and_hints_all(capsys):
+    """🔴 承重用例：``--limit 0`` 必须被拒，且错误提示要指引 ``--all``。
+
+    背景：``--limit`` 的 help 与 ``select_symbols`` 的 docstring 都写着「0=全部」，
+    但 ``main()`` 明确 ``limit <= 0 → EXIT_ENV``；旧 runbook 据此写了
+    ``--limit 0`` 跑全量，**实测 rc=2 根本跑不起来**。现在改为显式 ``--all``。
+
+    证伪点：去掉 ``and not args.all`` 或 ``args.limit <= 0`` 判断 → 本用例红。
+    """
+    rc = bf.main(["--limit", "0"])
+    assert rc == bf.EXIT_ENV, f"--limit 0 竟被接受（rc={rc}），会误跑 2~3 小时全量"
+    err = capsys.readouterr().err
+    assert "--all" in err, f"错误提示未指引 --all：{err!r}"
+
+
+def test_cli_all_flag_selects_full_universe(tmp_path, monkeypatch):
+    """``--all`` 必须把**股票清单全部**交给 run_backfill（不是空、也不是前 N 只）。
+
+    证伪点：把 ``0 if args.all else args.limit`` 改回 ``args.limit`` → 传进去 0 只 → 红。
+    """
+    db = tmp_path / "x.duckdb"
+    duckdb.connect(str(db)).close()
+
+    universe = pd.DataFrame({"symbol": ["000001", "000002", "600000"]})
+    captured: dict = {}
+
+    class _Conn:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bf, "_default_db", lambda: db)
+    monkeypatch.setattr(bf, "_load_symbol_universe", lambda: universe)
+    monkeypatch.setattr(duckdb, "connect", lambda *a, **k: _Conn())
+    monkeypatch.setattr("data.database._ensure_tables", lambda con: None)
+
+    def _fake_run(con, symbols, **kw):
+        captured["symbols"] = list(symbols)
+        return {"done": len(symbols), "skipped": 0, "failed": 0,
+                "written_rows": 0, "retcode": 0}
+
+    monkeypatch.setattr(bf, "run_backfill", _fake_run)
+
+    rc = bf.main(["--all"])
+    assert rc == 0
+    assert captured["symbols"] == ["000001", "000002", "600000"], (
+        f"--all 未选中全部股票：{captured.get('symbols')}")
+
+
+def test_cli_rejects_all_combined_with_limit(capsys):
+    """``--all`` 与 ``--limit`` 同时给 → 用法错误（不静默按其中一个执行）。
+
+    证伪点：删掉互斥校验 → 本用例红（会按 limit 只跑 2 只，却让人以为跑了全量）。
+    """
+    rc = bf.main(["--all", "--limit", "2"])
+    assert rc == bf.EXIT_ENV
+    assert "不能与" in capsys.readouterr().err

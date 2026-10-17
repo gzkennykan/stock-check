@@ -320,7 +320,9 @@ def _parse_args(argv):
     )
     ap.add_argument("--symbols", default="", help="逗号分隔的股票代码（优先于 --limit）")
     ap.add_argument("--limit", type=int, default=0,
-                    help="只跑前 N 只（0=全部；试跑建议 20）")
+                    help="只跑前 N 只（试跑建议 20）；全量请用 --all")
+    ap.add_argument("--all", action="store_true",
+                    help="全量回补（股票清单中的所有股票，约 5800 只 / 2~3 小时）")
     ap.add_argument("--db", default="", help="目标库路径（默认生产库；可指向副本）")
     ap.add_argument("--sleep", type=float, default=1.0, help="每股间隔秒数（默认 1.0，不得小于 1.0）")
     ap.add_argument("--retries", type=int, default=3, help="每股最大尝试次数（默认 3，指数退避）")
@@ -352,8 +354,16 @@ def main(argv=None) -> int:
     if args.sleep < 1.0 and not args.dry_run:
         print("[err] --sleep 不得小于 1.0（东财限流防护）。", file=sys.stderr)
         return EXIT_ENV
-    if not args.symbols.strip() and args.limit <= 0:
-        print("[err] 必须给出 --symbols 或 --limit（试跑请用 --limit 20）。", file=sys.stderr)
+    if args.all and (args.symbols.strip() or args.limit > 0):
+        # 显式互斥：--all 与 --limit/--symbols 同时给会产生「到底跑几只」的歧义，
+        # 宁可报错也不要静默按其中一个执行。
+        print("[err] --all 不能与 --symbols / --limit 同时使用。", file=sys.stderr)
+        return EXIT_ENV
+    if not args.symbols.strip() and args.limit <= 0 and not args.all:
+        # 🔴 --limit 0 不等于「全量」：必须显式 --all。否则「忘了带参数」会直接
+        #    跑 2~3 小时全量（本检查就是防这个）。旧文档写的 `--limit 0` 是错的。
+        print("[err] 必须给出 --symbols / --limit N / --all"
+              "（试跑用 --limit 20；全量用 --all）。", file=sys.stderr)
         return EXIT_ENV
 
     import duckdb
@@ -372,6 +382,8 @@ def main(argv=None) -> int:
         except Exception as e:  # noqa: BLE001 - 库被独占 / 读失败 → 环境错误
             print(f"[err] 读取股票清单失败：{e}", file=sys.stderr)
             return EXIT_ENV
+        # --all 与 --limit 已互斥 ⇒ 此处 args.limit 必为 0，而 select_symbols 的
+        # 「limit=0 表示全部」正好就是 --all 的语义。
         symbols = select_symbols(universe, "", args.limit)
 
     if not symbols:
