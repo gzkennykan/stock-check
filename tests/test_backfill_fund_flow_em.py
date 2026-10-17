@@ -309,3 +309,47 @@ def test_cli_rejects_all_combined_with_limit(capsys):
     rc = bf.main(["--all", "--limit", "2"])
     assert rc == bf.EXIT_ENV
     assert "不能与" in capsys.readouterr().err
+
+
+# ───────────────────── 输出编码（M21） ─────────────────────
+
+class _FakeStream:
+    """最小 stdout 替身：记录 reconfigure 调用。"""
+
+    def __init__(self, tty: bool):
+        self._tty = tty
+        self.calls: list[dict] = []
+
+    def isatty(self) -> bool:
+        return self._tty
+
+    def reconfigure(self, **kw) -> None:
+        self.calls.append(kw)
+
+
+def test_reconfigure_stdout_keeps_console_encoding_on_tty(monkeypatch):
+    """🔴 承重用例：交互终端下**不得**强改 UTF-8。
+
+    Windows cmd 代码页 936，把 UTF-8 字节写进去会变成「鐩�鏍囧簱」乱码
+    （2026-10-17 双击 bat 实测）。证伪点：无条件 reconfigure(utf-8) → 红。
+    """
+    out, err = _FakeStream(True), _FakeStream(True)
+    monkeypatch.setattr(bf.sys, "stdout", out)
+    monkeypatch.setattr(bf.sys, "stderr", err)
+
+    bf._reconfigure_stdout()
+
+    assert out.calls == [] and err.calls == [], (
+        f"终端下强改编码（会在 GBK 控制台乱码）：{out.calls}")
+
+
+def test_reconfigure_stdout_forces_utf8_when_redirected(monkeypatch):
+    """重定向/管道（非终端）时仍强制 UTF-8，保证日志文件可读。"""
+    out, err = _FakeStream(False), _FakeStream(False)
+    monkeypatch.setattr(bf.sys, "stdout", out)
+    monkeypatch.setattr(bf.sys, "stderr", err)
+
+    bf._reconfigure_stdout()
+
+    assert out.calls and out.calls[0].get("encoding") == "utf-8"
+    assert err.calls and err.calls[0].get("encoding") == "utf-8"

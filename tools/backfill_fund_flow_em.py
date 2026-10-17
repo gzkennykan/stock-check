@@ -224,11 +224,19 @@ def _default_db() -> Path:
 
 
 def _reconfigure_stdout() -> None:
-    """把 stdout/stderr 强制为 UTF-8（本机代码页非 UTF-8，中文否则乱码）。"""
+    """输出编码对齐：**交互终端跟随控制台代码页，重定向时才强制 UTF-8**。
+
+    🔴 不能无条件改为 UTF-8：Windows ``cmd`` 默认代码页 936(GBK)，
+    把 UTF-8 字节塞进 GBK 控制台会变成「鐩�鏍囧簱」这种乱码（2026-10-17 双击
+    ``backfill_fund_flow_em.bat`` 实测）。仅在 stdout/stderr **不是终端**
+    （管道 / 重定向 / 日志捕获）时才强制 UTF-8，保证写文件可读。
+    """
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError):
+            is_tty = bool(getattr(stream, "isatty", lambda: False)())
+            if not is_tty:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
             pass
 
 

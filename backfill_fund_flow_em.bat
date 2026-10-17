@@ -19,6 +19,16 @@ if not exist "%PY%" (
     exit /b 2
 )
 
+REM 东财 push2his 需直连：清空可能存在的代理变量（有则先提示，便于你判断）
+if defined HTTP_PROXY echo [note] 检测到 HTTP_PROXY=%HTTP_PROXY%，已临时清空（东财需直连）
+if defined HTTPS_PROXY echo [note] 检测到 HTTPS_PROXY=%HTTPS_PROXY%，已临时清空（东财需直连）
+set "HTTP_PROXY="
+set "HTTPS_PROXY="
+set "ALL_PROXY="
+set "http_proxy="
+set "https_proxy="
+set "all_proxy="
+
 echo [1/5] 前置检查：数据库是否可写 ...
 "%PY%" -c "import duckdb; duckdb.connect('data_cache/stock_system.duckdb', read_only=False).close()"
 if errorlevel 1 (
