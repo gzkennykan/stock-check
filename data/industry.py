@@ -10,6 +10,21 @@ logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path(__file__).parent.parent / "data_cache"
 
+# 同花顺「即时」模式上游列名 → 业务列名。
+# 依据 akshare 1.18.64 stock_feature/stock_fund_flow.py:315-334：symbol="即时" 时
+# big_df 被显式赋 11 列名（序号|行业|行业指数|行业-涨跌幅|流入资金|流出资金|净额|
+# 公司家数|领涨股|领涨股-涨跌幅|当前价）。
+# ⚠️ 仅支持「即时」模式；3日/5日/10日/20日排行列名完全不同（含「阶段涨跌幅」，见同文件 :336-345），本函数不使用。
+_ROTATION_SRC_MAP = {
+    "行业":         "行业",
+    "行业-涨跌幅":   "涨跌幅(%)",
+    "流入资金":      "流入资金(亿)",
+    "流出资金":      "流出资金(亿)",
+    "净额":         "净额(亿)",
+    "领涨股":       "领涨股",
+    "领涨股-涨跌幅": "领涨股涨幅(%)",
+}
+
 
 def fetch_industry_list() -> list[str]:
     """获取所有行业板块名称列表（同花顺分类）— DB优先，API补充"""
@@ -30,6 +45,8 @@ def fetch_industry_list() -> list[str]:
             return sorted(df["name"].tolist())
         elif "板块名称" in df.columns:
             return sorted(df["板块名称"].tolist())
+        # 三级兜底：前两级按列名均未命中（上游把列名也换了）才退到位置取第 0 列；
+        # 可接受——该接口当前就是单列名单，第 0 列即行业名，且真缺列时上方两级先失败。
         return sorted(df.iloc[:, 0].tolist())
     except Exception as e:
         raise RuntimeError(f"获取行业列表失败: {e}")
@@ -312,31 +329,40 @@ def analyze_industry_rotation() -> pd.DataFrame | None:
     行业轮动分析：基于同花顺行业资金流向实时排名。
 
     数据来自 10jqka.com.cn 资金流向，覆盖 90 个行业。
-    列序固定（即时）：序号 | 行业 | 行业指数 | 涨跌幅 | 流入资金 | 流出资金 | 净额 | 公司家数 | 领涨股 | 领涨股涨幅 | 当前价
+    仅支持「即时」模式（ak.stock_fund_flow_industry(symbol="即时")，上游 11 列固定）；
+    按**列名**映射（见 _ROTATION_SRC_MAP），不依赖列序。
 
     返回 DataFrame，按净额（资金净流入）降序排列。
+    取数失败（网络/上游异常/空数据）返回 None；上游**缺列**抛 ValueError，响亮失败穿透调用方。
     """
     try:
         import akshare as ak
         # 直接取同花顺即时资金流向原始数据（避免 industry_spot 表列结构不一致导致位置解析错位）
         raw = ak.stock_fund_flow_industry(symbol="即时")
-        if raw is None or raw.empty:
-            return None
-
-        result = pd.DataFrame()
-        # 按固定位置取列（同花顺即时模式下列序稳定，HTML 表头标注单位为亿）
-        result["行业"] = raw.iloc[:, 1].astype(str)
-        result["涨跌幅(%)"] = pd.to_numeric(raw.iloc[:, 3], errors="coerce")
-        result["流入资金(亿)"] = pd.to_numeric(raw.iloc[:, 4], errors="coerce").round(2)
-        result["流出资金(亿)"] = pd.to_numeric(raw.iloc[:, 5], errors="coerce").round(2)
-        result["净额(亿)"] = pd.to_numeric(raw.iloc[:, 6], errors="coerce").round(2)
-        result["领涨股"] = raw.iloc[:, 8].astype(str)
-        result["领涨股涨幅(%)"] = pd.to_numeric(raw.iloc[:, 9], errors="coerce")
-
-        # 按净额降序排列
-        result = result.sort_values("净额(亿)", ascending=False)
-        result = result.reset_index(drop=True)
-        result["排名"] = range(1, len(result) + 1)
-        return result
     except Exception:
+        # 仅捕获「取数」阶段异常（网络/上游故障）→ 维持既有行为：返回 None
         return None
+
+    if raw is None or raw.empty:
+        return None
+
+    # 按列名校验 + 取列 + 重命名：刻意置于 try 之外 —— 缺列必须 raise 穿透到调用方，
+    # 绝不被吞成 None（否则上游改版只会表现为「行业轮动页面空白」）。
+    missing = [zh for zh in _ROTATION_SRC_MAP if zh not in raw.columns]
+    if missing:
+        raise ValueError(f"行业资金流上游列缺失 {missing}；实得列 {list(raw.columns)}")
+
+    result = raw[list(_ROTATION_SRC_MAP)].rename(columns=_ROTATION_SRC_MAP).copy()
+    result["行业"] = result["行业"].astype(str)
+    result["涨跌幅(%)"] = pd.to_numeric(result["涨跌幅(%)"], errors="coerce")
+    result["流入资金(亿)"] = pd.to_numeric(result["流入资金(亿)"], errors="coerce").round(2)
+    result["流出资金(亿)"] = pd.to_numeric(result["流出资金(亿)"], errors="coerce").round(2)
+    result["净额(亿)"] = pd.to_numeric(result["净额(亿)"], errors="coerce").round(2)
+    result["领涨股"] = result["领涨股"].astype(str)
+    result["领涨股涨幅(%)"] = pd.to_numeric(result["领涨股涨幅(%)"], errors="coerce")
+
+    # 按净额降序排列
+    result = result.sort_values("净额(亿)", ascending=False)
+    result = result.reset_index(drop=True)
+    result["排名"] = range(1, len(result) + 1)
+    return result

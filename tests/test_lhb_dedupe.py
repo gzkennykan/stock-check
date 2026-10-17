@@ -50,7 +50,7 @@ _DATE = "20261009"
 
 
 def _raw_jgmx_rows():
-    """构造新浪机构明细的「原始返回」（5 列，按位置索引被解析）。
+    """构造新浪机构明细的「原始返回」（5 列，按列名被解析）。
 
     含 4 个重复 code（各 2 行）+ 1 个正常 code；日期必须等于「今天」以通过当天过滤。
     """
@@ -60,7 +60,9 @@ def _raw_jgmx_rows():
         rows.append([c, f"name_{c}", today, 1.0, 2.0])
         rows.append([c, f"name_{c}", today, 999.0, 888.0])   # 同 (code,date) 的重复行
     rows.append(["600000", "name_600000", today, 3.0, 4.0])
-    return pd.DataFrame(rows, columns=["代码", "名称", "上榜日期", "机构买入", "机构卖出"])
+    # 🔴 列名必须是 akshare stock_lhb_jgmx_sina 的**真实上游列名**（M14-A 起按列名取列，
+    #    位置取列时代的假列名会让缺列检查响亮失败）。
+    return pd.DataFrame(rows, columns=["股票代码", "股票名称", "交易日期", "机构席位买入额", "机构席位卖出额"])
 
 
 def _make_daily(codes):

@@ -53,6 +53,31 @@ _LHB_DAILY_SRC_MAP = {
     "对应值": "pct_change", "成交量": "volume", "成交额": "turnover", "指标": "reason",
 }
 
+#: 上游（akshare ``stock_lhb_ggtj_sina``）个股上榜统计列名 → 本模块业务列名。
+#: **按列名取列，严禁按位置/序号**：上游列序一旦漂移，按位置会静默错列；按列名则响亮失败。
+#: akshare 1.18.64 stock_feature/stock_lhb_sina.py:115-124 显式赋值 8 列、顺序固定
+#: （另有 ``股票名称``，本模块不使用）。
+_LHB_GGTJ_SRC_MAP = {
+    "股票代码": "code",
+    "上榜次数": "onboard_days",
+    "累积购买额": "accum_buy",
+    "累积卖出额": "accum_sell",
+    "净额": "net_buy",
+    "买入席位数": "buy_seat_count",
+    "卖出席位数": "sell_seat_count",
+}
+
+#: 上游（akshare ``stock_lhb_jgmx_sina``）机构席位明细列名 → 本模块业务列名。
+#: **按列名取列，严禁按位置/序号**：上游列序一旦漂移，按位置会静默错列；按列名则响亮失败。
+#: akshare 1.18.64 stock_feature/stock_lhb_sina.py:236-246 无显式 columns 赋值，
+#: 列名继承 pd.read_html 页面表头，共 5 列（另有 ``股票名称``，本模块不使用）。
+_LHB_JGMX_SRC_MAP = {
+    "股票代码": "code",
+    "交易日期": "date",
+    "机构席位买入额": "inst_buy",
+    "机构席位卖出额": "inst_sell",
+}
+
 
 @retry(times=2, delay=1.0)
 def _fetch_lhb_daily_sina(date: str) -> pd.DataFrame:
@@ -96,7 +121,7 @@ def _fetch_lhb_daily_sina(date: str) -> pd.DataFrame:
 
 @retry(times=2, delay=1.0)
 def _fetch_lhb_ggtj_sina(symbol: str = "5") -> pd.DataFrame:
-    """封装 AKShare stock_lhb_ggtj_sina，按位置索引映射列"""
+    """封装 AKShare stock_lhb_ggtj_sina；**按列名**映射列（缺列响亮失败）。"""
     import akshare as ak
     try:
         raw = ak.stock_lhb_ggtj_sina(symbol=symbol)
@@ -106,14 +131,18 @@ def _fetch_lhb_ggtj_sina(symbol: str = "5") -> pd.DataFrame:
     if raw is None or raw.empty or raw.shape[1] < 8:
         return pd.DataFrame()
 
-    df = pd.DataFrame()
-    df["code"] = raw.iloc[:, 0].astype(str).str.strip()
-    df["onboard_days"] = pd.to_numeric(raw.iloc[:, 2], errors="coerce")
-    df["accum_buy"] = pd.to_numeric(raw.iloc[:, 3], errors="coerce")
-    df["accum_sell"] = pd.to_numeric(raw.iloc[:, 4], errors="coerce")
-    df["net_buy"] = pd.to_numeric(raw.iloc[:, 5], errors="coerce")
-    df["buy_seat_count"] = pd.to_numeric(raw.iloc[:, 6], errors="coerce")
-    df["sell_seat_count"] = pd.to_numeric(raw.iloc[:, 7], errors="coerce")
+    missing = [zh for zh in _LHB_GGTJ_SRC_MAP if zh not in raw.columns]
+    if missing:
+        # 缺列 → 响亮失败。绝不用位置索引掩盖列序/列名漂移
+        # （同族做法见 tests/test_no_positional_insert.py）。
+        raise ValueError(f"龙虎榜上游列缺失 {missing}；实得列 {list(raw.columns)}")
+
+    # 按列名（而非位置/序号）取列并重命名，再做类型归一。
+    df = raw[list(_LHB_GGTJ_SRC_MAP)].rename(columns=_LHB_GGTJ_SRC_MAP).copy()
+    df["code"] = df["code"].astype(str).str.strip()
+    for c in ("onboard_days", "accum_buy", "accum_sell", "net_buy",
+              "buy_seat_count", "sell_seat_count"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
 
     for c in df.columns:
         if c != "code":
@@ -124,7 +153,7 @@ def _fetch_lhb_ggtj_sina(symbol: str = "5") -> pd.DataFrame:
 
 @retry(times=2, delay=1.0)
 def _fetch_lhb_jgmx_sina() -> pd.DataFrame:
-    """封装 AKShare stock_lhb_jgmx_sina，按位置索引映射列"""
+    """封装 AKShare stock_lhb_jgmx_sina；**按列名**映射列（缺列响亮失败）。"""
     import akshare as ak
     try:
         raw = ak.stock_lhb_jgmx_sina()
@@ -134,11 +163,18 @@ def _fetch_lhb_jgmx_sina() -> pd.DataFrame:
     if raw is None or raw.empty or raw.shape[1] < 5:
         return pd.DataFrame()
 
-    df = pd.DataFrame()
-    df["code"] = raw.iloc[:, 0].astype(str).str.strip()
-    df["date"] = raw.iloc[:, 2].astype(str).str.strip()
-    df["inst_buy"] = pd.to_numeric(raw.iloc[:, 3], errors="coerce")
-    df["inst_sell"] = pd.to_numeric(raw.iloc[:, 4], errors="coerce")
+    missing = [zh for zh in _LHB_JGMX_SRC_MAP if zh not in raw.columns]
+    if missing:
+        # 缺列 → 响亮失败。绝不用位置索引掩盖列序/列名漂移
+        # （同族做法见 tests/test_no_positional_insert.py）。
+        raise ValueError(f"龙虎榜上游列缺失 {missing}；实得列 {list(raw.columns)}")
+
+    # 按列名（而非位置/序号）取列并重命名，再做类型归一。
+    df = raw[list(_LHB_JGMX_SRC_MAP)].rename(columns=_LHB_JGMX_SRC_MAP).copy()
+    for c in ("code", "date"):
+        df[c] = df[c].astype(str).str.strip()
+    for c in ("inst_buy", "inst_sell"):
+        df[c] = pd.to_numeric(df[c], errors="coerce")
 
     # 过滤当天
     today_match = datetime.now().strftime("%Y-%m-%d")
