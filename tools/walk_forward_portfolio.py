@@ -242,6 +242,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-amount", type=float, default=2e7)
     ap.add_argument("--include-st", action="store_true",
                     help="不剔除 ST / *ST（默认剔除）。⚠️ 口径与 CANONICAL_ALPHA 不同，仅供宇宙敏感性对照")
+    ap.add_argument("--exclude-high-vr", type=float, default=0.0, metavar="FRAC",
+                    help="按当日截面剔除量比（volume/MA20(volume)）最高的比例，"
+                         "0=关闭（默认，与改造前等价），0.20=剔除最高 20%%")
     ap.add_argument("--db", default=str(DEFAULT_DB))
     ap.add_argument("--out", default="", help="增量 JSON 路径（可选；中断后可续跑）")
     ap.add_argument("--dry-run", action="store_true",
@@ -262,6 +265,9 @@ def main(argv=None) -> int:
     if a.random_control < 0:
         print("[error] --random-control 不能为负", file=sys.stderr)
         return 2
+    if not (0.0 <= a.exclude_high_vr < 1.0):
+        print("[error] --exclude-high-vr 必须落在 [0, 1)", file=sys.stderr)
+        return 2
 
     from backtest.daily_data import load_book, load_names
     from backtest.portfolio_walkforward import (
@@ -272,7 +278,9 @@ def main(argv=None) -> int:
     )
     from backtest.walk_forward import make_windows
     from strategies.daily_pullback import PRESETS
-    from tools.portfolio_backtest import SCORERS, build_panel, run_portfolio
+    from tools.portfolio_backtest import (
+        SCORERS, build_panel, compute_vr_exclusion, run_portfolio,
+    )
 
     if a.score not in SCORERS:
         print(f"[error] 未知 --score {a.score}（可选 {list(SCORERS)}）", file=sys.stderr)
@@ -316,6 +324,15 @@ def main(argv=None) -> int:
                          dtype="datetime64[ns]")
     print(f"[panel] {len(panel)} 只 / {len(all_dates)} 交易日  耗时 {time.time() - tp0:.0f}s")
 
+    # 当日截面剔除高量比：只在开关打开时才算（frac=0 时不产生任何掩码 → 逐位等价旧行为）
+    exclude = None
+    if a.exclude_high_vr > 0:
+        te = time.time()
+        exclude = compute_vr_exclusion(panel, all_dates, frac=a.exclude_high_vr)
+        n_flag = int(sum(int(x.sum()) for x in exclude.values()))
+        print(f"[exclude] 量比最高 {a.exclude_high_vr:.0%} 剔除："
+              f"{n_flag:,} 个 (股票,日) 被标记  耗时 {time.time() - te:.1f}s")
+
     cal = [pd.Timestamp(d).date() for d in all_dates]
     windows = make_windows(cal, a.train, a.test, a.step)
     print(f"[windows] train={a.train} test={a.test} step={a.step} → 完整窗口 {len(windows)} 个")
@@ -327,10 +344,22 @@ def main(argv=None) -> int:
         if runs:
             print(f"[resume] 从 {out_path} 载入已完成 {len(runs)} 次运行，将跳过它们")
 
+    config = {
+        "top_n": a.top_n, "slots": a.slots, "init_cash": a.init_cash,
+        "max_hold": a.max_hold, "stop_loss": sl, "take_profit": tp,
+        "preset": a.preset, "score": a.score,
+        "random_control": a.random_control, "random_mode": a.random_mode,
+        "exclude_high_vr": a.exclude_high_vr,
+        "train": a.train, "test": a.test, "step": a.step,
+        "limit": a.limit, "seed": a.seed, "n_symbols": len(book),
+        "n_days": len(all_dates),
+    }
+
     def _save(extra=None):
         if out_path is None:
             return
         data = {
+            "config": config,                 # 每次增量落盘都带口径，中断后可自证
             "cal": [str(d) for d in cal],
             "windows_meta": [{"index": w["index"],
                               "test_start": str(w["test_start"]),
@@ -347,7 +376,8 @@ def main(argv=None) -> int:
         res = run_portfolio(panel, all_dates, a.top_n, a.slots, a.init_cash,
                             a.max_hold, sl, tp, randomize=randomize, seed=seed,
                             split_date=None, market_ok=None,
-                            filter_mode="hold", random_mode=a.random_mode)
+                            filter_mode="hold", random_mode=a.random_mode,
+                            exclude=exclude)
         df = res["trades"]
         runs[name] = df
         print(f"  [{name}] trades={len(df)}  笔均={_pct(_avg(df))}  "
@@ -379,7 +409,7 @@ def main(argv=None) -> int:
           f"方向 {_direction(pooled)}   真实笔数 = {pooled['n_real']}")
     print(f"  口径：top_n={a.top_n} slots={a.slots} init_cash={a.init_cash:.0f} "
           f"hold<={a.max_hold} 止损{sl} 止盈{tp} preset={a.preset} score={a.score} "
-          f"random_mode={a.random_mode}")
+          f"random_mode={a.random_mode} exclude_high_vr={a.exclude_high_vr}")
     print()
     print(format_excess_table(rows, agg))
 
@@ -388,15 +418,6 @@ def main(argv=None) -> int:
 
     if out_path is not None:
         _save({
-            "config": {
-                "top_n": a.top_n, "slots": a.slots, "init_cash": a.init_cash,
-                "max_hold": a.max_hold, "stop_loss": sl, "take_profit": tp,
-                "preset": a.preset, "score": a.score,
-                "random_control": a.random_control, "random_mode": a.random_mode,
-                "train": a.train, "test": a.test, "step": a.step,
-                "limit": a.limit, "seed": a.seed, "n_symbols": len(book),
-                "n_days": len(all_dates),
-            },
             "run_summary": {k: {"n_trades": len(df), "avg_ret": _avg(df)}
                             for k, df in runs.items()},
             "pooled": pooled,

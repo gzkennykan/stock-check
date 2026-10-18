@@ -59,7 +59,8 @@ from strategies.daily_pullback import (
 DAILY_DB = ROOT / "data_cache" / "stock_system.duckdb"
 SLIPPAGE = 0.001
 
-__all__ = ["SCORERS", "metrics", "run_portfolio", "write_artifact_meta"]
+__all__ = ["SCORERS", "build_panel", "compute_vr_exclusion", "metrics",
+           "run_portfolio", "write_artifact_meta"]
 
 
 def _expand_z(x) -> np.ndarray:
@@ -132,10 +133,79 @@ def build_panel(book: dict, params: dict, scorer) -> dict:
             "high": g["high"].to_numpy(float),
             "low": g["low"].to_numpy(float),
             "close": g["close"].to_numpy(float),
+            "volume": g["volume"].to_numpy(float),
             "score": sc,
             "sig": sig,
         }
     return panel
+
+
+def compute_vr_exclusion(panel: dict, all_dates, *, frac: float = 0.20,
+                         min_xs: int = 500) -> dict[str, np.ndarray]:
+    """按**当日截面**剔除量比最高的 ``frac`` 比例，返回逐股逐行的布尔掩码。
+
+    量比 ``vr = volume / rolling_mean(volume, 20)``，滚动窗口**含当日**（不 shift）：
+    当日成交量收盘后就已知，而调仓是**次日开盘**，所以合法、无前视 —— 用 ``shift(1)``
+    反而会丢掉最新一日的信息。
+
+    截面口径：同一天所有「有 vr」的股票一起取 ``1-frac`` 分位，``vr > 分位`` 记为 True
+    （当日剔除）。当日有效样本数 ``< min_xs`` 时不判定（全 False），避免小样本把整池砍掉。
+
+    :param panel: ``build_panel`` 的产物（需含 ``dates`` / ``volume``）。
+    :param all_dates: 全市场交易日数组（升序，``datetime64[ns]``）。
+    :param frac: 每日剔除比例；``<=0`` 表示关闭（返回全 False，与改造前等价）。
+    :param min_xs: 截面最小有效样本数，不足则当日不过滤。
+    :return: ``{symbol: bool ndarray}``，与 ``panel[symbol]["dates"]`` **逐行对齐**。
+    """
+    out = {sym: np.zeros(len(p["dates"]), dtype=bool) for sym, p in panel.items()}
+    if not frac or frac <= 0:
+        return out                            # 默认行为：一位不剔
+
+    all_dates = np.asarray(all_dates, dtype="datetime64[ns]")
+    n_days = len(all_dates)
+
+    vr_parts, day_parts = [], []
+    for p in panel.values():
+        v = np.asarray(p["volume"], dtype=float)
+        n = len(v)
+        if n == 0:
+            continue
+        m = pd.Series(v).rolling(20, min_periods=20).mean().to_numpy(float)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            vr = v / m
+        vr[~np.isfinite(vr)] = np.nan
+        vr_parts.append(vr)
+        day_parts.append(np.searchsorted(all_dates, np.asarray(p["dates"])))
+    if not vr_parts:
+        return out
+
+    flat = np.concatenate(vr_parts)
+    day = np.concatenate(day_parts).astype(np.int64)
+    keep = np.isfinite(flat) & (day >= 0) & (day < n_days)
+    rows = np.flatnonzero(keep)               # 扁平下标（= 逐段拼接后的行号）
+    day_k = day[rows]
+    vr_k = flat[rows]
+
+    order = np.argsort(day_k, kind="stable")
+    rows_s, day_s, vr_s = rows[order], day_k[order], vr_k[order]
+    starts = np.searchsorted(day_s, np.arange(n_days), side="left")
+    ends = np.searchsorted(day_s, np.arange(n_days), side="right")
+
+    flagged = np.zeros(len(flat), dtype=bool)
+    for d in range(n_days):
+        lo, hi = int(starts[d]), int(ends[d])
+        if hi - lo < max(int(min_xs), 1):     # 样本不足（含空截面）：当日不判定
+            continue
+        q = np.quantile(vr_s[lo:hi], 1.0 - frac)
+        seg = vr_s[lo:hi]
+        flagged[rows_s[lo:hi][seg > q]] = True
+
+    off = 0
+    for sym, p in panel.items():
+        n = len(p["dates"])
+        out[sym] = flagged[off:off + n]
+        off += n
+    return out
 
 
 def build_market_ok(panel: dict, all_dates, window: int = 20) -> np.ndarray:
@@ -177,7 +247,8 @@ def run_portfolio(panel: dict, all_dates, top_n: int, slots: int,
                   randomize: bool = False, seed: int = 0,
                   split_date=None, market_ok=None,
                   filter_mode: str = "hold",
-                  random_mode: str = "shuffle") -> dict:
+                  random_mode: str = "shuffle",
+                  exclude: dict[str, np.ndarray] | None = None) -> dict:
     """组合层回测。
 
     slots:      最大并发持仓数（资金被分成 slots 份，每份买一只）
@@ -188,6 +259,9 @@ def run_portfolio(panel: dict, all_dates, top_n: int, slots: int,
                 "flat"=不好时连已有仓位一起清掉
     random_mode:"shuffle"=对照只打乱信号股顺序（测打分排序有无增量）；
                 "universe"=对照改买全市场随机股（测信号本身有无 alpha）← 决定性
+    exclude:    逐股逐行布尔掩码（``compute_vr_exclusion`` 的产物）。为 True 的行
+                表示「该股当日被剔出 universe」→ **只禁止在次日新开仓**，不影响已有
+                持仓的止损/止盈/到期出场。``None`` 与改造前逐位等价。
     """
     rng = np.random.default_rng(seed)
     syms = list(panel)
@@ -261,6 +335,8 @@ def run_portfolio(panel: dict, all_dates, top_n: int, slots: int,
                 s = p["score"][j]
                 if not np.isfinite(s):
                     continue
+                if exclude is not None and exclude[sym][j]:
+                    continue                    # 当日被剔出 universe：不开新仓
                 i = p["pos"].get(d)
                 if i is None:
                     continue                    # 次日停牌，买不了
@@ -278,6 +354,8 @@ def run_portfolio(panel: dict, all_dates, top_n: int, slots: int,
                     pp = panel[sym2]
                     if pp["pos"].get(d_prev) is None or pp["pos"].get(d) is None:
                         continue
+                    if exclude is not None and exclude[sym2][pp["pos"][d_prev]]:
+                        continue                # 对照也只在【同一 universe】里抽
                     pool.append((0.0, sym2, pp["pos"][d]))
                 rng.shuffle(pool)
                 cands = pool[:n_sig]

@@ -752,6 +752,29 @@ def _fetch_profitability_data(force_refresh: bool = False) -> pd.DataFrame:
     return df
 
 
+def high_turnover_mask(df: pd.DataFrame, frac: float | None) -> pd.Series:
+    """返回「应剔除」的布尔掩码：换手率处于**当日截面**最高的 ``frac`` 比例。
+
+    依据（`docs/turnover_factor_6y_2026-10-18.md`）：6 年 1259 天全样本，最高换手组的
+    5 日超额为 **-26.5bps**（量比口径 -14.4bps），且控制规模/行业/过去 5 日收益后仍成立。
+
+    * ``frac`` 为空或 ``<= 0`` → 全 False（**默认行为不变**）。
+    * ``turnover_rate`` 缺失的股票**不剔除**（缺数据不等于高换手）。
+    * 有效样本 ``< 100`` 时不判定（避免小池子把整池砍光）。
+
+    :return: 与 ``df`` 同索引的 bool Series，True = 剔除。
+    """
+    if not frac or frac <= 0 or "turnover_rate" not in df.columns:
+        return pd.Series(False, index=df.index, dtype=bool)
+    tr = pd.to_numeric(df["turnover_rate"], errors="coerce")
+    valid = tr.dropna()
+    if len(valid) < 100:
+        return pd.Series(False, index=df.index, dtype=bool)
+    q = float(valid.quantile(1.0 - float(frac)))
+    # 严格大于分位 → 实际比例约等于 frac；NaN 保持 False（不剔除）
+    return (tr > q).fillna(False).astype(bool)
+
+
 def smart_screen(
     df: pd.DataFrame | None = None,
     *,
@@ -771,6 +794,7 @@ def smart_screen(
     mktcap_min: float | None = None,
     mktcap_max: float | None = None,
     turnover_rate_min: float | None = None,
+    exclude_high_turnover: float | None = None,
     # 资金维度
     main_capital_min: float | None = None,
     main_capital_max: float | None = None,
@@ -796,7 +820,13 @@ def smart_screen(
     """
     if df is None:
         df = get_combined_data()
-    result = df.copy()
+    # 高换手剔除：分位必须基于**输入全集**算，所以先剔、再跑其它条件
+    # （若放到最后，分位会按已筛选子集重算，含义就变了）。
+    if exclude_high_turnover:
+        _excl = high_turnover_mask(df, exclude_high_turnover)
+        result = df.loc[~_excl.to_numpy()].copy()
+    else:
+        result = df.copy()
 
     # 行情筛选
     if market == "上海":

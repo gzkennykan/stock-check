@@ -2,7 +2,8 @@
 import streamlit as st
 import pandas as pd
 from datetime import datetime
-from data.screener import get_combined_data, smart_screen, get_industry_list
+from data.screener import (get_combined_data, smart_screen, get_industry_list,
+                           high_turnover_mask)
 from data.factors import compute_trend_score, compute_ambush_score
 from data.signal_tracker import record_signals
 from ui.components import page_header
@@ -53,6 +54,20 @@ def _render_filter_mode(combined: pd.DataFrame):
             with vc3:
                 mktcap_min_s = st.number_input("总市值≥(亿)", 0.0, None, 0.0, step=1.0, key="sc_mktcap")
                 turnover_min_s = st.number_input("换手率≥(%)", 0.0, None, 0.0, step=0.1, key="sc_tr")
+
+            st.markdown("---")
+            ec1, ec2 = st.columns([1, 2])
+            with ec1:
+                exclude_high_turnover = st.checkbox(
+                    "剔除高换手 Top20%", value=False, key="sc_excl_turn",
+                    help="按全市场换手率截面排名剔除最高的 20%。依据：6 年 1259 天全样本验证，"
+                         "最高换手组 5 日超额 -26.5bps（量比口径 -14.4bps），控制规模/行业/"
+                         "过去 5 日收益后仍成立。详见 docs/turnover_factor_6y_2026-10-18.md")
+            with ec2:
+                if exclude_high_turnover:
+                    _n_excl = int(high_turnover_mask(combined, 0.20).sum())
+                    st.caption(f"已剔除 {_n_excl} 只（换手率最高 20%），"
+                               f"参与筛选 {len(combined) - _n_excl} 只")
 
         with tab_dim3:
             cc1, cc2, cc3 = st.columns(3)
@@ -112,6 +127,7 @@ def _render_filter_mode(combined: pd.DataFrame):
         pb_max=pb_max_s if pb_max_s > 0 else None,
         mktcap_min=mktcap_min_val,
         turnover_rate_min=turnover_min_s if turnover_min_s > 0 else None,
+        exclude_high_turnover=0.20 if exclude_high_turnover else None,
         main_capital_min=flow_min_val,
         net_flow_pct_min=flow_pct_min_s if flow_pct_min_s > -100 else None,
         net_flow_pct_max=flow_pct_max_s if flow_pct_max_s < 100 else None,
