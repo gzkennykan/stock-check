@@ -59,8 +59,8 @@ from strategies.daily_pullback import (
 DAILY_DB = ROOT / "data_cache" / "stock_system.duckdb"
 SLIPPAGE = 0.001
 
-__all__ = ["SCORERS", "build_panel", "compute_vr_exclusion", "metrics",
-           "run_portfolio", "write_artifact_meta"]
+__all__ = ["SCORERS", "build_panel", "compute_lhb_exclusion", "compute_vr_exclusion",
+           "metrics", "run_portfolio", "write_artifact_meta"]
 
 
 def _expand_z(x) -> np.ndarray:
@@ -205,6 +205,45 @@ def compute_vr_exclusion(panel: dict, all_dates, *, frac: float = 0.20,
         n = len(p["dates"])
         out[sym] = flagged[off:off + n]
         off += n
+    return out
+
+
+def compute_lhb_exclusion(con, panel: dict, *, days: int = 30) -> dict[str, np.ndarray]:
+    """按「近 N 个自然日内上过龙虎榜」生成逐股逐行剔除掩码。
+
+    依据 `docs/lhb_event_2026-10-19.md`：上榜后 5 日超额 **-1.37%**、20 日 **-3.80%**，
+    6/6 年全负、流动性匹配后仍有 -1.10%；重复上榜更差。
+
+    信号时点：T 日收盘后公布 ⇒ 最早 **T+1 开盘**可交易。因此把「信号日 d 落在
+    [T, T+days] 内」的行全部标记 True（对应买入日 T+1 .. T+days+1）。
+
+    :param con: duckdb 连接（只读即可）
+    :param panel: ``build_panel`` 的产物（需含 ``dates``）
+    :param days: 窗口长度（自然日）；``<=0`` 表示关闭（全 False，与改造前等价）
+    :return: ``{symbol: bool ndarray}``，与 ``panel[symbol]["dates"]`` 逐行对齐
+    """
+    out = {sym: np.zeros(len(p["dates"]), dtype=bool) for sym, p in panel.items()}
+    if days is None or days <= 0:
+        return out
+
+    lhb = con.execute("SELECT DISTINCT symbol, trade_date FROM lhb_daily").fetchdf()
+    if lhb.empty:
+        return out
+    ev = {s: np.sort(g.to_numpy()).astype("datetime64[D]")
+          for s, g in lhb.groupby("symbol")["trade_date"]}
+    win = np.timedelta64(int(days), "D")
+
+    for sym, p in panel.items():
+        e = ev.get(sym)
+        if e is None or e.size == 0:
+            continue
+        d = np.asarray(p["dates"]).astype("datetime64[D]")
+        idx = np.searchsorted(e, d, side="right") - 1     # 最近一次「<= d」的上榜日
+        has = idx >= 0
+        if not has.any():
+            continue
+        last = e[np.clip(idx, 0, None)]
+        out[sym] = has & ((d - last) <= win)
     return out
 
 

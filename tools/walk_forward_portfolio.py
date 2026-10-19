@@ -245,6 +245,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--exclude-high-vr", type=float, default=0.0, metavar="FRAC",
                     help="按当日截面剔除量比（volume/MA20(volume)）最高的比例，"
                          "0=关闭（默认，与改造前等价），0.20=剔除最高 20%%")
+    ap.add_argument("--exclude-lhb-days", type=int, default=0, metavar="N",
+                    help="剔除「近 N 个自然日内上过龙虎榜」的股票，0=关闭（默认）。"
+                         "依据 docs/lhb_event_2026-10-19.md：上榜后 5 日超额 -1.37%%、20 日 -3.80%%")
     ap.add_argument("--db", default=str(DEFAULT_DB))
     ap.add_argument("--out", default="", help="增量 JSON 路径（可选；中断后可续跑）")
     ap.add_argument("--dry-run", action="store_true",
@@ -279,7 +282,7 @@ def main(argv=None) -> int:
     from backtest.walk_forward import make_windows
     from strategies.daily_pullback import PRESETS
     from tools.portfolio_backtest import (
-        SCORERS, build_panel, compute_vr_exclusion, run_portfolio,
+        SCORERS, build_panel, compute_lhb_exclusion, compute_vr_exclusion, run_portfolio,
     )
 
     if a.score not in SCORERS:
@@ -324,7 +327,7 @@ def main(argv=None) -> int:
                          dtype="datetime64[ns]")
     print(f"[panel] {len(panel)} 只 / {len(all_dates)} 交易日  耗时 {time.time() - tp0:.0f}s")
 
-    # 当日截面剔除高量比：只在开关打开时才算（frac=0 时不产生任何掩码 → 逐位等价旧行为）
+    # 两个剔除开关可叠加：都关时 exclude=None（逐位等价旧行为）
     exclude = None
     if a.exclude_high_vr > 0:
         te = time.time()
@@ -332,6 +335,14 @@ def main(argv=None) -> int:
         n_flag = int(sum(int(x.sum()) for x in exclude.values()))
         print(f"[exclude] 量比最高 {a.exclude_high_vr:.0%} 剔除："
               f"{n_flag:,} 个 (股票,日) 被标记  耗时 {time.time() - te:.1f}s")
+    if a.exclude_lhb_days > 0:
+        te = time.time()
+        ex_lhb = compute_lhb_exclusion(con, panel, days=a.exclude_lhb_days)
+        n_lhb = int(sum(int(x.sum()) for x in ex_lhb.values()))
+        print(f"[exclude] 近 {a.exclude_lhb_days} 日上过龙虎榜 剔除："
+              f"{n_lhb:,} 个 (股票,日) 被标记  耗时 {time.time() - te:.1f}s")
+        exclude = ex_lhb if exclude is None else {
+            s: (exclude[s] | ex_lhb[s]) for s in exclude}
 
     cal = [pd.Timestamp(d).date() for d in all_dates]
     windows = make_windows(cal, a.train, a.test, a.step)
@@ -350,6 +361,7 @@ def main(argv=None) -> int:
         "preset": a.preset, "score": a.score,
         "random_control": a.random_control, "random_mode": a.random_mode,
         "exclude_high_vr": a.exclude_high_vr,
+        "exclude_lhb_days": a.exclude_lhb_days,
         "train": a.train, "test": a.test, "step": a.step,
         "limit": a.limit, "seed": a.seed, "n_symbols": len(book),
         "n_days": len(all_dates),
