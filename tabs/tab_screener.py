@@ -413,13 +413,86 @@ def _render_factor_mode():
         st.success(f"已记录 {n} 条信号，可在「信号验证」页查看 T+N 后表现")
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def _daily_picks_cached(top: int, use_lhb: bool, use_vr: bool) -> pd.DataFrame:
+    """缓存包装：清单计算要载入 6 年日线（约 1~2 分钟），不能每次 rerun 都跑。"""
+    from tools.daily_picks import build_list
+    return build_list(top=top, use_lhb=use_lhb, use_vr=use_vr, verbose=False)
+
+
+def _render_picks_mode():
+    """每日候选（P1）：与组合回测同源打分 + 四条已验证过滤。"""
+    st.subheader("📋 每日候选")
+    st.caption(
+        "口径与组合回测**同源**：前一日涨≥3% 且当日缩量回踩（`PRESETS['allowup']`），"
+        "排序用 `z(前日涨幅) − z(量比)`。已剔除：ST/退、20 日均成交额<1 亿、"
+        "量比当日分位>80%、近 30 日上过龙虎榜。"
+    )
+
+    c1, c2, c3 = st.columns([1, 1, 2])
+    with c1:
+        top = st.selectbox("数量", [10, 20, 30, 50], index=1, key="pk_top")
+    with c2:
+        use_lhb = st.checkbox("剔除龙虎榜", value=True, key="pk_lhb")
+        use_vr = st.checkbox("剔除高量比", value=True, key="pk_vr")
+    with c3:
+        st.caption("⚠️ 首次生成约需 1~2 分钟（载入 6 年日线）；结果缓存 30 分钟，"
+                   "同一交易日内重复点不会重算。")
+
+    if st.button("🚀 生成今日候选", type="primary", width="stretch", key="pk_run"):
+        with st.spinner("载入日线 + 计算信号（约 1~2 分钟）..."):
+            try:
+                st.session_state.pk_df = _daily_picks_cached(
+                    int(top), bool(use_lhb), bool(use_vr))
+            except Exception as e:                       # 库被独占/数据缺失要显式说
+                st.error(f"生成失败：{e}")
+                return
+
+    df = st.session_state.get("pk_df")
+    if df is None or len(df) == 0:
+        st.info("👆 点击「生成今日候选」（不点不会跑，避免每次刷新都等两分钟）")
+        return
+
+    show = rename_strict(df, {
+        "code": "代码", "name": "名称", "industry": "行业", "close": "收盘",
+        "ret20": "20日涨幅", "dist_ma20": "距MA20", "vr_pct": "量比分位",
+        "vol20": "20日波动", "amt20": "日均成交额(亿)", "lhb": "龙虎榜30日",
+        "score": "综合分",
+    }, where="tabs/tab_screener.py:每日候选")
+
+    show["20日涨幅"] = show["20日涨幅"] * 100
+    show["距MA20"] = show["距MA20"] * 100
+    show["量比分位"] = show["量比分位"] * 100
+    show["20日波动"] = show["20日波动"] * 100
+    show["日均成交额(亿)"] = show["日均成交额(亿)"] / 1e8
+    show["龙虎榜30日"] = show["龙虎榜30日"].map({True: "是", False: ""})
+
+    render_table(round_df(show),
+                 pct_cols=["20日涨幅", "距MA20"], color_sign=True,
+                 percent_cols=["量比分位", "20日波动"],
+                 money_cols=["日均成交额(亿)"], num_cols=["收盘", "综合分"])
+
+    st.caption("⚠️ 清单只做候选，不含仓位建议；历史上该策略单笔 alpha 仅 +0.07%，"
+               "且按窗口聚类后不显著（见 docs/）。")
+
+    st.download_button("📥 导出 CSV",
+                       data=df.to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"daily_picks_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                       mime="text/csv", key="pk_dl")
+
+
 def render():
     page_header("智能选股", "多维度筛选 + 值博率排名 — 统一选股工具",
                 asof=f"数据截止 {latest_trading_day().strftime('%Y-%m-%d')}")
 
     # 模式切换
-    mode = st.radio("模式", ["🔍 多维度筛选", "🚀 顺势榜", "🪤 埋伏榜", "📊 多因子综合"],
+    mode = st.radio("模式", ["🔍 多维度筛选", "🚀 顺势榜", "🪤 埋伏榜", "📊 多因子综合", "📋 每日候选"],
                     horizontal=True, key="sc_mode")
+
+    if "每日候选" in mode:
+        # 不依赖 sc_combined（自己从库里算），放在数据加载门禁之前
+        _render_picks_mode()
+        return
 
     if "多因子" in mode:
         _render_factor_mode()
