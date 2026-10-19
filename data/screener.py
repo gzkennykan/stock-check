@@ -752,6 +752,34 @@ def _fetch_profitability_data(force_refresh: bool = False) -> pd.DataFrame:
     return df
 
 
+def recent_lhb_symbols(days: int = 30, asof: "date | None" = None) -> set[str]:
+    """近 ``days`` 个自然日内上过龙虎榜的股票集合（黑名单）。
+
+    依据 `docs/lhb_event_2026-10-19.md`：上榜后 5 日超额 **-1.37%**、20 日 **-3.80%**，
+    6/6 年全负、流动性匹配后仍有 -1.10%。
+
+    :param days: 回看窗口（自然日）；``<=0`` 返回空集
+    :param asof: 截止日；None 取库内最新上榜日
+    """
+    from datetime import date, timedelta
+
+    from data.database import get_connection
+
+    if days is None or days <= 0:
+        return set()
+    con = get_connection()
+    if asof is None:
+        row = con.execute("SELECT MAX(trade_date) FROM lhb_daily").fetchone()
+        if not row or row[0] is None:
+            return set()
+        asof = row[0]
+    lo = asof - timedelta(days=int(days))
+    rows = con.execute(
+        "SELECT DISTINCT symbol FROM lhb_daily WHERE trade_date BETWEEN ? AND ?",
+        [lo, asof]).fetchall()
+    return {r[0] for r in rows}
+
+
 def high_turnover_mask(df: pd.DataFrame, frac: float | None) -> pd.Series:
     """返回「应剔除」的布尔掩码：换手率处于**当日截面**最高的 ``frac`` 比例。
 

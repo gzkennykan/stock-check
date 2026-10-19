@@ -82,6 +82,7 @@ from data.database import (  # noqa: E402
     settle_pending_orders,
 )
 from analysis.significance import CANONICAL_ALPHA, DECISION_MODE  # noqa: E402
+from data.screener import recent_lhb_symbols  # noqa: E402
 from strategies.daily_pullback import PRESETS, compute_features, generate_signals  # noqa: E402
 from tools.portfolio_backtest import SCORERS  # noqa: E402
 
@@ -116,7 +117,10 @@ def ranking_disclaimer() -> str:
         "⚠️ 排序仅用于截断，不代表优先级 —— 信号选股 alpha 真实但极薄"
         f"（{a['per_trade'] * 100:+.4f}%/笔，{DECISION_MODE} 对照 z={a['z']:+.2f}），"
         f"且单次来回成本 {a['round_trip_cost'] * 100:.3f}% 是其 {a['cost_multiple']} 倍；"
-        "清单内任意子集效果相当。"
+        "清单内任意子集效果相当。\n"
+        "   🔴 口径注（2026-10-19）：上面 0.312% 是**全额口径**，其中 0.2pp 是滑点，"
+        "而滑点**已扣在成交价（ret）里**，不能重复扣；按万1 佣金实际应扣**规费 0.072%**，"
+        "倍数约 **1.08×**（基本打平）。详见 docs/cost_structure_2026-10-19.md。"
     )
 
 
@@ -146,6 +150,10 @@ def main() -> int:
     ap.add_argument("--per-slot", type=float, default=0,
                     help="每仓目标金额（元），0=按 总权益/仓位上限 均分")
     ap.add_argument("--min-amount", type=float, default=2e7)
+    ap.add_argument("--keep-lhb", action="store_true",
+                    help="保留近 N 日上过龙虎榜的股票（**默认剔除**）。"
+                         "依据：上榜后 5 日超额 -1.37%%、20 日 -3.80%%（docs/lhb_event_2026-10-19.md）")
+    ap.add_argument("--lhb-days", type=int, default=30, help="龙虎榜回看窗口（自然日，默认 30）")
     ap.add_argument("--max-stale-days", type=int, default=10,
                     help="库内最新交易日距今超过该天数即拒绝出计划（默认 10，足够跨春节长假）")
     ap.add_argument("--allow-stale", action="store_true",
@@ -261,6 +269,7 @@ def main() -> int:
     held = {str(p["symbol"]) for p in keep}
     cands = []
     mkt_px = []          # 全市场在 D 日的收盘价，用于资金体检（候选只有几只，不够算分布）
+    vr_all = {}          # 全市场当日量比，用于算分位（候选太少算不出有意义的分位）
     for sym, g in book.items():
         if sym in held:
             continue
@@ -268,6 +277,10 @@ def main() -> int:
         if dts[-1] == D:
             mkt_px.append(float(g["close"].to_numpy(float)[-1]))
         f = compute_features(g, params)
+        if dts[-1] == D:
+            _vr = float(f["vol_ratio"].to_numpy(float)[-1])
+            if np.isfinite(_vr):
+                vr_all[sym] = _vr
         sig = generate_signals(g, params)
         if not sig.any():
             continue
@@ -280,6 +293,19 @@ def main() -> int:
         px = float(g["close"].to_numpy(float)[-1])
         cands.append((float(sc), sym, px))
     cands.sort(key=lambda x: -x[0])
+
+    # ── ②b 龙虎榜黑名单（默认剔除）+ 量比分位标注 ──
+    lhb_set = set() if a.keep_lhb else recent_lhb_symbols(
+        days=a.lhb_days, asof=pd.Timestamp(D).date())
+    n_lhb_cut = 0
+    if lhb_set:
+        _before = len(cands)
+        cands = [c for c in cands if c[1] not in lhb_set]
+        n_lhb_cut = _before - len(cands)
+    vr_rank = pd.Series(vr_all).rank(pct=True) if vr_all else pd.Series(dtype=float)
+    tag = f"近 {a.lhb_days} 日龙虎榜"
+    print(f"[过滤] {tag}：剔除 {n_lhb_cut} 只候选"
+          f"（{'--keep-lhb 已开启，不剔除' if a.keep_lhb else '默认剔除，--keep-lhb 可保留'}）")
 
     # ── ③ 资金与股数 ──
     mv = 0.0
@@ -326,10 +352,13 @@ def main() -> int:
             skipped_cash.append((sym, names.get(sym, ""), ref))
             continue
         budget_left -= gross + cost
+        _vrp = float(vr_rank.get(sym, np.nan)) if len(vr_rank) else np.nan
         buy_rows.append({
             "symbol": sym, "name": names.get(sym, ""), "ref_price": ref,
             "shares": shares, "amount": round(gross, 2), "cost": round(cost, 2),
             "score": round(sc, 4),
+            "vr_pct": None if not np.isfinite(_vrp) else round(_vrp * 100),
+            "lhb": "🐯" if sym in lhb_set else "",
         })
 
     # ── ④ 输出 ──

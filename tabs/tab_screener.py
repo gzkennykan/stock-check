@@ -3,7 +3,7 @@ import streamlit as st
 import pandas as pd
 from datetime import datetime
 from data.screener import (get_combined_data, smart_screen, get_industry_list,
-                           high_turnover_mask)
+                           high_turnover_mask, recent_lhb_symbols)
 from data.factors import compute_trend_score, compute_ambush_score
 from data.signal_tracker import record_signals
 from ui.components import page_header
@@ -63,11 +63,19 @@ def _render_filter_mode(combined: pd.DataFrame):
                     help="按全市场换手率截面排名剔除最高的 20%。依据：6 年 1259 天全样本验证，"
                          "最高换手组 5 日超额 -26.5bps（量比口径 -14.4bps），控制规模/行业/"
                          "过去 5 日收益后仍成立。详见 docs/turnover_factor_6y_2026-10-18.md")
+                exclude_lhb = st.checkbox(
+                    "剔除近30日龙虎榜", value=True, key="sc_excl_lhb",
+                    help="近 30 个自然日上过龙虎榜的股票默认剔除。依据：上榜后 5 日超额 -1.37%、"
+                         "20 日 -3.80%，6/6 年全负、流动性匹配后 -1.10%。"
+                         "详见 docs/lhb_event_2026-10-19.md")
             with ec2:
                 if exclude_high_turnover:
                     _n_excl = int(high_turnover_mask(combined, 0.20).sum())
                     st.caption(f"已剔除 {_n_excl} 只（换手率最高 20%），"
                                f"参与筛选 {len(combined) - _n_excl} 只")
+                if exclude_lhb:
+                    _n_lhb = len(recent_lhb_symbols(30) & set(combined["code"]))
+                    st.caption(f"龙虎榜黑名单：库内近 30 日上榜 {_n_lhb} 只（本批候选里命中数见结果下方）")
 
         with tab_dim3:
             cc1, cc2, cc3 = st.columns(3)
@@ -136,6 +144,16 @@ def _render_filter_mode(combined: pd.DataFrame):
         sort_by=sort_choice, ascending=(sort_order == "升序"),
         top_n=int(top_n) if top_n > 0 else None,
     )
+
+    # 龙虎榜标注（先标后剔：取消勾选时能直接看到哪些票是黑名单）
+    _lhb = recent_lhb_symbols(30)
+    if _lhb:
+        result = result.copy()
+        result["lhb_30d"] = result["code"].isin(_lhb)
+        _n_hit = int(result["lhb_30d"].sum())
+        if exclude_lhb:
+            result = result[~result["lhb_30d"]].copy()
+            st.caption(f"🐯 龙虎榜黑名单剔除 {_n_hit} 只（近 30 日上榜）")
 
     # 基本面后筛选
     fin_active = any([roe_min > 0, gross_min > 0, revg_min > -100,
@@ -326,7 +344,7 @@ def _render_result_table(result: pd.DataFrame):
 
     display = result.copy()
     cols_show = ["code", "name", "price", "pct_change",
-                 "pe", "pb", "market_cap", "turnover_rate",
+                 "pe", "pb", "market_cap", "turnover_rate", "lhb_30d",
                  "volume", "turnover", "main_capital",
                  "capital_inflow", "capital_outflow", "industry"]
     extra_fin = ["roe", "gross_margin", "net_margin", "revenue_yoy", "profit_yoy", "debt_ratio"]
@@ -353,6 +371,10 @@ def _render_result_table(result: pd.DataFrame):
             display[flabel] = display[fcol].apply(lambda x: f"{x:.1f}%" if pd.notna(x) else "N/A")
 
     display = format_stock_display(display, extra_rename={"pe": "PE(市盈率)", "pb": "PB(市净率)"})
+    if "lhb_30d" in display.columns:
+        # 先转成中文再落地，避免布尔列在 render_table 里显示成 True/False
+        display["龙虎榜"] = display["lhb_30d"].map(lambda v: "🐯是" if bool(v) else "")
+        display = display.drop(columns=["lhb_30d"])
     drop = ["main_capital", "capital_inflow", "capital_outflow", "总市值",
             "roe", "gross_margin", "net_margin", "revenue_yoy", "profit_yoy", "debt_ratio"]
     display = display[[c for c in display.columns if c not in drop]]
