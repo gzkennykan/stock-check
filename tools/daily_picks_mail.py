@@ -119,12 +119,12 @@ def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
     return "\n".join([
         "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222\">"
         "<p><b>每日候选 · __DATE__</b></p>"
-        f"<p>{summary}；下表前 {min(top, n_all)} 只。</p>"
+        f"<p>{summary}；下表前 {min(top, n_all)} 只。</p>",
+        review_html,
         "<table border='1' cellspacing='0' cellpadding='5' "
         "style='border-collapse:collapse;font-size:13px'>"
         "<tr style='background:#f2f3f5'><th>代码</th><th>名称</th><th>行业</th>"
         "<th>收盘</th><th>20日涨幅</th><th>量比分位</th><th>成交额(亿)</th><th>综合分</th></tr>",
-        review_html,
         *rows,
         "</table>"
         "<p style='color:#888;font-size:12px;line-height:1.6'>"

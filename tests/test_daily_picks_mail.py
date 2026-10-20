@@ -93,3 +93,9 @@ def test_review_computes_excess_and_counts():
 def test_review_empty_when_no_prev_batch():
     """没有更早的信号批次时返回空串（首次运行不能报错）。"""
     assert build_review_html(_mem_con(), asof=dt.date(2026, 10, 19)) == ""
+
+
+def test_review_block_must_be_before_table():
+    """review 区块必须在 <table> 之前 —— 插进表内会产生非法 HTML（2026-10-20 实测过）。"""
+    html = build_html(_df(), review_html="<div id='rev'>R</div>")
+    assert html.index("<div id='rev'>") < html.index("<table"), "review 区块被插进了表格内部"
