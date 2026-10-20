@@ -78,9 +78,13 @@ REM ============================================================
 REM ---- Pick a Python that actually has duckdb ----
 REM 本机 PATH 上的 python 是托管版 3.13.12，没有 duckdb，直接调用会失败。
 REM 所以先探测，探测失败再回退到已知可用的 3.12 全路径。
-set "PY="
-python -c "import duckdb" >nul 2>&1 && set "PY=python"
-if not defined PY set "PY=C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe"
+REM 确定性优先：已知可用解释器（有 duckdb 1.5.4）放在最前。
+REM 原逻辑先探 PATH 的 python —— 但 PATH 在 shell 与计划任务里不一致，
+REM 可能选到没有 duckdb 的托管 3.13（2026-10-20 18:00 即在等锁时崩于 GIL fatal）。
+set "PY=C:\Users\Administrator\AppData\Local\Programs\Python\Python312\python.exe"
+if not exist "%PY%" set "PY="
+if not defined PY python -c "import duckdb" >nul 2>&1 && set "PY=python"
+if not defined PY set "PY=python"
 
 echo [interpreter] %PY%
 echo.
