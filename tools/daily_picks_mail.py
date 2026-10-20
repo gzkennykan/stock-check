@@ -27,7 +27,77 @@ DATA = ROOT / "data_cache"
 UP, DOWN = "#E4393F", "#2E9E44"
 
 
-def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "") -> str:
+def build_review_html(con, asof=None) -> str:
+    """渲染「上一批清单表现」区块。
+
+    取 ``signal_records`` 中 ``source='daily_picks'`` 最近一批（signal_date < asof），
+    用 ``daily_kline`` 的收盘价算等权收益，并与**全市场等权**同期收益对比。
+
+    :param con: duckdb 连接（只读即可）
+    :param asof: 截止交易日；None 取库内最新交易日
+    :return: HTML 片段；无上一批数据时返回空串
+    """
+    if asof is None:
+        row = con.execute("SELECT MAX(trade_date) FROM daily_kline").fetchone()
+        if not row or row[0] is None:
+            return ""
+        asof = row[0]
+
+    prev = con.execute("""
+        SELECT MAX(signal_date) FROM signal_records
+        WHERE source = 'daily_picks' AND signal_date < CAST(? AS DATE)
+    """, [asof]).fetchone()
+    if not prev or prev[0] is None:
+        return ""
+    sig_date = prev[0]
+
+    batch = con.execute("""
+        SELECT r.symbol, COALESCE(s.name, '') AS name, r.signal_price,
+               k.close AS close
+        FROM signal_records r
+        JOIN daily_kline k ON k.symbol = r.symbol AND k.trade_date = CAST(? AS DATE)
+        LEFT JOIN stock_info s ON s.symbol = r.symbol
+        WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
+    """, [asof, sig_date]).fetchdf()
+    if batch.empty:
+        return ""
+
+    batch["ret"] = batch["close"] / batch["signal_price"] - 1.0
+    mkt = con.execute("""
+        SELECT AVG(k.close / p.close - 1) AS mkt
+        FROM daily_kline k
+        JOIN daily_kline p ON p.symbol = k.symbol AND p.trade_date = CAST(? AS DATE)
+        WHERE k.trade_date = CAST(? AS DATE) AND p.close > 0
+    """, [sig_date, asof]).fetchone()
+    mkt_ret = float(mkt[0]) if mkt and mkt[0] is not None else float("nan")
+
+    avg = float(batch["ret"].mean())
+    excess = avg - mkt_ret if mkt_ret == mkt_ret else float("nan")
+    wins = int((batch["ret"] > 0).sum())
+    n = len(batch)
+    best = batch.loc[batch["ret"].idxmax()]
+    worst = batch.loc[batch["ret"].idxmin()]
+
+    def pct(v):
+        return "-" if v != v else f"{v * 100:+.2f}%"
+
+    col = UP if excess >= 0 else DOWN
+    return (
+        "<div style='margin:10px 0 16px;padding:10px 12px;background:#f7f8fa;"
+        "border-left:3px solid #4a6fa5;font-size:13px;line-height:1.7'>"
+        f"<b>上一批表现</b>（{sig_date} 信号 → {asof} 收盘，{n} 只）<br>"
+        f"等权 <b>{pct(avg)}</b> vs 全市场 {pct(mkt_ret)} ⇒ "
+        f"超额 <b><font color='{col}'>{pct(excess)}</font></b>；"
+        f"上涨 {wins}/{n}；"
+        f"最好 {best['name']} <font color='{UP}'>{pct(best['ret'])}</font>，"
+        f"最差 {worst['name']} <font color='{DOWN}'>{pct(worst['ret'])}</font>"
+        "<br><span style='color:#999;font-size:12px'>"
+        "（T+1 单日表现，噪声极大，仅供感受，勿据此判断策略好坏）</span>"
+        "</div>")
+
+
+def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
+               review_html: str = "") -> str:
     """把候选表渲染成 HTML 片段。df 需含 code/name/industry/close/ret20/vr_pct/amt20/score。"""
     n_all = len(df)
     head_rows = df.head(top)
@@ -54,6 +124,7 @@ def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "") -> str:
         "style='border-collapse:collapse;font-size:13px'>"
         "<tr style='background:#f2f3f5'><th>代码</th><th>名称</th><th>行业</th>"
         "<th>收盘</th><th>20日涨幅</th><th>量比分位</th><th>成交额(亿)</th><th>综合分</th></tr>",
+        review_html,
         *rows,
         "</table>"
         "<p style='color:#888;font-size:12px;line-height:1.6'>"
@@ -71,6 +142,8 @@ def main(argv=None) -> int:
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--funnel", default="", help="漏斗文字（可选，如 69→48→40→33）")
     ap.add_argument("--date", default="", help="日期字符串，默认取 CSV 文件名中的 8 位")
+    ap.add_argument("--review", action="store_true",
+                    help="附带「上一批清单表现」区块（需读库；无上一批时静默跳过）")
     a = ap.parse_args(argv)
 
     csv_path = Path(a.csv)
@@ -88,7 +161,20 @@ def main(argv=None) -> int:
     date_str = a.date or (csv_path.stem[-8:] if len(csv_path.stem) >= 8 else "")
     if len(date_str) == 8:
         date_str = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"
-    html = build_html(df, top=a.top, funnel=a.funnel).replace("__DATE__", date_str)
+
+    review_html = ""
+    if a.review:
+        try:
+            import duckdb
+            con = duckdb.connect(str(DATA / "stock_system.duckdb"), read_only=True)
+            review_html = build_review_html(con)
+            con.close()
+            print(f"REVIEW={'ok' if review_html else 'none'}")
+        except Exception as e:                      # 库被占用 / 无上一批 → 不影响主流程
+            print(f"REVIEW=skipped ({type(e).__name__}: {e})", file=sys.stderr)
+
+    html = build_html(df, top=a.top, funnel=a.funnel,
+                      review_html=review_html).replace("__DATE__", date_str)
 
     out = DATA / f"daily_picks_{date_str.replace('-', '')}.html"
     out.write_text(html, encoding="utf-8")
