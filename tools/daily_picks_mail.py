@@ -92,7 +92,7 @@ def build_review_html(con, asof=None) -> str:
         f"最好 {best['name']} <font color='{UP}'>{pct(best['ret'])}</font>，"
         f"最差 {worst['name']} <font color='{DOWN}'>{pct(worst['ret'])}</font>"
         "<br><span style='color:#999;font-size:12px'>"
-        "（T+1 单日表现，噪声极大，仅供感受，勿据此判断策略好坏）</span>"
+        "（区间表现，噪声极大，仅供感受，勿据此判断策略好坏）</span>"
         "</div>")
 
 
@@ -142,6 +142,8 @@ def main(argv=None) -> int:
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--funnel", default="", help="漏斗文字（可选，如 69→48→40→33）")
     ap.add_argument("--date", default="", help="日期字符串，默认取 CSV 文件名中的 8 位")
+    ap.add_argument("--total", type=int, default=0,
+                    help="候选总数（用于邮件标题；0=用 CSV 行数）")
     ap.add_argument("--review", action="store_true",
                     help="附带「上一批清单表现」区块（需读库；无上一批时静默跳过）")
     a = ap.parse_args(argv)
@@ -179,7 +181,7 @@ def main(argv=None) -> int:
     out = DATA / f"daily_picks_{date_str.replace('-', '')}.html"
     out.write_text(html, encoding="utf-8")
 
-    print(f"SUBJECT=【候选】{date_str} 每日候选 {len(df)} 只（前 {min(a.top, len(df))}）")
+    print(f"SUBJECT=【候选】{date_str} 每日候选 {a.total or len(df)} 只（前 {min(a.top, len(df))}）")
     print(f"HTML_PATH={out}")
     print(f"ROWS={min(a.top, len(df))}")
     print(f"BYTES={len(html.encode('utf-8'))}")
