@@ -194,3 +194,79 @@ sys.exit(cli.main(["--db", r"{db}", "--sample", "5"]))
                        encoding="utf-8", errors="replace")
     assert p.returncode == 2, f"stdout={p.stdout}\nstderr={p.stderr}"
     assert "不一致" in p.stdout, p.stdout
+
+
+# ── 自愈逻辑（plan_secondary_rebuild）────────────────────────────────
+# 背景：2026-10-20/21/22 连续三次因二级 ART 索引局部损坏，(0.5) 步 hard-fail
+# 导致整条同步链跳过。自愈只允许动**二级**索引，主键一律留给人工。
+
+
+def test_plan_picks_only_matching_secondary_index():
+    """mismatch 命中 (t, col) → 只返回覆盖该列的那个二级索引。"""
+    from tools.check_db_integrity import plan_secondary_rebuild
+
+    mismatches = [{"table": "fund_flow_daily", "column": "symbol",
+                   "value": "000333", "eq": 30, "truth": 31}]
+    rows = [
+        ("idx_ff_date", "fund_flow_daily",
+         "CREATE INDEX idx_ff_date ON fund_flow_daily(trade_date);"),
+        ("idx_ff_symbol", "fund_flow_daily",
+         "CREATE INDEX idx_ff_symbol ON fund_flow_daily(symbol);"),
+        ("idx_other", "other_table",
+         "CREATE INDEX idx_other ON other_table(symbol);"),
+    ]
+    to_rebuild, skipped = plan_secondary_rebuild(mismatches, rows)
+    assert [x["name"] for x in to_rebuild] == ["idx_ff_symbol"]
+    assert skipped == []
+    assert to_rebuild[0]["sql"].startswith("CREATE INDEX")
+
+
+def test_plan_never_rebuilds_primary():
+    """🔴 主键索引即使覆盖了出问题的列，也必须只进 skipped_primary。"""
+    from tools.check_db_integrity import plan_secondary_rebuild
+
+    mismatches = [{"table": "daily_kline", "column": "trade_date", "eq": 1, "truth": 2}]
+    rows = [("daily_kline_symbol_trade_date_pkey", "daily_kline",
+             "CREATE UNIQUE INDEX daily_kline_symbol_trade_date_pkey "
+             "ON daily_kline(symbol, trade_date);")]
+    to_rebuild, skipped = plan_secondary_rebuild(mismatches, rows)
+    assert to_rebuild == []
+    assert skipped == ["daily_kline_symbol_trade_date_pkey"]
+
+
+def test_plan_noop_when_no_mismatch_or_unrelated():
+    """无 mismatch / 列不相关 → 不动任何索引（避免无谓的重建风暴）。"""
+    from tools.check_db_integrity import plan_secondary_rebuild
+
+    rows = [("idx_ff_symbol", "fund_flow_daily",
+             "CREATE INDEX idx_ff_symbol ON fund_flow_daily(symbol);")]
+    assert plan_secondary_rebuild([], rows) == ([], [])
+    assert plan_secondary_rebuild(
+        [{"table": "lhb_daily", "column": "trade_date"}], rows) == ([], [])
+
+
+def test_rebuild_secondary_indexes_actually_drops_and_recreates(tmp_path):
+    """集成：在临时库上真的 DROP + CREATE，且数据仍可查（不能只测纯函数）。"""
+    from tools.check_db_integrity import rebuild_secondary_indexes
+
+    db = tmp_path / "t.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE t (symbol VARCHAR, v INTEGER)")
+    con.executemany("INSERT INTO t VALUES (?,?)",
+                    [("a", 1), ("a", 2), ("b", 3)])
+    con.execute("CREATE INDEX idx_t_symbol ON t(symbol)")
+    con.close()
+
+    res = rebuild_secondary_indexes(db, [{"table": "t", "column": "symbol"}])
+    assert res["rebuilt"] == ["idx_t_symbol"], res
+    assert res["errors"] == []
+
+    con = duckdb.connect(str(db), read_only=True)
+    try:
+        # 索引存在且等值查仍返回正确行数（重建没把数据弄坏）
+        assert con.execute(
+            "SELECT count(*) FROM duckdb_indexes() WHERE index_name='idx_t_symbol'"
+        ).fetchone()[0] == 1
+        assert con.execute("SELECT count(*) FROM t WHERE symbol='a'").fetchone()[0] == 2
+    finally:
+        con.close()

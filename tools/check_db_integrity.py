@@ -380,6 +380,103 @@ def _as_column_list(colnames) -> list[str]:
     return [c for c in (_unquote_ident(x) for x in s.split(",")) if c]
 
 
+def plan_secondary_rebuild(mismatches, index_rows,
+                           primary_names=None) -> tuple[list[dict], list[str]]:
+    """纯函数：从「一致性 mismatch」与「索引清单」算出该重建哪些**二级**索引。
+
+    🔴 **主键索引永不自动重建**：主键不一致通常意味着数据本身损坏（重复/丢失行），
+    重建索引只会掩盖问题。这里显式把它们挑出来放进 ``skipped_primary``，
+    交给人工处置。
+
+    判定「是主键」有三道闸（任一命中即跳过）：
+      1. 名字出现在 ``primary_names``（取自 ``duckdb_constraints()``，最可靠）；
+      2. SQL 里含 ``PRIMARY``；
+      3. 名字以 ``_pkey`` 结尾（DuckDB 自动生成主键索引的命名约定）。
+
+    :param mismatches: :func:`probe_all_indexes` 的 ``mismatches``，
+        每项至少含 ``table`` / ``column``。
+    :param index_rows: ``[(index_name, table_name, sql), ...]``
+        （取自 ``duckdb_indexes()``；该目录表本身不含主键）。
+    :param primary_names: 主键约束名集合（可选，建议由调用方从
+        ``duckdb_constraints()`` 取）。
+    :return: ``(to_rebuild, skipped_primary)``
+        * ``to_rebuild``: ``[{"name","table","sql"}]``，按入参顺序去重；
+        * ``skipped_primary``: 命中了 mismatch 但被判定为主键的索引名。
+
+    **证伪力**：若有人删掉主键三道闸，
+    ``tests/test_index_integrity.py::test_plan_never_rebuilds_primary`` 立刻变红。
+    """
+    bad = {(m.get("table"), m.get("column")) for m in (mismatches or [])}
+    if not bad:
+        return [], []
+
+    pk = {str(n) for n in (primary_names or [])}
+    to_rebuild: list[dict] = []
+    skipped_primary: list[str] = []
+    seen: set[str] = set()
+    for row in (index_rows or []):
+        try:
+            name, table, sql = row[0], row[1], row[2]
+        except (TypeError, IndexError):
+            continue
+        if not sql or not name:
+            continue
+        cols = _parse_index_columns(sql, None)
+        if not cols:
+            continue                      # 解析不出列名 → 不敢动，留人工
+        if not any((table, c) in bad for c in cols):
+            continue
+        n = str(name)
+        is_pk = (n in pk
+                 or "PRIMARY" in str(sql).upper()
+                 or n.endswith("_pkey"))
+        if is_pk:
+            skipped_primary.append(n)
+            continue
+        if n in seen:
+            continue
+        seen.add(n)
+        to_rebuild.append({"name": n, "table": str(table), "sql": str(sql)})
+    return to_rebuild, skipped_primary
+
+
+def rebuild_secondary_indexes(db_path, mismatches) -> dict:
+    """按 :func:`plan_secondary_rebuild` 的结果 DROP + CREATE 二级索引并 CHECKPOINT。
+
+    :param db_path: 库文件路径（需要**可写**打开；被应用独占时会抛异常）。
+    :param mismatches: 同 :func:`plan_secondary_rebuild`。
+    :return: ``{"rebuilt": [name...], "skipped_primary": [...], "errors": [...]}``
+    """
+    import duckdb
+
+    out = {"rebuilt": [], "skipped_primary": [], "errors": []}
+    con = duckdb.connect(str(db_path), read_only=False)
+    try:
+        rows = con.execute(
+            "SELECT index_name, table_name, sql FROM duckdb_indexes()").fetchall()
+        try:
+            pk_names = [r[0] for r in con.execute(
+                "SELECT constraint_name FROM duckdb_constraints() "
+                "WHERE constraint_type = 'PRIMARY KEY'").fetchall()]
+        except Exception:                 # noqa: BLE001 - 目录表不可用则退化为空
+            pk_names = []
+        to_rebuild, skipped = plan_secondary_rebuild(mismatches, rows, pk_names)
+        out["skipped_primary"] = skipped
+        for item in to_rebuild:
+            name = item["name"]
+            try:
+                con.execute(f"DROP INDEX IF EXISTS {_quote_ident(name)}")
+                con.execute(item["sql"])
+                out["rebuilt"].append(name)
+            except Exception as exc:      # noqa: BLE001 - 单条索引失败不影响其余
+                out["errors"].append(f"{name}: {exc}")
+        if out["rebuilt"]:
+            con.execute("CHECKPOINT")
+    finally:
+        con.close()
+    return out
+
+
 def list_index_targets(conn) -> list[dict]:
     """枚举全库所有 ART 索引目标：次要索引 + 主键，跳过 0 行表。
 
@@ -865,6 +962,9 @@ def main(argv=None) -> int:
                     help="关闭全库索引一致性探针（不再因次要索引不一致返回 4）")
     ap.add_argument("--index-sample", type=int, default=30,
                     help="全库索引探针每列频次采样条数（默认 30）")
+    ap.add_argument("--fix-secondary", action="store_true",
+                    help="索引探针发现**二级索引**不一致时，自动 DROP+CREATE 重建并复探；"
+                         "**主键索引不自动重建**（真损坏须人工）。默认关闭。")
     ap.add_argument("--write-probe", dest="write_probe", action="store_true",
                     default=False,
                     help="开启写侧索引探针：在**库副本**上跑幂等 UPDATE，抓"
@@ -922,6 +1022,37 @@ def main(argv=None) -> int:
                         index_result = None
             finally:
                 conn.close()
+
+    # 1b) 可选自愈：**只**重建二级索引（主键不自动修）。
+    #     动机：2026-10-20 / 10-21 / 10-22 连续三次因二级 ART 索引局部损坏，
+    #     (0.5) 步 hard-fail → 整条同步链跳过 → 当日无数据入库 → 邮件不发。
+    #     这里把「整链停摆」降级为「重建一条索引后继续」；主键不一致仍然 fail。
+    if (args.fix_secondary and index_result is not None
+            and not index_result.get("ok")):
+        fix = rebuild_secondary_indexes(
+            db_path, index_result.get("mismatches") or [])
+        if not args.json:
+            if fix["rebuilt"]:
+                print(f"[fix] 已重建二级索引 {len(fix['rebuilt'])} 个: "
+                      f"{', '.join(fix['rebuilt'])}")
+            if fix["skipped_primary"]:
+                print("[fix] 主键索引不自动重建（需人工复核）: "
+                      f"{', '.join(fix['skipped_primary'])}")
+            for e in fix["errors"][:5]:
+                print(f"[fix] 重建失败: {e}")
+        if fix["rebuilt"]:
+            conn2, err2 = _connect_readonly(db_path)
+            if conn2 is not None:
+                try:
+                    index_result = probe_all_indexes(
+                        conn2, sample_size=args.index_sample)
+                    if not args.json and index_result.get("ok"):
+                        print("[fix] 复探通过：索引与数据已一致")
+                finally:
+                    conn2.close()
+            else:
+                if not args.json:
+                    _print_index_unavailable(err2)
 
     # 2) 写侧索引探针（可选，默认关闭）。
     #    🔴 **必须放在 check_index_integrity 之前**：后者经 get_connection() 缓存

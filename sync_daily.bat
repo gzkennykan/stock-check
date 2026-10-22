@@ -109,7 +109,7 @@ REM     三次），并把库停在「原始价已更新、复权价没更新」的不一致状态。
 REM     位置：接在 (0) preflight 之后、(1) 任何写入之前 —— 坏库宁可不写、先修。
 REM     退出码：2 体检失败 / 4 索引与数据不一致 / 3 死块超阈，均 >=1 → 由下行拦下。
 set "STEP=(0.5) db_integrity"
-%PY% tools\check_db_integrity.py --no-bloat-alert 2>&1
+%PY% tools\check_db_integrity.py --no-bloat-alert --fix-secondary 2>&1
 if errorlevel 1 goto :SYNC_FAIL
 
 REM (1) 券商客户端增量同步（秒级，离线，只追加新交易日）
