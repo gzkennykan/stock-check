@@ -14,6 +14,14 @@
     python -m tools.daily_picks                 # 默认 10 只
     python -m tools.daily_picks --top 20 --no-lhb
     python -m tools.daily_picks --date 2026-10-16 --csv out.csv
+    python -m tools.daily_picks --record        # 同时写入 signal_records（source=daily_picks）
+
+``--record`` 的由来（闭环缺口的补丁）
+------------------------------------
+在此之前**没有任何代码**把每日候选写进 ``signal_records`` ——
+10-19/20/21/22 四批全是历次会话手工补录的。于是「上一批表现」每天都缺数据：
+那封 19:00 邮件的 review 区块只能回退到更早的批次，口径越漂越远。
+``--record`` 把这步固化进工具本身，让邮件自动化顺手完成落库。
 """
 from __future__ import annotations
 
@@ -24,8 +32,9 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-from data.database import get_connection
 from backtest.daily_data import load_book, load_names
+from data.database import get_connection
+from data.signal_tracker import record_signals
 from strategies.daily_pullback import PRESETS
 from tools.portfolio_backtest import SCORERS, build_panel
 
@@ -130,6 +139,7 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         })
     df = pd.DataFrame(rows)
     if df.empty:
+        df.attrs["signal_date"] = str(last_date)
         return df
 
     # 漏斗（便于看每层剔掉多少）
@@ -149,7 +159,101 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         print(f"[funnel] 信号 {n0} → 去ST {n1} → 成交额≥{min_amount/1e8:.1f}亿 {n2}"
               f" → 量比分位≤{VR_MAX_PCT:.0%} {n3} → 去龙虎榜 {n4}")
 
-    return df.sort_values("score", ascending=False).head(top).reset_index(drop=True)
+    out = df.sort_values("score", ascending=False).head(top).reset_index(drop=True)
+    # 把「这份清单对应哪个信号日」带出去：--record 要用它当 signal_date，
+    # 免得调用方再猜一次（猜错会把候选记到错误的交易日上）。
+    out.attrs["signal_date"] = str(last_date)
+    return out
+
+
+def _build_record_frame(df: pd.DataFrame, close_map: dict) -> pd.DataFrame:
+    """把候选清单转成 signal_records 需要的 [code, name, price, score]。
+
+    price **只取** ``close_map``（= signal_date 当日 ``daily_kline.close``），
+    不用 df 自带的 ``close``：前者是落库口径的权威值，后者来自 panel 内存副本，
+    两者一旦分叉（如 refresh_qfq 中途改价）会让事后校验的基准价与 K 线不一致。
+    当日无收盘价（停牌等）的标的直接丢弃 —— signal_price 不能为空，
+    否则前向收益无定义。
+    """
+    rows = []
+    for _, r in df.iterrows():
+        code = str(r["code"]).strip().zfill(6)
+        price = close_map.get(code)
+        if price is None or (isinstance(price, float) and pd.isna(price)):
+            continue
+        rows.append({
+            "code": code,
+            "name": str(r["name"]) if pd.notna(r["name"]) else "",
+            "price": float(price),
+            "score": float(r["score"]) if pd.notna(r["score"]) else None,
+        })
+    return pd.DataFrame(rows, columns=["code", "name", "price", "score"])
+
+
+def record_picks(df: pd.DataFrame, signal_date: str,
+                 source: str = "daily_picks") -> int:
+    """把当日候选写入 ``signal_records``，返回写入行数。
+
+    完整替换语义，但顺序是**先插后删**（不是先删后插）：
+      1. 写入/覆盖本次清单；
+      2. 再删掉同 ``(signal_date, source)`` 里**不在本次清单中**的残留行。
+    这样中间任何一步失败都不会先丢掉当天已有记录（先删后插会有个"空窗"）。
+    主键 ``(signal_date, symbol, source)`` + INSERT OR REPLACE 只防「同一条重复」，
+    不会删除被挤出清单的旧成员（与 record_daily_signals 同一个教训）。
+
+    只动 ``source='daily_picks'``，不碰 ``factor_top`` / ``factor_bottom``
+    或 UI 写入的其它来源。
+    """
+    if df is None or df.empty:
+        print(f"[record] skipped: 0 candidates on {signal_date}")
+        return 0
+
+    codes = [str(c).strip().zfill(6) for c in df["code"]]
+    ph = ",".join(["?"] * len(codes))
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            f"SELECT symbol, close FROM daily_kline "
+            f"WHERE trade_date = CAST(? AS DATE) AND symbol IN ({ph})",
+            [str(signal_date), *codes]).fetchall()
+    finally:
+        conn.close()
+    close_map = {str(s).strip(): float(c) for s, c in rows}
+
+    rec = _build_record_frame(df, close_map)
+    if rec.empty:
+        print(f"[record] skipped: no daily_kline close on {signal_date}")
+        return 0
+
+    kept = [str(c) for c in rec["code"]]
+    inserted = record_signals(rec, source=source, signal_date=str(signal_date),
+                              price_col="price", name_col="name",
+                              score_col="score", symbol_col="code")
+
+    ph2 = ",".join(["?"] * len(kept))
+    conn = get_connection()
+    try:
+        evicted = conn.execute(
+            f"SELECT COUNT(*) FROM signal_records "
+            f"WHERE signal_date = CAST(? AS DATE) AND source = ? "
+            f"AND symbol NOT IN ({ph2})",
+            [str(signal_date), source, *kept]).fetchone()[0]
+        if evicted:
+            conn.execute(
+                f"DELETE FROM signal_records "
+                f"WHERE signal_date = CAST(? AS DATE) AND source = ? "
+                f"AND symbol NOT IN ({ph2})",
+                [str(signal_date), source, *kept])
+        total = conn.execute(
+            "SELECT COUNT(*) FROM signal_records "
+            "WHERE signal_date = CAST(? AS DATE) AND source = ?",
+            [str(signal_date), source]).fetchone()[0]
+    finally:
+        conn.close()
+
+    print(f"[record] date={signal_date} source={source} candidates={len(df)} "
+          f"inserted={inserted} evicted={evicted} total={total}")
+    return inserted
 
 
 def _fmt(df: pd.DataFrame) -> str:
@@ -175,6 +279,8 @@ def main(argv=None) -> int:
     ap.add_argument("--min-amount", type=float, default=MIN_AMOUNT)
     ap.add_argument("--date", default="", help="指定日期 YYYY-MM-DD（默认最新）")
     ap.add_argument("--csv", default="", help="导出 CSV 路径")
+    ap.add_argument("--record", action="store_true",
+                    help="写入 signal_records（source=daily_picks），供事后验证")
     a = ap.parse_args(argv)
 
     asof = date.fromisoformat(a.date) if a.date else None
@@ -182,12 +288,20 @@ def main(argv=None) -> int:
                     min_amount=a.min_amount, asof=asof)
     if df.empty:
         print("当日无符合条件的候选")
+        if a.record:
+            print(f"[record] skipped: 0 candidates on {df.attrs.get('signal_date')}")
         return 0
     print()
     print(_fmt(df))
     if a.csv:
         df.to_csv(a.csv, index=False, encoding="utf-8-sig")
         print(f"\nCSV → {a.csv}")
+    if a.record:
+        signal_date = df.attrs.get("signal_date")
+        if not signal_date:
+            print("[record] ERROR: signal_date missing（build_list 未带回日期）")
+            return 2
+        record_picks(df, signal_date)
     return 0
 
 
