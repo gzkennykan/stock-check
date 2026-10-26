@@ -102,6 +102,18 @@ set "STEP=(0) preflight_db"
 %PY% tools\preflight_db.py 2>&1
 if errorlevel 1 goto :SYNC_FAIL
 
+REM (0.2) 上游 .day 新鲜度：确认通达信已下载到今日，再动数据库
+REM     背景（2026-10-23 实例）：计划任务 18:00 启动，用户 18:02 才下载完盘后数据，
+REM     data.sync 边下边读，当日最终只入库 1,058 行（正常约 5,219），
+REM     链尾却仍是 [exit code] 0 ---- 静默的半包数据，比直接报错危险得多。
+REM     判据：指数 .day（sh000001/sz399001/sz399006）末根 bar 不早于今日，取最小值。
+REM     用指数不用个股：指数每交易日必有 bar，个股会停牌/退市，用个股必误报。
+REM     行为：有界等待 600s（每 30s 重试）；仍陈旧则退出码 4 拦下整条链，
+REM     宁可不写，也不写不完整的一天。周末/未收盘/非交易日自动跳过（退出码 0）。
+set "STEP=(0.2) tdx_freshness"
+%PY% tools\check_tdx_freshness.py 2>&1
+if errorlevel 1 goto :SYNC_FAIL
+
 REM (0.5) 库完整性自检：等值查 vs 范围查 + 主键索引一致性（只读，不写库）
 REM     为什么放最前：库内部索引损坏（ART 索引项 / zone-map 与真实数据不一致）时，
 REM     refresh_qfq 会在第 (3) 步 INSERT OR REPLACE 撞主键崩（实测 2026-09-26/27/30
