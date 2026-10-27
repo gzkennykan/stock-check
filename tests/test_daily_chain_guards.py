@@ -57,7 +57,10 @@ _STEP_SIGNATURES = (
     "tools\\check_db_integrity.py",
     "-m data.sync --source tdx",
     "tools\\build_index_daily.py",
-    "-m data.sync --source akshare",
+    # (2) akshare 补数：2026-10-27 起改为经 run_akshare_step.py 包装。
+    # 包装器内部仍返回非零（当日行情不完整时不放行），故 fail-fast 语义不变；
+    # 「当日已完整则容忍 akshare 崩溃」这条条件降级由包装器自己负责，见其 docstring。
+    "tools\\run_akshare_step.py",
     "tools\\refresh_qfq.py",
     "tools\\sync_fund_flow_snapshot.py",
     "tools\\record_daily_signals.py",
@@ -285,10 +288,10 @@ def test_index_daily_step_exists_after_tdx_and_before_akshare():
         "(1.5) 步未登记进 _STEP_SIGNATURES，守卫不承重"
     assert check_sync_daily_text(text) == []
 
-    # 顺序：tdx < index < akshare
+    # 顺序：tdx < index < akshare（akshare 步已由包装器承载）
     i_tdx = text.index("-m data.sync --source tdx")
     i_idx = text.index(INDEX_DAILY_SIG)
-    i_ak = text.index("-m data.sync --source akshare")
+    i_ak = text.index("tools\\run_akshare_step.py")
     assert i_tdx < i_idx < i_ak, \
         f"指数日线步顺序错：tdx={i_tdx} index={i_idx} akshare={i_ak}"
 

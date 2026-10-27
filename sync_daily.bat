@@ -144,8 +144,13 @@ if errorlevel 1 goto :SYNC_FAIL
 
 REM (2) 券商端没有新数据时，用 AKShare 在线补；取数基准=库内最新日（日历无关，周末自然空集）
 REM     --skip-closed：周六/周日直接跳过，省掉 5000+ 只的空转 HTTP 请求
+REM     【重要】经 tools\run_akshare_step.py 包装（2026-10-16 事故）：那天 akshare 崩在第 1612 只
+REM     （Fatal Python error: PyEval_SaveThread，栈顶 ssl.read），旧写法 fail-fast 把
+REM     (3)(3.5)(5)(7)(8) 全跳了 —— fund_flow / industry_spot / signal_records 全缺且无告警。
+REM     akshare 只是「补 TDX 没有的部分」，所以判据改成「当日行情是否完整」：
+REM     >= 前一交易日 95% 就容忍崩溃、链继续；否则照旧拦下（宁可失败也不写残缺的一天）。
 set "STEP=(2) data.sync akshare"
-%PY% -m data.sync --source akshare -n 3 --skip-closed 2>&1
+%PY% tools\run_akshare_step.py 2>&1
 if errorlevel 1 goto :SYNC_FAIL
 
 REM (3) 前复权增量刷新 —— 必须在 (1)(2) 之后
