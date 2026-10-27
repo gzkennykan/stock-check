@@ -38,6 +38,13 @@
   （不使用 1/2/3：``tools/check_db_integrity.py`` 已占用 0/2/3。本工具与 ``sync_daily.bat``
   的 fail-fast **无关**，不要接进去。）
 
+「表内缺口」一节**只展示、不参与退出码**
+--------------------------------------
+按 ``daily_kline`` 交易日历与各 ``daily`` 表的实际日期比集合，列出最近
+``GAP_LOOKBACK`` 个交易日里、落在**该表自身区间内**的缺日。``lag`` 只看
+``max(date)``，**看不见中间的空洞**：2026-10-23 的 ``fund_flow_daily`` 就是这种
+（链路中断没写入，当日 lag=1 在阈值内不报警；等后面数据补上、lag 归零，洞就彻底隐身）。
+
 用法
 ----
     python tools/check_data_freshness.py            # 全表巡检（人读表）
@@ -51,6 +58,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -75,6 +83,13 @@ STALE_COMPARE_COLS = ("price", "pct_change", "turnover_rate",
 STALE_IDENTICAL_FRACTION = 0.90
 STALE_MIN_COMPARABLE = 100
 
+# ─────────────────── 「表内缺口」审计参数（只展示，不影响退出码） ───────────────────
+# 🔴 为什么需要它：lag 只看 max(date)，**看不见中间的空洞**。
+#    实例：2026-10-23 的 fund_flow_daily 因链路中断没写（人工补跑漏了 (3.5) 步），
+#    当日 lag=1 落在阈值内 → 不报警；等 10-26 数据补上后 lag=0，这个洞就永久隐身了。
+#    所以单独按「交易日历 vs 表内实际日期」比集合，把区间内的缺日列出来。
+GAP_LOOKBACK = 20          # 回看多少个交易日
+
 # ─────────────────────────── 类别 ───────────────────────────
 CATEGORY_DAILY = "daily"
 CATEGORY_PERIODIC = "periodic"
@@ -96,6 +111,7 @@ class TableSpec:
     :param category: 类别（daily / periodic / static / event / internal）。
     :param max_lag: 允许的最大滞后（交易日）；``None`` = 只展示不报警。
     :param note: 人读说明（为何只报不判等）。
+    :param gap_note: 「表内缺口」段的附加说明（例如北向表在港股休市日天然无数据）。
     """
 
     table: str
@@ -103,6 +119,7 @@ class TableSpec:
     category: str
     max_lag: int | None
     note: str = ""
+    gap_note: str = ""
 
 
 #: 日频表统一阈值 = 1 个交易日（允许当日尚未同步）；
@@ -125,7 +142,9 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
               "派生缓存（按 (trade_date, version) 按需写入），陈旧仅导致重算，不影响正确性"),
     TableSpec("signal_records", "signal_date", CATEGORY_DAILY, _MAX_LAG_CORE, "每日信号记录"),
     TableSpec("margin_data", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "两融数据"),
-    TableSpec("northbound_flow", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向资金"),
+    TableSpec("northbound_flow", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向资金",
+              "北向通道逢港股休市日无数据（实测 2026-10-19 重阳节：东财北向历史与 "
+              "ak.stock_hsgt_hist_em 两路均无该日）⇒ 缺口须先核对港股通日历再判"),
     # 🔴 ``northbound_summary``（沪深港通当日市场汇总，4 行/日，PK=(trade_date, board)）由 ``7fd4dcb`` 拆出。
     #   归 **daily（参与报警）** 而非 static，依据是 ``docs/northbound_summary_plan.md`` §3.3⑤：
     #   ① 它的刷新链路是 ``sync_market_extras`` 的**独立** item「northbound_summary」（与 northbound
@@ -133,7 +152,8 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
     #   ② 它每交易日必刷新（2026-10-13 首次真实同步已落 4 行）⇒ 不会像 ``industry_spot`` 那样
     #      因 0 行把退出码永久钉在 4。
     #   ⚠️ 若将来把它改回 static（只展示），等于放弃「北向汇总链路静默停更」的唯一告警。
-    TableSpec("northbound_summary", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向市场汇总"),
+    TableSpec("northbound_summary", "trade_date", CATEGORY_DAILY, _MAX_LAG_CORE, "北向市场汇总",
+              "同 northbound_flow：港股休市日（如 2026-10-19）陆股通关闭，当日本无数据"),
     TableSpec("lhb_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "龙虎榜（按需触发）"),
     TableSpec("zt_pool_daily", "trade_date", CATEGORY_DAILY, _MAX_LAG_ONDEMAND, "涨停池（按需触发）"),
     # 🔴 ``stock_news`` 由 daily 改为 static（只展示不报警），2026-10-12 裁定。理由（全部实测）：
@@ -204,6 +224,14 @@ _LOCK_HINTS = (
     "cannot open file",
     "lock on file",
 )
+
+#: 「同进程已有不同配置的连接」——**不是**锁，别按锁处理。
+#: DuckDB 原文：Can't open a connection to same database file with a different
+#: configuration than existing connections.
+#: 成因：``data/database.get_connection()`` 是进程级单例，恒以 read_only=False
+#: 打开；Streamlit 开着时本进程已握着它，此时再开 read_only=True 必撞这条。
+#: 🔴 处置不是"稍后重试"（重试一万次也一样），而是**复用那个既有连接**。
+_CONFIG_CONFLICT_HINTS = ("different configuration",)
 
 
 # ─────────────────────────── 纯函数（可证伪的核心逻辑） ───────────────────────────
@@ -357,6 +385,34 @@ def _connect_readonly(db_path):
         raise DatabaseUnavailableError(f"无法只读打开数据库：{exc}") from exc
 
 
+def _same_file(a, b) -> bool:
+    r"""判断两个路径是否指向同一文件。
+
+    🔴 不用纯字符串比较：Windows 下 ``resolve()`` 可能带 ``\\?\`` 前缀，
+    与归一化路径不相等（曾因此绕过「副本==源库」护栏）。``samefile`` 兜底。
+    """
+    try:
+        return os.path.samefile(str(a), str(b))
+    except OSError:
+        return (os.path.normcase(os.path.realpath(str(a)))
+                == os.path.normcase(os.path.realpath(str(b))))
+
+
+def _reuse_app_connection(db_path):
+    """复用应用进程内**已有**的连接（Streamlit 场景）；不可复用返回 ``None``。
+
+    只在「目标路径 == 应用正在用的库」时才复用 —— 绝不为了巡检去新建/创建库。
+    """
+    try:
+        import config
+        if not _same_file(db_path, config.DB_PATH):
+            return None
+        from data.database import get_connection
+        return get_connection()
+    except Exception:  # noqa: BLE001 - 复用失败就走原异常，不影响调用方语义
+        return None
+
+
 def _list_tables(con):
     """返回库内表名集合。"""
     rows = con.execute(
@@ -455,6 +511,36 @@ def find_stale_snapshot_days(con, table: str = "fund_flow_daily") -> list[dict]:
     return findings
 
 
+def find_internal_gaps(con, spec, trading_days, lookback: int = GAP_LOOKBACK) -> list[date]:
+    """某表在最近 ``lookback`` 个交易日窗口内、**自身区间内**缺失的交易日。
+
+    为什么只查「区间内」：
+    * 表的第一天之前没有数据是正常的（尚未开始采集，如 fund_flow_daily 从 9 月才有）；
+    * 尾部落后由 ``lag`` 负责（阈值本来就要容忍 T+1 发布的表，如 margin_data）。
+    这里要抓的是**中间的空洞** —— 它既不在 lag 里，也没有任何其它哨兵覆盖。
+
+    只对 ``daily`` 类做（``periodic`` 是季报，跟交易日历没有可比性）。
+    """
+    if not trading_days or spec.category != CATEGORY_DAILY:
+        return []
+    window = trading_days[-lookback:]
+    try:
+        lo, hi = con.execute(
+            f'SELECT min("{spec.date_col}"), max("{spec.date_col}") '
+            f'FROM "{spec.table}"').fetchone()
+        got = con.execute(
+            f'SELECT DISTINCT "{spec.date_col}" FROM "{spec.table}" '
+            f'WHERE "{spec.date_col}" >= ? AND "{spec.date_col}" <= ?',
+            [window[0], window[-1]]).fetchall()
+    except Exception:  # noqa: BLE001 - 表/列缺失/类型不兼容 ⇒ 无法审计该表
+        return []
+    lo_d, hi_d = parse_date_value(lo), parse_date_value(hi)
+    if lo_d is None or hi_d is None:
+        return []
+    have = {d for d in (parse_date_value(r[0]) for r in got) if d is not None}
+    return [d for d in window if lo_d <= d <= hi_d and d not in have]
+
+
 def _read_last(con, spec):
     """读取某表 ``spec.date_col`` 的 max 值；表/列不存在返回 ``None``。"""
     try:
@@ -485,15 +571,30 @@ def _build_row(spec, last_value, trading_days):
     }
 
 
-def inspect_db(db_path):
+def inspect_db(db_path=None, con=None):
     """对指定库做一次新鲜度巡检，返回完整结果 dict（**只读**）。
 
-    :param db_path: DuckDB 文件路径。
+    :param db_path: DuckDB 文件路径（``con`` 为 ``None`` 时必填）。
+    :param con: 复用调用方**已有**的连接（Streamlit 里必传 —— 同进程再开
+        一个不同配置的连接会被 DuckDB 拒绝，见 :data:`_CONFIG_CONFLICT_HINTS`）。
+        传入时**不关闭**它，生命周期归调用方。
     :return: ``{db, checked_at, base_date, n_trading_days, calendar_first, calendar_last,
-             rows, violations, exit_code, summary}``。
+             rows, violations, off_calendar, stale_snapshot, gaps, exit_code, summary}``。
     :raises DatabaseUnavailableError: 库缺失 / 被独占 / 损坏。
     """
-    con = _connect_readonly(db_path)
+    own = con is None
+    if db_path is None:
+        db_path = _default_db()
+    if own:
+        try:
+            con = _connect_readonly(db_path)
+        except DatabaseUnavailableError as exc:
+            # 「同进程不同配置」不是锁：重试无意义，复用应用连接才是正解。
+            if not any(h in str(exc).lower() for h in _CONFIG_CONFLICT_HINTS):
+                raise
+            con = _reuse_app_connection(db_path)
+            if con is None:
+                raise
     try:
         trading_days = load_trading_days(con)
         existing = _list_tables(con)
@@ -511,8 +612,19 @@ def inspect_db(db_path):
         off_calendar = find_off_calendar_dates(con)
         # 只读哨兵：fund_flow_daily 是否存在「整日与前一交易日完全相同」的陈旧副本（守卫(d) 镜像）。
         stale_snapshot = find_stale_snapshot_days(con)
+        # 只读哨兵：daily 类表的**表内缺口**（区间内缺日）—— lag 看不见这类洞。
+        gaps = []
+        for spec in TABLE_SPECS:
+            if spec.table not in existing:
+                continue
+            missing = find_internal_gaps(con, spec, trading_days)
+            if missing:
+                gaps.append({"table": spec.table,
+                             "missing": [d.isoformat() for d in missing],
+                             "note": spec.gap_note})
     finally:
-        con.close()
+        if own:                      # 复用调用方连接时不得替你关掉
+            con.close()
 
     base = choose_base_date(trading_days)
     rows = evaluate_freshness(raw_rows)
@@ -534,12 +646,15 @@ def inspect_db(db_path):
                        for v in violations],
         "off_calendar": [{"date": d.isoformat(), "rows": n} for d, n in off_calendar],
         "stale_snapshot": stale_snapshot,
+        "gaps": gaps,
         "exit_code": exit_code,
         "summary": {
             "n_tables": len(rows),
             "n_violations": len(violations),
             "n_off_calendar": len(off_calendar),
             "n_stale_snapshot": len(stale_snapshot),
+            "n_gap_tables": len(gaps),
+            "n_gap_days": sum(len(g["missing"]) for g in gaps),
             "n_ok": sum(1 for r in rows if r["status"] == "ok"),
             "n_info": sum(1 for r in rows if r["status"] == "info"),
             "n_no_data": sum(1 for r in rows if r["status"] == "no_data"),
@@ -603,6 +718,17 @@ def print_report(report):
         for s in stale:
             print(f"     - {s['date']} ← {s['prev']} "
                   f"({s['identical']}/{s['compared']}, {s['frac'] * 100:.2f}%)")
+    gaps = report.get("gaps") or []
+    print(f"  表内缺口（最近 {GAP_LOOKBACK} 个交易日、各表自有区间内的空洞；"
+          f"仅展示，不影响退出码）：")
+    if gaps:
+        for g in gaps:
+            shown = ", ".join(g["missing"][:5])
+            more = "" if len(g["missing"]) <= 5 else f" …共 {len(g['missing'])} 天"
+            note = f"\n         ⓘ {g['note']}" if g.get("note") else ""
+            print(f"     - {g['table']}: 缺 {len(g['missing'])} 天 → {shown}{more}{note}")
+    else:
+        print("     无")
     if report["violations"] or off or stale:
         if report["violations"]:
             print("  ⚠️ 超期表（daily 类）：")
@@ -610,7 +736,10 @@ def print_report(report):
                 print(f"     - {v['table']}: lag={v['lag']} > 阈值 {v['max_lag']}")
         print(f"  结论：退出码 {report['exit_code']}（需要人工关注）")
     else:
-        print("  结论：全部 daily 表在阈内，且无落在非交易日的行、无整日陈旧副本。退出码 0（健康）")
+        hint = ("（⚠️ 上面列出的表内缺口不影响退出码，但会让该表历史出现空洞，"
+                "需人工确认是否漏跑某步）") if gaps else ""
+        print("  结论：全部 daily 表在阈内，且无落在非交易日的行、无整日陈旧副本。"
+              f"退出码 0（健康）{hint}")
 
 
 # ─────────────────────────── CLI ───────────────────────────

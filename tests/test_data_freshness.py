@@ -537,6 +537,208 @@ def test_freshness_section_renders_without_crash(tmp_path):
     assert rendered > 0, "区块未渲染任何元素（疑似静默跳过）"
 
 
+# ══════════════════ 7. 表内缺口审计（只展示，不影响退出码） ══════════════════
+# 🔴 证伪力：把 find_internal_gaps 的「只查表自身区间内」去掉（改成整个窗口）
+#           → test_gaps_ignore_days_before_first_row 红；
+#           让它对 periodic 也生效 → test_gaps_skip_non_daily_category 红；
+#           把它接进 exit_code → test_gaps_never_change_exit_code 红。
+
+def _mk_gap_db(tmp_path, name, table_rows: dict):
+    """建一个最小库：daily_kline 当日历，另给若干表灌日期。"""
+    duckdb = pytest.importorskip("duckdb")
+    con = duckdb.connect(str(tmp_path / name))
+    cal = table_rows["daily_kline"]
+    con.execute("CREATE TABLE daily_kline(trade_date DATE)")
+    con.executemany("INSERT INTO daily_kline VALUES (?)", [[d] for d in cal])
+    for table, days in table_rows.items():
+        if table == "daily_kline" or days is None:
+            continue
+        con.execute(f"CREATE TABLE {table}(trade_date DATE)")
+        con.executemany(f"INSERT INTO {table} VALUES (?)", [[d] for d in days])
+    return con
+
+
+def test_gaps_detect_internal_hole(tmp_path):
+    """区间内缺一天必须被列出来 —— 这是 lag 永远看不见的那类洞。"""
+    cal = [_d(2026, 10, 12), _d(2026, 10, 13), _d(2026, 10, 14), _d(2026, 10, 15),
+           _d(2026, 10, 16), _d(2026, 10, 19)]
+    ff = [d for d in cal if d != _d(2026, 10, 16)]        # 故意缺 10-16
+    con = _mk_gap_db(tmp_path, "g1.duckdb",
+                     {"daily_kline": cal, "fund_flow_daily": ff})
+    try:
+        spec = fresh.TableSpec(table="fund_flow_daily", date_col="trade_date",
+                               category="daily", max_lag=1)
+        assert fresh.find_internal_gaps(con, spec, cal) == [_d(2026, 10, 16)]
+    finally:
+        con.close()
+
+
+def test_gaps_ignore_days_before_first_row(tmp_path):
+    """表还没开始采集的那几天不算缺口（否则会把「上线前」全报成缺）。"""
+    cal = [_d(2026, 10, 12), _d(2026, 10, 13), _d(2026, 10, 14), _d(2026, 10, 15)]
+    ff = [_d(2026, 10, 14), _d(2026, 10, 15)]              # 10-14 才开始有数据
+    con = _mk_gap_db(tmp_path, "g2.duckdb",
+                     {"daily_kline": cal, "fund_flow_daily": ff})
+    try:
+        spec = fresh.TableSpec(table="fund_flow_daily", date_col="trade_date",
+                               category="daily", max_lag=1)
+        assert fresh.find_internal_gaps(con, spec, cal) == []
+    finally:
+        con.close()
+
+
+def test_gaps_skip_non_daily_category(tmp_path):
+    """periodic（季报）跟交易日历没有可比性，不得参与缺口审计。"""
+    cal = [_d(2026, 10, 12), _d(2026, 10, 13)]
+    con = _mk_gap_db(tmp_path, "g3.duckdb", {"daily_kline": cal})
+    try:
+        spec = fresh.TableSpec(table="financial_data", date_col="report_period",
+                               category="periodic", max_lag=None)
+        assert fresh.find_internal_gaps(con, spec, cal) == []
+    finally:
+        con.close()
+
+
+def test_gaps_missing_table_is_empty(tmp_path):
+    cal = [_d(2026, 10, 12), _d(2026, 10, 13)]
+    con = _mk_gap_db(tmp_path, "g4.duckdb", {"daily_kline": cal})
+    try:
+        spec = fresh.TableSpec(table="no_such_table", date_col="trade_date",
+                               category="daily", max_lag=1)
+        assert fresh.find_internal_gaps(con, spec, cal) == []
+    finally:
+        con.close()
+
+
+def test_gaps_never_change_exit_code(tmp_path):
+    """承重：缺口只展示，退出码只看 rows / off_calendar / stale_snapshot。"""
+    cal = [_d(2026, 10, 12), _d(2026, 10, 13), _d(2026, 10, 14)]
+    ff = [_d(2026, 10, 12), _d(2026, 10, 14)]             # 缺 10-13
+    con = _mk_gap_db(tmp_path, "g5.duckdb",
+                     {"daily_kline": cal, "fund_flow_daily": ff})
+    con.close()
+
+    report = fresh.inspect_db(tmp_path / "g5.duckdb")
+    gap_tables = {g["table"] for g in report["gaps"]}
+    assert "fund_flow_daily" in gap_tables, f"10-13 应被报为缺口：{report['gaps']}"
+    assert report["summary"]["n_gap_days"] >= 1
+    if not report["off_calendar"] and not report["stale_snapshot"]:
+        assert report["exit_code"] == fresh.evaluate_exit_code(report["rows"]), \
+            "缺口改变了退出码（应当只展示）"
+
+
+def test_report_prints_gaps_section(capsys):
+    """人读输出必须有「表内缺口」段，且列出具体日期。"""
+    report = {
+        "db": "x.duckdb", "checked_at": "2026-10-26T00:00:00",
+        "base_date": "2026-10-23", "n_trading_days": 1265,
+        "calendar_first": "2021-08-02", "calendar_last": "2026-10-23",
+        "rows": [], "violations": [], "off_calendar": [], "stale_snapshot": [],
+        "gaps": [{"table": "fund_flow_daily", "missing": ["2026-10-23"]}],
+        "exit_code": 0,
+        "summary": {"n_tables": 25, "n_violations": 0, "n_off_calendar": 0,
+                    "n_stale_snapshot": 0, "n_gap_tables": 1, "n_gap_days": 1,
+                    "n_ok": 11, "n_info": 14, "n_no_data": 0},
+    }
+    fresh.print_report(report)
+    out = capsys.readouterr().out
+    assert "表内缺口" in out
+    assert "fund_flow_daily" in out and "2026-10-23" in out
+    assert "退出码 0" in out, "缺口不得把退出码抬起来"
+
+
+# ══════════════ 8. 同进程连接冲突（Streamlit 里「无法只读打开」的真因） ══════════════
+# 🔴 证伪力：把 _CONFIG_CONFLICT_HINTS 删掉 → test_inspect_db_reuses_existing_connection 红；
+#           把 finally 改回无条件 con.close() → test_inspect_db_does_not_close_caller_connection 红。
+
+def _mk_cal_db(tmp_path, name):
+    duckdb = pytest.importorskip("duckdb")
+    path = tmp_path / name
+    con = duckdb.connect(str(path))            # read-write，模拟 Streamlit 单例
+    con.execute("CREATE TABLE daily_kline(symbol VARCHAR, trade_date DATE)")
+    con.execute("INSERT INTO daily_kline VALUES ('600000', DATE '2026-09-30')")
+    return con, path
+
+
+def test_same_file_handles_different_spellings(tmp_path):
+    p = tmp_path / "a.duckdb"
+    p.write_bytes(b"")
+    assert fresh._same_file(p, p)
+    assert fresh._same_file(str(p), p.resolve())
+
+
+def test_inspect_db_reuses_existing_connection(tmp_path, monkeypatch):
+    """同进程已有 read-write 连接时，只读连接会被 DuckDB 拒绝 —— 必须复用既有连接。
+
+    这正是界面报「无法只读打开数据库：...different configuration...」的真因：
+    不是别的进程占库，而是应用自己在同一进程里握着另一个配置的连接。
+    """
+    con, path = _mk_cal_db(tmp_path, "conflict.duckdb")
+    try:
+        import config
+        import data.database as dbmod
+        monkeypatch.setattr(config, "DB_PATH", str(path))
+        monkeypatch.setattr(dbmod, "get_connection", lambda *a, **k: con)
+
+        report = fresh.inspect_db(path)          # 不得抛 DatabaseUnavailableError
+        assert report["base_date"] == "2026-09-30"
+        assert report["summary"]["n_tables"] == len(fresh.TABLE_SPECS)
+    finally:
+        con.close()
+
+
+def test_inspect_db_does_not_close_caller_connection(tmp_path):
+    """复用调用方连接时不得替你关掉（否则 Streamlit 会话后续全崩）。"""
+    con, path = _mk_cal_db(tmp_path, "keep.duckdb")
+    try:
+        fresh.inspect_db(path, con=con)
+        assert con.execute("SELECT count(*) FROM daily_kline").fetchone()[0] == 1
+    finally:
+        con.close()
+
+
+def test_conflict_without_reusable_connection_still_raises(tmp_path, monkeypatch):
+    """拿不到可复用连接时必须照常报错 —— 不许把真故障吞成「成功」。"""
+    con, path = _mk_cal_db(tmp_path, "nofb.duckdb")
+    try:
+        import config
+        import data.database as dbmod
+        monkeypatch.setattr(config, "DB_PATH", str(tmp_path / "other.duckdb"))
+        monkeypatch.setattr(dbmod, "get_connection", lambda *a, **k: con)
+        with pytest.raises(fresh.DatabaseUnavailableError):
+            fresh.inspect_db(path)
+    finally:
+        con.close()
+
+
+def test_northbound_specs_carry_gap_note():
+    """北向表在港股休市日天然无数据（2026-10-19 重阳节）—— 缺口必须带说明，
+    否则每天都会误报一次「缺 10-19」，狼来了会让真缺口失敏。"""
+    specs = {s.table: s for s in fresh.TABLE_SPECS}
+    for t in ("northbound_flow", "northbound_summary"):
+        note = specs[t].gap_note
+        assert note and "港股" in note, f"{t} 缺少港股休市说明：{note!r}"
+
+
+def test_report_prints_gap_note(capsys):
+    """缺口说明要真的印出来，不能只存在 spec 里。"""
+    report = {
+        "db": "x.duckdb", "checked_at": "2026-10-26T00:00:00",
+        "base_date": "2026-10-23", "n_trading_days": 1265,
+        "calendar_first": "2021-08-02", "calendar_last": "2026-10-23",
+        "rows": [], "violations": [], "off_calendar": [], "stale_snapshot": [],
+        "gaps": [{"table": "northbound_flow", "missing": ["2026-10-19"],
+                  "note": "港股休市日"}],
+        "exit_code": 0,
+        "summary": {"n_tables": 25, "n_violations": 0, "n_off_calendar": 0,
+                    "n_stale_snapshot": 0, "n_gap_tables": 1, "n_gap_days": 1,
+                    "n_ok": 11, "n_info": 14, "n_no_data": 0},
+    }
+    fresh.print_report(report)
+    out = capsys.readouterr().out
+    assert "港股休市日" in out, f"缺口说明未打印：{out[-400:]!r}"
+
+
 if __name__ == "__main__":       # pragma: no cover - 手动自检入口
     import subprocess
     raise SystemExit(subprocess.call([sys.executable, "-m", "pytest", __file__, "-q"]))
