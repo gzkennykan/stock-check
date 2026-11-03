@@ -35,12 +35,18 @@ def _df():
 
 
 def _mem_con():
-    """内存库：一批信号 + 两日行情，用于验证「上一批表现」的计算。"""
+    """内存库：一批信号 + 两日行情，用于验证「上一批表现」的计算。
+
+    🔴 必须带 ``open``：review 的成交口径是「信号日之后第一个交易日**开盘**买入」，
+    不是信号日收盘价。旧库结构没有 ``open`` 列时这个用例会直接 BinderException ——
+    这正是我们希望的：口径被改回收盘价时，测试必须红。
+    """
     con = duckdb.connect(":memory:")
     con.execute("""CREATE TABLE signal_records(
         signal_date DATE, symbol VARCHAR, name VARCHAR, source VARCHAR,
         signal_price DOUBLE, score DOUBLE, created_at TIMESTAMP)""")
-    con.execute("CREATE TABLE daily_kline(symbol VARCHAR, trade_date DATE, close DOUBLE)")
+    con.execute("CREATE TABLE daily_kline("
+                "symbol VARCHAR, trade_date DATE, open DOUBLE, close DOUBLE)")
     con.execute("CREATE TABLE stock_info(symbol VARCHAR, name VARCHAR)")
 
     d1, d2 = dt.date(2026, 10, 19), dt.date(2026, 10, 20)
@@ -50,9 +56,10 @@ def _mem_con():
     ])
     con.executemany("INSERT INTO stock_info VALUES (?,?)",
                     [("000001", "甲"), ("000002", "乙"), ("600000", "丙")])
-    con.executemany("INSERT INTO daily_kline VALUES (?,?,?)", [
-        ("000001", d1, 10.0), ("000002", d1, 20.0), ("600000", d1, 10.0),
-        ("000001", d2, 11.0), ("000002", d2, 18.0), ("600000", d2, 10.5),
+    # d2 开盘刻意与 d1 收盘不同，才能把「开盘买」和「前收买」区分开
+    con.executemany("INSERT INTO daily_kline VALUES (?,?,?,?)", [
+        ("000001", d1, 9.9, 10.0), ("000002", d1, 20.1, 20.0), ("600000", d1, 9.95, 10.0),
+        ("000001", d2, 10.2, 11.0), ("000002", d2, 19.0, 18.0), ("600000", d2, 10.1, 10.5),
     ])
     return con
 
@@ -80,19 +87,53 @@ def test_top_truncates_rows():
 
 
 def test_review_computes_excess_and_counts():
-    """甲 +10%、乙 -10% ⇒ 等权 0%；市场 (10-10+5)/3 = +1.67% ⇒ 超额 -1.67%；上涨 1/2。"""
+    """按**次日开盘**买入计算：甲 11.0/10.2 = +7.84%、乙 18.0/19.0 = -5.26%。
+
+    市场 600000：10.5/10.1 = +3.96% ⇒ 等权 +1.29% - 3.96% = 超额 -2.67%；上涨 1/2。
+    """
     html = build_review_html(_mem_con(), asof=dt.date(2026, 10, 20))
     assert "上一批表现" in html
     assert "上涨 1/2" in html
-    assert "+10.00%" in html and "-10.00%" in html
+    assert "+7.84%" in html and "-5.26%" in html
     assert "超额" in html
     excess_line = [ln for ln in html.splitlines() if "超额" in ln][0]
     assert DOWN in excess_line, f"负超额应用跌色: {excess_line}"
 
 
+def test_review_uses_open_not_signal_close():
+    """🔴 口径守卫：成交价必须是**信号日之后第一个交易日的开盘价**。
+
+    若被改回收盘价 / ``signal_price``，收益会变成 +10.00% / -10.00%（d1 收盘→d2 收盘），
+    这里断言那两个旧的数字**不得出现**，并断言文案写明「开盘」。
+    """
+    html = build_review_html(_mem_con(), asof=dt.date(2026, 10, 20))
+    assert "+10.00%" not in html and "-10.00%" not in html, \
+        "review 又按信号日收盘价算了（应改为次日开盘买入）"
+    assert "开盘" in html, "review 文案未标明开盘买入口径"
+
+
 def test_review_empty_when_no_prev_batch():
     """没有更早的信号批次时返回空串（首次运行不能报错）。"""
     assert build_review_html(_mem_con(), asof=dt.date(2026, 10, 19)) == ""
+
+
+def test_review_skips_symbols_without_open():
+    """次日停牌（无开盘价）的标的不计入批次，避免把 NaN 当 0 收益。"""
+    con = _mem_con()
+    con.execute("UPDATE daily_kline SET open = NULL "
+                "WHERE symbol = '000002' AND trade_date = DATE '2026-10-20'")
+    html = build_review_html(con, asof=dt.date(2026, 10, 20))
+    assert "上涨 1/1" in html, html
+
+
+def test_empty_banner_when_below_min_picks():
+    """候选数低于下限 ⇒ 正文出「今日空仓」横幅；达标则不出。"""
+    df = _df()                                    # 2 只
+    html = build_html(df, min_picks=5)
+    assert "今日空仓" in html
+    assert "不开新仓" in html
+    assert "今日空仓" not in build_html(df, min_picks=2)
+    assert "今日空仓" not in build_html(df, min_picks=0)
 
 
 def test_review_block_must_be_before_table():

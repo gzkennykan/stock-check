@@ -6,11 +6,17 @@
 用法：
     python -m tools.daily_picks_mail --csv data_cache/daily_picks_20261019.csv --top 15
 输出：
-    data_cache/daily_picks_20261019.html   ← HTML 片段，供 qq-mail SendMessage 用
+    data_cache/daily_picks_20261019.html   ← HTML 片段，供 SMTP 发信 / 客户端查看
     并打印 SUBJECT / HTML_PATH / ROWS，供自动化流程直接取用
 
 🔴 读 CSV 必须 ``dtype={"code": str}``：否则 pandas 推断成整数，前导零丢失
    （000923 → 923），清单会误导下单。
+
+🔴 两个口径别搞混（2026-11-02 修正）：
+   * 「上一批表现」= **次日开盘买入** → 截止日收盘（可成交口径，与回测一致）；
+     旧实现用信号日收盘价，比真实可成交结果每天悲观 0.08~0.17pp。
+   * 「候选数 < 阈值」= **今日空仓**，正文顶部出横幅、标题也改写，
+     避免 1~2 只候选被当成一个「等权组合」（那实际是单票 100%）。
 """
 from __future__ import annotations
 
@@ -31,7 +37,16 @@ def build_review_html(con, asof=None) -> str:
     """渲染「上一批清单表现」区块。
 
     取 ``signal_records`` 中 ``source='daily_picks'`` 最近一批（signal_date < asof），
-    用 ``daily_kline`` 的收盘价算等权收益，并与**全市场等权**同期收益对比。
+    算等权收益，并与**全市场等权**同期收益对比。
+
+    🔴 成交口径 = **信号日之后第一个交易日的开盘价买入**，不是信号日收盘价。
+    这是回测的口径（``strategies/daily_pullback.py:33``「d 日收盘产生 → d+1 日开盘成交」，
+    ``backtest/daily_engine.py`` 的 ``try_buy(op[i], ...)``），也是**唯一可成交**的口径：
+    信号在 d 日收盘后才产生，不可能按 d 日收盘价成交。
+
+    2026-11-02 之前的实现用的是 ``signal_price``（= d 日收盘）→ asof 收盘，
+    实测比可成交口径**每天悲观 0.08~0.17pp**（8 个批次累计差 0.6~1.3pp），
+    而这个偏差量级是单笔 alpha（+0.0665%）的 5~7 倍 ⇒ 必须按开盘口径算。
 
     :param con: duckdb 连接（只读即可）
     :param asof: 截止交易日；None 取库内最新交易日
@@ -51,24 +66,34 @@ def build_review_html(con, asof=None) -> str:
         return ""
     sig_date = prev[0]
 
+    entry = con.execute("""
+        SELECT MIN(trade_date) FROM daily_kline WHERE trade_date > CAST(? AS DATE)
+    """, [sig_date]).fetchone()
+    if not entry or entry[0] is None:
+        return ""
+    entry_date = entry[0]
+
     batch = con.execute("""
-        SELECT r.symbol, COALESCE(s.name, '') AS name, r.signal_price,
-               k.close AS close
+        SELECT r.symbol, COALESCE(s.name, '') AS name,
+               ko.open AS entry_open, kx.close AS close
         FROM signal_records r
-        JOIN daily_kline k ON k.symbol = r.symbol AND k.trade_date = CAST(? AS DATE)
+        JOIN daily_kline ko ON ko.symbol = r.symbol AND ko.trade_date = CAST(? AS DATE)
+        JOIN daily_kline kx ON kx.symbol = r.symbol AND kx.trade_date = CAST(? AS DATE)
         LEFT JOIN stock_info s ON s.symbol = r.symbol
         WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
-    """, [asof, sig_date]).fetchdf()
+          AND ko.open > 0
+    """, [entry_date, asof, sig_date]).fetchdf()
     if batch.empty:
         return ""
 
-    batch["ret"] = batch["close"] / batch["signal_price"] - 1.0
+    batch["ret"] = batch["close"] / batch["entry_open"] - 1.0
     mkt = con.execute("""
-        SELECT AVG(k.close / p.close - 1) AS mkt
-        FROM daily_kline k
-        JOIN daily_kline p ON p.symbol = k.symbol AND p.trade_date = CAST(? AS DATE)
-        WHERE k.trade_date = CAST(? AS DATE) AND p.close > 0
-    """, [sig_date, asof]).fetchone()
+        SELECT AVG(kx.close / ko.open - 1) AS mkt
+        FROM daily_kline ko
+        JOIN daily_kline kx ON kx.symbol = ko.symbol AND kx.trade_date = CAST(? AS DATE)
+        WHERE ko.trade_date = CAST(? AS DATE)
+          AND ko.open > 0 AND kx.close > 0
+    """, [asof, entry_date]).fetchone()
     mkt_ret = float(mkt[0]) if mkt and mkt[0] is not None else float("nan")
 
     avg = float(batch["ret"].mean())
@@ -82,23 +107,30 @@ def build_review_html(con, asof=None) -> str:
         return "-" if v != v else f"{v * 100:+.2f}%"
 
     col = UP if excess >= 0 else DOWN
+    window = (f"{entry_date} 开盘 → {asof} 收盘" if entry_date != asof
+              else f"{asof} 开盘 → 收盘")
     return (
         "<div style='margin:10px 0 16px;padding:10px 12px;background:#f7f8fa;"
         "border-left:3px solid #4a6fa5;font-size:13px;line-height:1.7'>"
-        f"<b>上一批表现</b>（{sig_date} 信号 → {asof} 收盘，{n} 只）<br>"
+        f"<b>上一批表现</b>（{sig_date} 信号 → {window}，{n} 只）<br>"
         f"等权 <b>{pct(avg)}</b> vs 全市场 {pct(mkt_ret)} ⇒ "
         f"超额 <b><font color='{col}'>{pct(excess)}</font></b>；"
         f"上涨 {wins}/{n}；"
         f"最好 {best['name']} <font color='{UP}'>{pct(best['ret'])}</font>，"
         f"最差 {worst['name']} <font color='{DOWN}'>{pct(worst['ret'])}</font>"
         "<br><span style='color:#999;font-size:12px'>"
-        "（区间表现，噪声极大，仅供感受，勿据此判断策略好坏）</span>"
+        "（次日开盘买入口径，与回测一致；单批噪声极大，仅供感受，勿据此判断策略好坏）"
+        "</span>"
         "</div>")
 
 
 def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
-               review_html: str = "") -> str:
-    """把候选表渲染成 HTML 片段。df 需含 code/name/industry/close/ret20/vr_pct/amt20/score。"""
+               review_html: str = "", min_picks: int = 0) -> str:
+    """把候选表渲染成 HTML 片段。df 需含 code/name/industry/close/ret20/vr_pct/amt20/score。
+
+    :param min_picks: 候选数下限。``len(df) < min_picks`` 时在正文顶部加「今日空仓」横幅，
+        并让调用方把标题也改成空仓口径。0 = 不判定。
+    """
     n_all = len(df)
     head_rows = df.head(top)
 
@@ -115,11 +147,29 @@ def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
             f"<td align='right'>{float(r['amt20']) / 1e8:.2f}</td>"
             f"<td align='right'>{float(r['score']):.2f}</td></tr>")
 
+    # 空仓横幅：用中性警示色（不是 UP/DOWN）—— 涨红跌绿只表达价格方向，
+    # 「今天不交易」是状态，两者混用会让读者误以为组合下跌。
+    banner = ""
+    if min_picks and n_all < min_picks:
+        banner = (
+            "<div style='margin:10px 0 12px;padding:10px 12px;background:#FFF8E6;"
+            "border-left:3px solid #C8901A;font-size:13px;line-height:1.7'>"
+            f"<b>今日空仓</b>：仅 <b>{n_all}</b> 只候选（阈值 {min_picks} 只）⇒ "
+            "候选数不足，按约定<b>不开新仓</b>；下表仅供察看，不构成买入清单。"
+            "</div>")
+    elif min_picks:
+        banner = (
+            "<div style='margin:10px 0 12px;padding:10px 12px;background:#F3F7F3;"
+            "border-left:3px solid #4a6fa5;font-size:13px;line-height:1.7'>"
+            f"候选 <b>{n_all}</b> 只，达到开仓下限 {min_picks} 只。"
+            "</div>")
+
     summary = funnel or f"共 {n_all} 只候选（已剔除 ST/退、成交额&lt;1亿、量比最高 20%、近30日龙虎榜）"
     return "\n".join([
         "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222\">"
         "<p><b>每日候选 · __DATE__</b></p>"
         f"<p>{summary}；下表前 {min(top, n_all)} 只。</p>",
+        banner,
         review_html,
         "<table border='1' cellspacing='0' cellpadding='5' "
         "style='border-collapse:collapse;font-size:13px'>"
@@ -128,7 +178,8 @@ def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
         *rows,
         "</table>"
         "<p style='color:#888;font-size:12px;line-height:1.6'>"
-        "口径：与组合回测同源（前一日涨≥3% + 当日缩量回踩；排序 = z(前日涨幅) − z(量比)）。<br>"
+        "口径：与组合回测同源（前一日涨≥3% + 当日缩量回踩；排序 = z(前日涨幅) − z(量比)；"
+        "信号日收盘产生 → 次日开盘成交）。<br>"
         "已剔除：ST/退、20日均成交额&lt;1亿、量比当日分位&gt;80%、近30日上过龙虎榜。<br>"
         "⚠️ 单笔选股 alpha 仅 +0.0665%/笔，按窗口聚类后不显著；万1 佣金规费 0.072%/来回，约等于 alpha。<br>"
         "⚠️ 仅为候选清单，不含仓位建议，请自行复核后下单。</p>"
@@ -146,6 +197,9 @@ def main(argv=None) -> int:
                     help="候选总数（用于邮件标题；0=用 CSV 行数）")
     ap.add_argument("--review", action="store_true",
                     help="附带「上一批清单表现」区块（需读库；无上一批时静默跳过）")
+    ap.add_argument("--min-picks", type=int, default=None,
+                    help="候选数下限；低于此值标题与正文标记「今日空仓」。"
+                         "留空=沿用 tools.daily_picks.MIN_PICKS（5），0=不判定")
     a = ap.parse_args(argv)
 
     csv_path = Path(a.csv)
@@ -159,6 +213,18 @@ def main(argv=None) -> int:
     if df.empty:
         print("[warn] CSV 为空，不生成 HTML", file=sys.stderr)
         return 1
+
+    # 阈值单一来源：优先用 daily_picks 里的常量，避免两个文件各写一份
+    # （口径类常量重复是本项目反复踩过的坑）。导入放在这里而不是模块级，
+    # 是因为 daily_picks 会拉起 backtest/strategies 一整条重依赖，测试不需要。
+    min_picks = a.min_picks
+    if min_picks is None:
+        try:
+            from tools.daily_picks import MIN_PICKS as _MP
+            min_picks = int(_MP)
+        except ImportError:                     # 依赖缺失时退回内置默认值
+            min_picks = 5
+    min_picks = max(0, int(min_picks))
 
     date_str = a.date or (csv_path.stem[-8:] if len(csv_path.stem) >= 8 else "")
     if len(date_str) == 8:
@@ -175,13 +241,18 @@ def main(argv=None) -> int:
         except Exception as e:                      # 库被占用 / 无上一批 → 不影响主流程
             print(f"REVIEW=skipped ({type(e).__name__}: {e})", file=sys.stderr)
 
-    html = build_html(df, top=a.top, funnel=a.funnel,
-                      review_html=review_html).replace("__DATE__", date_str)
+    html = build_html(df, top=a.top, funnel=a.funnel, review_html=review_html,
+                      min_picks=min_picks).replace("__DATE__", date_str)
 
     out = DATA / f"daily_picks_{date_str.replace('-', '')}.html"
     out.write_text(html, encoding="utf-8")
 
-    print(f"SUBJECT=【候选】{date_str} 每日候选 {a.total or len(df)} 只（前 {min(a.top, len(df))}）")
+    total = a.total or len(df)
+    if min_picks and len(df) < min_picks:
+        print(f"EMPTY=1 候选 {len(df)} 只 < 阈值 {min_picks} 只 ⇒ 今日空仓")
+        print(f"SUBJECT=【候选】{date_str} 今日空仓（候选仅 {len(df)} 只，阈值 {min_picks}）")
+    else:
+        print(f"SUBJECT=【候选】{date_str} 每日候选 {total} 只（前 {min(a.top, len(df))}）")
     print(f"HTML_PATH={out}")
     print(f"ROWS={min(a.top, len(df))}")
     print(f"BYTES={len(html.encode('utf-8'))}")
