@@ -106,6 +106,44 @@ def build_review_html(con, asof=None) -> str:
     def pct(v):
         return "-" if v != v else f"{v * 100:+.2f}%"
 
+    # ── 持有 5 个交易日的对照（T+5）──
+    # 为什么要加：实测（2026-11-06，10 批/234 只次）买入日 T+1 超额 -0.71%，
+    # 但 T+3 转正 +0.03%、T+5 +0.64%。只看 T+1 会天天得出「策略不行」的结论，
+    # 而策略设计本身持有约 20 个交易日 —— 评估窗口和持有窗口必须对齐。
+    t5_html = ""
+    try:
+        t5_rows = con.execute("""
+            SELECT DISTINCT trade_date FROM index_daily
+            WHERE trade_date >= CAST(? AS DATE) ORDER BY trade_date LIMIT 5
+        """, [entry_date]).fetchall()
+    except Exception as exc:  # noqa: BLE001 - index_daily 缺失/为空时只是不显示 T+5
+        print(f"[review] T+5 跳过：{type(exc).__name__}: {exc}", file=sys.stderr)
+        t5_rows = []
+    if len(t5_rows) == 5:                       # 不足 5 个交易日 ⇒ 未到期，不显示
+        t5_date = t5_rows[-1][0]
+        b5 = con.execute("""
+            SELECT AVG(k5.close / ko.open - 1) AS r, COUNT(*) AS n
+            FROM signal_records r
+            JOIN daily_kline ko ON ko.symbol = r.symbol AND ko.trade_date = CAST(? AS DATE)
+            JOIN daily_kline k5 ON k5.symbol = r.symbol AND k5.trade_date = CAST(? AS DATE)
+            WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
+              AND ko.open > 0 AND k5.close > 0
+        """, [entry_date, t5_date, sig_date]).fetchone()
+        m5 = con.execute("""
+            SELECT AVG(k5.close / ko.open - 1)
+            FROM daily_kline ko
+            JOIN daily_kline k5 ON k5.symbol = ko.symbol AND k5.trade_date = CAST(? AS DATE)
+            WHERE ko.trade_date = CAST(? AS DATE) AND ko.open > 0 AND k5.close > 0
+        """, [t5_date, entry_date]).fetchone()
+        if b5 and b5[0] is not None and m5 and m5[0] is not None:
+            r5, m5v = float(b5[0]), float(m5[0])
+            ex5 = r5 - m5v
+            t5_html = (
+                f"<br><b>持有 5 个交易日</b>（{entry_date} 开盘 → {t5_date} 收盘）："
+                f"等权 <b>{pct(r5)}</b> vs 全市场 {pct(m5v)} ⇒ "
+                f"超额 <b><font color='{UP if ex5 >= 0 else DOWN}'>{pct(ex5)}</font></b>"
+            )
+
     col = UP if excess >= 0 else DOWN
     window = (f"{entry_date} 开盘 → {asof} 收盘" if entry_date != asof
               else f"{asof} 开盘 → 收盘")
@@ -118,8 +156,10 @@ def build_review_html(con, asof=None) -> str:
         f"上涨 {wins}/{n}；"
         f"最好 {best['name']} <font color='{UP}'>{pct(best['ret'])}</font>，"
         f"最差 {worst['name']} <font color='{DOWN}'>{pct(worst['ret'])}</font>"
+        f"{t5_html}"
         "<br><span style='color:#999;font-size:12px'>"
-        "（次日开盘买入口径，与回测一致；单批噪声极大，仅供感受，勿据此判断策略好坏）"
+        "（次日开盘买入口径，与回测一致；买入日普遍偏弱、T+3~T+5 多会收回，"
+        "单批噪声极大，勿据此判断策略好坏）"
         "</span>"
         "</div>")
 

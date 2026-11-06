@@ -140,3 +140,56 @@ def test_review_block_must_be_before_table():
     """review 区块必须在 <table> 之前 —— 插进表内会产生非法 HTML（2026-10-20 实测过）。"""
     html = build_html(_df(), review_html="<div id='rev'>R</div>")
     assert html.index("<div id='rev'>") < html.index("<table"), "review 区块被插进了表格内部"
+
+
+def _mem_con_with_index_daily():
+    """带 index_daily + 5 个交易日的库：用于验证 T+5 分支能算出来。
+
+    与 ``_mem_con`` 分开，是为了不打乱已有用例对 T+1 精确数字的断言。
+    """
+    con = duckdb.connect(":memory:")
+    con.execute("""CREATE TABLE signal_records(
+        signal_date DATE, symbol VARCHAR, name VARCHAR, source VARCHAR,
+        signal_price DOUBLE, score DOUBLE, created_at TIMESTAMP)""")
+    con.execute("CREATE TABLE daily_kline("
+                "symbol VARCHAR, trade_date DATE, open DOUBLE, close DOUBLE)")
+    con.execute("CREATE TABLE stock_info(symbol VARCHAR, name VARCHAR)")
+    con.execute("CREATE TABLE index_daily(trade_date DATE, symbol VARCHAR)")
+
+    d1 = dt.date(2026, 10, 19)      # 信号日
+    d2 = dt.date(2026, 10, 20)      # 买入日（开盘）
+    d5 = dt.date(2026, 10, 24)      # 买入日后第 5 个交易日
+    con.executemany("INSERT INTO signal_records VALUES (?,?,?,?,?,?,?)", [
+        (d1, "000001", "甲", "daily_picks", 10.0, 1.0, None),
+        (d1, "000002", "乙", "daily_picks", 20.0, 2.0, None),
+    ])
+    con.executemany("INSERT INTO stock_info VALUES (?,?)",
+                    [("000001", "甲"), ("000002", "乙"), ("600000", "丙")])
+    con.executemany("INSERT INTO daily_kline VALUES (?,?,?,?)", [
+        ("000001", d1, 9.9, 10.0), ("000002", d1, 20.1, 20.0), ("600000", d1, 9.95, 10.0),
+        ("000001", d2, 10.2, 11.0), ("000002", d2, 19.0, 18.0), ("600000", d2, 10.1, 10.5),
+        ("000001", d5, 11.5, 12.0), ("000002", d5, 18.2, 17.0), ("600000", d5, 10.8, 10.9),
+    ])
+    for i in range(5):              # 10-20 ~ 10-24 连续 5 个交易日
+        con.execute("INSERT INTO index_daily VALUES (?,?)",
+                    [dt.date(2026, 10, 20 + i), "000001"])
+    return con
+
+
+def test_review_includes_t5_when_data_available():
+    """T+5 分支：有 5 个交易日后必须出现「持有 5 个交易日」并给出数字。
+
+    甲 12.0/10.2 = +17.65%，乙 17.0/19.0 = -10.53% ⇒ 等权 +3.56%。
+    （加 T+5 的理由见 build_review_html 注释：买入日普遍偏弱，T+3~T+5 多会收回，
+      只看 T+1 会天天得出「策略不行」的错觉。）
+    """
+    html = build_review_html(_mem_con_with_index_daily(), asof=dt.date(2026, 10, 20))
+    assert "持有 5 个交易日" in html, html
+    assert "+3.56%" in html, html
+
+
+def test_review_renders_without_index_daily():
+    """index_daily 缺失时只跳过 T+5，不能把整封信弄挂（容错，不是可选优化）。"""
+    html = build_review_html(_mem_con(), asof=dt.date(2026, 10, 20))
+    assert "上一批表现" in html
+    assert "持有 5 个交易日" not in html
