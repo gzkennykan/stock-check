@@ -110,39 +110,59 @@ def build_review_html(con, asof=None) -> str:
     # 为什么要加：实测（2026-11-06，10 批/234 只次）买入日 T+1 超额 -0.71%，
     # 但 T+3 转正 +0.03%、T+5 +0.64%。只看 T+1 会天天得出「策略不行」的结论，
     # 而策略设计本身持有约 20 个交易日 —— 评估窗口和持有窗口必须对齐。
+    #
+    # 🔴 不能沿用「上一批」那个批次：最近一批的入场日永远是**今天**，T+5 永远不到期，
+    #    写死在同一批上就是死代码。这里改为：沿批次倒序找**最近一个已满 5 个交易日**的批次。
     t5_html = ""
     try:
-        t5_rows = con.execute("""
-            SELECT DISTINCT trade_date FROM index_daily
-            WHERE trade_date >= CAST(? AS DATE) ORDER BY trade_date LIMIT 5
-        """, [entry_date]).fetchall()
+        cal = [r[0] for r in con.execute(
+            "SELECT DISTINCT trade_date FROM index_daily ORDER BY trade_date").fetchall()]
     except Exception as exc:  # noqa: BLE001 - index_daily 缺失/为空时只是不显示 T+5
         print(f"[review] T+5 跳过：{type(exc).__name__}: {exc}", file=sys.stderr)
-        t5_rows = []
-    if len(t5_rows) == 5:                       # 不足 5 个交易日 ⇒ 未到期，不显示
-        t5_date = t5_rows[-1][0]
-        b5 = con.execute("""
-            SELECT AVG(k5.close / ko.open - 1) AS r, COUNT(*) AS n
-            FROM signal_records r
-            JOIN daily_kline ko ON ko.symbol = r.symbol AND ko.trade_date = CAST(? AS DATE)
-            JOIN daily_kline k5 ON k5.symbol = r.symbol AND k5.trade_date = CAST(? AS DATE)
-            WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
-              AND ko.open > 0 AND k5.close > 0
-        """, [entry_date, t5_date, sig_date]).fetchone()
-        m5 = con.execute("""
-            SELECT AVG(k5.close / ko.open - 1)
-            FROM daily_kline ko
-            JOIN daily_kline k5 ON k5.symbol = ko.symbol AND k5.trade_date = CAST(? AS DATE)
-            WHERE ko.trade_date = CAST(? AS DATE) AND ko.open > 0 AND k5.close > 0
-        """, [t5_date, entry_date]).fetchone()
-        if b5 and b5[0] is not None and m5 and m5[0] is not None:
+        cal = []
+
+    if cal:
+        cal_pos = {d: i for i, d in enumerate(cal)}
+        latest = cal[-1]
+        cands = [r[0] for r in con.execute("""
+            SELECT DISTINCT signal_date FROM signal_records
+            WHERE source = 'daily_picks' AND signal_date < CAST(? AS DATE)
+            ORDER BY signal_date DESC LIMIT 10
+        """, [asof]).fetchall()]
+        for s in cands:
+            e = next((d for d in cal if d > s), None)      # 入场日 = 信号日之后第一个交易日
+            if e is None:
+                continue
+            i = cal_pos.get(e)
+            if i is None or i + 4 >= len(cal):
+                continue                                    # 未满 5 个交易日
+            t5_date = cal[i + 4]
+            if t5_date > latest:
+                continue
+            b5 = con.execute("""
+                SELECT AVG(k5.close / ko.open - 1) AS r
+                FROM signal_records r
+                JOIN daily_kline ko ON ko.symbol = r.symbol AND ko.trade_date = CAST(? AS DATE)
+                JOIN daily_kline k5 ON k5.symbol = r.symbol AND k5.trade_date = CAST(? AS DATE)
+                WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
+                  AND ko.open > 0 AND k5.close > 0
+            """, [e, t5_date, s]).fetchone()
+            m5 = con.execute("""
+                SELECT AVG(k5.close / ko.open - 1)
+                FROM daily_kline ko
+                JOIN daily_kline k5 ON k5.symbol = ko.symbol AND k5.trade_date = CAST(? AS DATE)
+                WHERE ko.trade_date = CAST(? AS DATE) AND ko.open > 0 AND k5.close > 0
+            """, [t5_date, e]).fetchone()
+            if not (b5 and b5[0] is not None and m5 and m5[0] is not None):
+                continue
             r5, m5v = float(b5[0]), float(m5[0])
             ex5 = r5 - m5v
             t5_html = (
-                f"<br><b>持有 5 个交易日</b>（{entry_date} 开盘 → {t5_date} 收盘）："
+                f"<br><b>持有 5 个交易日</b>（{s} 信号 → {e} 开盘 → {t5_date} 收盘）："
                 f"等权 <b>{pct(r5)}</b> vs 全市场 {pct(m5v)} ⇒ "
                 f"超额 <b><font color='{UP if ex5 >= 0 else DOWN}'>{pct(ex5)}</font></b>"
             )
+            break
 
     col = UP if excess >= 0 else DOWN
     window = (f"{entry_date} 开盘 → {asof} 收盘" if entry_date != asof
