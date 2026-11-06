@@ -15,6 +15,14 @@
     python -m tools.daily_picks --top 20 --no-lhb
     python -m tools.daily_picks --date 2026-10-16 --csv out.csv
     python -m tools.daily_picks --record        # 同时写入 signal_records（source=daily_picks）
+    python -m tools.daily_picks --min-picks 0   # 关闭「空仓」判定
+
+候选数下限（``MIN_PICKS``）
+--------------------------
+候选少于 5 只时不构成一个组合，而是**单票 100%**（2026-10-23 是 0 只、11-02 是 1 只）。
+``build_list`` 只负责**判定**并把结果放进 ``df.attrs["empty"]``，不擅自清空清单：
+CSV 照常导出、``--record`` 照常落库 —— 度量必须连续，否则次日 review 会回退到更早批次，
+反而制造选择性偏差。真正对用户「说不」的是邮件：标题与正文都会标「今日空仓」。
 
 ``--record`` 的由来（闭环缺口的补丁）
 ------------------------------------
@@ -42,16 +50,38 @@ MIN_AMOUNT = 1e8        # 20 日均成交额下限（元）
 VR_MAX_PCT = 0.80       # 量比分位上限
 LHB_DAYS = 30           # 龙虎榜回看窗口（自然日）
 
+# 候选数下限：低于此值判「今日空仓」。
+# 理由：等权组合里 1~2 只候选不是「小仓位」，而是**单票 100%**——
+# 2026-10-23（0 只）与 11-02（1 只）就是这种情形。实测 10 个交易日里有 4 天 ≤5 只，
+# 所以这不是极端个案，而是策略「信号密度随前一日广度摆动」的常态。
+# 这个常量是**邮件侧的唯一来源**：tools/daily_picks_mail.py 直接 import 它，
+# 不要另写副本（口径类常量重复是本项目反复踩过的坑）。
+MIN_PICKS = 5
 
-def _vr_percentile(panel: dict, target: dict) -> dict:
-    """当日截面：每只股的量比分位（0~1）。target = {sym: 行号}"""
+
+def _vr_percentile(panel: dict, day, pool_syms: set | None = None) -> dict:
+    """当日量比分位（0~1），volume / 前 20 日均量（不含当日，避免自我稀释）。
+
+    ``pool_syms`` 决定**分母**，这是本函数唯一要紧的参数：
+
+    * ``None``（默认）= **全市场**排名 —— 语义是「这只票今天的量比相对市场有多高」，
+      与阈值 0.80 的来源（6 年 IC -0.033，量比在全市场偏高就剔除）一致。
+    * 给定集合 = 只在该集合内排名 —— **旧口径（仅当日信号池）**，保留只为做 A/B 对照。
+      它会让 ``vr_pct <= 0.80`` 变成「砍掉当日信号里量比最高的 20%」，不管绝对水平，
+      实测漏斗常年稳定砍 18~25%（20→15、4→3、182→149）就是这个指纹；
+      2026-11-03 实测误杀 31 只（例：原始量比 1.06 被判成 0.85 分位）。
+
+    默认走全市场；旧口径通过 ``vr_scope='pool'`` 显式打开，便于同一天并行对照。
+    """
     vals = {}
-    for sym, j in target.items():
-        p = panel[sym]
-        v = p["volume"]
-        if j < 20:
+    for sym, p in panel.items():
+        if pool_syms is not None and sym not in pool_syms:
             continue
-        ma = float(np.mean(v[j - 20:j]))          # 前 20 日均量（不含当日，避免自我稀释）
+        j = p["pos"].get(day)
+        if j is None or j < 20:
+            continue
+        v = p["volume"]
+        ma = float(np.mean(v[j - 20:j]))
         if ma <= 0:
             continue
         vals[sym] = float(v[j] / ma)
@@ -83,12 +113,29 @@ def _industry_map(con, day: date) -> dict:
 
 def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
                min_amount: float = MIN_AMOUNT, asof: date | None = None,
-               verbose: bool = True) -> pd.DataFrame:
-    con = get_connection()
-    names = load_names(con)
-    book = load_book(con, min_avg_amount=0, exclude_st=True, names=names, verbose=verbose)
-    params = PRESETS["allowup"]
-    panel = build_panel(book, params, SCORERS["composite"])
+               verbose: bool = True, min_picks: int = 0,
+               vr_scope: str = "market", ctx: dict | None = None) -> pd.DataFrame:
+    """生成当日候选清单。
+
+    :param vr_scope: 量比分位的分母。
+        ``'market'``（**生产默认，2026-11-06 起**）＝全市场排名，与阈值 0.80 的研究口径一致；
+        ``'pool'`` ＝只在当日信号池内排名（2026-11-03 之前的旧口径，保留供 A/B 对照）。
+        🔴 旧口径下 ``vr_pct<=0.80`` 实际是「砍掉当日信号里量比最高的 20%」，恒定砍两成，
+        会在缩量日误杀（实测 11-03 误杀 31 只，其中原始量比仅 1.0~1.3）。
+    :param ctx: 复用已加载的 ``{"con", "names", "panel"}``。
+        批量对照（同一天要跑两种口径）时，避免反复载入 600 万行；传入时本函数**不关** con。
+    """
+    if vr_scope not in ("market", "pool"):
+        raise ValueError(f"vr_scope 只能是 market / pool，实得 {vr_scope!r}")
+
+    own = ctx is None
+    if own:
+        con = get_connection()
+        names = load_names(con)
+        book = load_book(con, min_avg_amount=0, exclude_st=True, names=names, verbose=verbose)
+        panel = build_panel(book, PRESETS["allowup"], SCORERS["composite"])
+    else:
+        con, names, panel = ctx["con"], ctx["names"], ctx["panel"]
 
     all_dates = sorted({d for p in panel.values() for d in p["dates"]})
     last = np.datetime64(asof) if asof else all_dates[-1]
@@ -109,10 +156,14 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
     if verbose:
         print(f"\n[date] {last_date}  触发信号 {len(target)} 只")
 
-    vr_pct = _vr_percentile(panel, target) if use_vr else {}
+    vr_pct = {}
+    if use_vr:
+        pool = set(target) if vr_scope == "pool" else None
+        vr_pct = _vr_percentile(panel, last, pool_syms=pool)
     lhb = _lhb_recent(con, last_date, LHB_DAYS) if use_lhb else set()
     ind = _industry_map(con, last_date)
-    con.close()
+    if own:
+        con.close()
 
     rows = []
     for sym, j in target.items():
@@ -140,6 +191,7 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
     df = pd.DataFrame(rows)
     if df.empty:
         df.attrs["signal_date"] = str(last_date)
+        df.attrs["empty"] = True
         return df
 
     # 漏斗（便于看每层剔掉多少）
@@ -163,6 +215,10 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
     # 把「这份清单对应哪个信号日」带出去：--record 要用它当 signal_date，
     # 免得调用方再猜一次（猜错会把候选记到错误的交易日上）。
     out.attrs["signal_date"] = str(last_date)
+    out.attrs["empty"] = bool(min_picks) and len(out) < int(min_picks)
+    if out.attrs["empty"] and verbose:
+        print(f"[skip] 候选 {len(out)} 只 < 阈值 {int(min_picks)} 只 ⇒ 今日空仓"
+              f"（清单仍导出供察看，按约定不开新仓）")
     return out
 
 
@@ -281,11 +337,18 @@ def main(argv=None) -> int:
     ap.add_argument("--csv", default="", help="导出 CSV 路径")
     ap.add_argument("--record", action="store_true",
                     help="写入 signal_records（source=daily_picks），供事后验证")
+    ap.add_argument("--min-picks", type=int, default=MIN_PICKS,
+                    help=f"候选数下限，低于此值判「今日空仓」（默认 {MIN_PICKS}，0=不判定）。"
+                         "只影响判定与提示，不影响 CSV/落库")
+    ap.add_argument("--vr-scope", choices=("market", "pool"), default="market",
+                    help="量比分位分母：market=全市场（生产默认，2026-11-06 起）；"
+                         "pool=当日信号池内（旧口径，仅对照用）")
     a = ap.parse_args(argv)
 
     asof = date.fromisoformat(a.date) if a.date else None
     df = build_list(top=a.top, use_lhb=not a.no_lhb, use_vr=not a.no_vr,
-                    min_amount=a.min_amount, asof=asof)
+                    min_amount=a.min_amount, asof=asof, min_picks=a.min_picks,
+                    vr_scope=a.vr_scope)
     if df.empty:
         print("当日无符合条件的候选")
         if a.record:
@@ -301,7 +364,12 @@ def main(argv=None) -> int:
         if not signal_date:
             print("[record] ERROR: signal_date missing（build_list 未带回日期）")
             return 2
+        # 空仓日照样落库：review 是「信号质量」的度量，不是「实盘盈亏」的账本。
+        # 若空仓日不落库，次日邮件会回退到更早的批次，度量出现选择性缺失
+        # （只统计真正开仓的日子），那才是更严重的偏差。
         record_picks(df, signal_date)
+        if df.attrs.get("empty"):
+            print("[record] note: 今日判空仓，仍落库以保持度量连续（source 不变）")
     return 0
 
 

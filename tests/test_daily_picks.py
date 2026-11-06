@@ -2,7 +2,8 @@
 """P1 守卫：每日候选清单的纯函数。
 
 覆盖点：
-* ``_vr_percentile``：量比分位必须反映「当日截面」的相对高低（最高 → 1.0）。
+* ``_vr_percentile``：量比分位必须反映「当日**全市场**」的相对高低（最高 → 1.0），
+  分母不得退化成「当日信号池」——那会让 `vr_pct<=0.80` 变成恒定砍掉 20% 信号。
 * ``_fmt``：列名/格式转换不能错位（错位会让「量比分位」显示成「波动」这类灾难）。
 * 漏斗顺序：先 ST、再成交额、再量比、最后龙虎榜（顺序影响剔掉的只数，属口径）。
 * ``--record`` 落库：price 必须取当日 ``daily_kline.close``（不是清单自带 close）、
@@ -29,26 +30,30 @@ if str(_ROOT) not in sys.path:
 import config  # noqa: E402
 import data.database as db  # noqa: E402
 from tools.daily_picks import (  # noqa: E402
-    _build_record_frame, _fmt, _vr_percentile, record_picks,
+    _build_record_frame, _fmt, _vr_percentile, build_list, record_picks,
 )
 
 
+DAY = np.datetime64("2026-10-27", "ns")
+
+
 def _panel(vols: dict, n: int = 40):
-    """构造最小 panel：volume 数组长度 n，最后一天的量用来算量比。"""
+    """构造最小 panel：volume 数组长度 n，最后一天的量用来算量比。
+
+    必须带 ``pos``：量比分位按「某一天」在全市场取数，而不是按调用方给的子集。
+    """
     out = {}
     for sym, v in vols.items():
         arr = np.full(n, 100.0)
         arr[-1] = v
-        out[sym] = {"volume": arr}
+        out[sym] = {"volume": arr, "pos": {DAY: n - 1}}
     return out
 
 
 def test_vr_percentile_is_cross_sectional():
     """量比最高的股票分位应为 1.0，最低的接近 0。"""
     vols = {"A": 100.0, "B": 200.0, "C": 50.0, "D": 400.0}
-    panel = _panel(vols)
-    target = {s: 39 for s in vols}
-    pct = _vr_percentile(panel, target)
+    pct = _vr_percentile(_panel(vols), DAY)
 
     assert pct["D"] == 1.0, f"量比最高应 pct=1.0，实际 {pct['D']}"
     assert pct["C"] < pct["A"] < pct["B"] < pct["D"]
@@ -58,9 +63,55 @@ def test_vr_percentile_is_cross_sectional():
 def test_vr_percentile_skips_short_history():
     """历史不足 20 根的股票不参与（无法算 20 日均量）。"""
     panel = _panel({"A": 100.0}, n=40)
-    panel["SHORT"] = {"volume": np.array([1.0] * 5)}
-    pct = _vr_percentile(panel, {"A": 39, "SHORT": 4})
+    panel["SHORT"] = {"volume": np.array([1.0] * 5), "pos": {DAY: 4}}
+    pct = _vr_percentile(panel, DAY)
     assert "SHORT" not in pct and "A" in pct
+
+
+def test_vr_percentile_uses_whole_market_not_signal_pool():
+    """分母必须是**全市场**，不是当日信号池。
+
+    两只信号票的量比是 1.2 / 1.5，但市场上还有 4 只量比 0.2~0.6 的票。
+    全市场口径下它们的分位是 5/6 与 6/6；
+    若退回「只在信号池内排名」，1.2 会被算成 0.5 —— 于是 `vr_pct<=0.80` 永远
+    砍掉当日信号的 20%，与「量比相对全市场偏高就剔除」的研究口径不是一回事。
+    """
+    vols = {"S1": 120.0, "S2": 150.0, "M1": 20.0, "M2": 30.0, "M3": 40.0, "M4": 60.0}
+    pct = _vr_percentile(_panel(vols), DAY)
+    assert abs(pct["S1"] - 5 / 6) < 1e-9, f"S1 分位应基于全市场：{pct}"
+    assert abs(pct["S2"] - 1.0) < 1e-9
+    assert pct["S1"] > 0.7, "被信号池内排名抬低成 0.5 了（旧实现的症状）"
+
+
+def test_vr_percentile_pool_scope_is_legacy():
+    """``pool_syms`` 给定时退回旧口径（只在集合内排名）——留作 A/B 对照，勿用于生产。
+
+    同一批数据：全市场口径下 S1=5/6≈0.83；池内口径下 S1=0.5（两只信号票里的低位）。
+    这正是「恒定砍掉当日信号 20%」的来源。
+    """
+    vols = {"S1": 120.0, "S2": 150.0, "M1": 20.0, "M2": 30.0, "M3": 40.0, "M4": 60.0}
+    market = _vr_percentile(_panel(vols), DAY)
+    pool = _vr_percentile(_panel(vols), DAY, pool_syms={"S1", "S2"})
+    assert abs(market["S1"] - 5 / 6) < 1e-9
+    assert pool == {"S1": 0.5, "S2": 1.0}, pool
+
+
+def test_build_list_rejects_unknown_vr_scope():
+    """口径写错必须炸，不能默默退回某个默认（否则 A/B 会拿到同一份结果）。"""
+    import pytest as _pytest
+    with _pytest.raises(ValueError):
+        build_list(vr_scope="market_typo")
+
+
+def test_default_vr_scope_is_market():
+    """生产默认必须是全市场口径（2026-11-06 定案）。
+
+    回归防线：有人把默认改回 ``pool``，这里必须红 —— 否则会悄悄退回
+    「恒定砍掉当日信号 20%」的旧行为，而且日志上看不出任何异常。
+    """
+    import inspect
+    default = inspect.signature(build_list).parameters["vr_scope"].default
+    assert default == "market", f"生产默认被改回了 {default!r}（应为 market）"
 
 
 def test_fmt_column_order_and_units():
