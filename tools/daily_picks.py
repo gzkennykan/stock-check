@@ -58,6 +58,12 @@ LHB_DAYS = 30           # 龙虎榜回看窗口（自然日）
 # 不要另写副本（口径类常量重复是本项目反复踩过的坑）。
 MIN_PICKS = 5
 
+# 候选清单的列契约。空清单也必须带列名：
+#   2026-11-13 空仓日，`--csv` 因提前 return 根本没落盘；即便落了盘，无列名的空文件
+#   也会让下游 pd.read_csv 抛 EmptyDataError，邮件链在「空仓」这个非异常分支上整条断掉。
+_PICK_COLUMNS = ["code", "name", "industry", "close", "ret20", "dist_ma20",
+                 "vr_pct", "vol20", "amt20", "lhb", "score"]
+
 
 def _vr_percentile(panel: dict, day, pool_syms: set | None = None) -> dict:
     """当日量比分位（0~1），volume / 前 20 日均量（不含当日，避免自我稀释）。
@@ -190,6 +196,8 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         })
     df = pd.DataFrame(rows)
     if df.empty:
+        # 空清单也返回**带列名**的空表（见 _PICK_COLUMNS 注释），不要返回零列 DataFrame
+        df = pd.DataFrame(columns=_PICK_COLUMNS)
         df.attrs["signal_date"] = str(last_date)
         df.attrs["empty"] = True
         return df
@@ -208,7 +216,7 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         df = df[~df["lhb"]]
     n4 = len(df)
     if verbose:
-        print(f"[funnel] 信号 {n0} → 去ST {n1} → 成交额≥{min_amount/1e8:.1f}亿 {n2}"
+        print(f"[funnel] 信号 {n0} → 去ST {n1} → 20日均额≥{min_amount/1e8:.1f}亿 {n2}"
               f" → 量比分位≤{VR_MAX_PCT:.0%} {n3} → 去龙虎榜 {n4}")
 
     out = df.sort_values("score", ascending=False).head(top).reset_index(drop=True)
@@ -349,6 +357,12 @@ def main(argv=None) -> int:
     df = build_list(top=a.top, use_lhb=not a.no_lhb, use_vr=not a.no_vr,
                     min_amount=a.min_amount, asof=asof, min_picks=a.min_picks,
                     vr_scope=a.vr_scope)
+    # 🔴 CSV 必须在「空清单提前 return」之前写：空仓日下游仍要读它渲染「今日空仓」邮件。
+    #    之前放在 return 之后，导致空仓日既不落盘、又打印「清单仍导出供察看」——
+    #    一句假承诺（2026-11-13 踩到，邮件链因此断在 daily_picks_mail 的 rc=2）。
+    if a.csv:
+        df.to_csv(a.csv, index=False, encoding="utf-8-sig")
+        print(f"CSV → {a.csv}")
     if df.empty:
         print("当日无符合条件的候选")
         if a.record:
@@ -356,9 +370,6 @@ def main(argv=None) -> int:
         return 0
     print()
     print(_fmt(df))
-    if a.csv:
-        df.to_csv(a.csv, index=False, encoding="utf-8-sig")
-        print(f"\nCSV → {a.csv}")
     if a.record:
         signal_date = df.attrs.get("signal_date")
         if not signal_date:

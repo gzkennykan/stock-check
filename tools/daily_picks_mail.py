@@ -269,10 +269,15 @@ def main(argv=None) -> int:
         print(f"[error] CSV 不存在: {csv_path}", file=sys.stderr)
         return 2
 
-    df = pd.read_csv(csv_path, dtype={"code": str})
+    # 空仓日**不是异常**：0 候选也要出一封「今日空仓」邮件（build_html 的空仓横幅已支持）。
+    # 2026-11-13 之前这里 rc=1 直接退出，导致空仓日整条邮件链断掉 —— 而空仓恰是需要
+    # 明确通知的状态（不通知＝用户以为漏发了，或误以为系统挂了）。
+    try:
+        df = pd.read_csv(csv_path, dtype={"code": str})
+    except pd.errors.EmptyDataError:          # 零字节文件（无表头）也不该拦断
+        df = pd.DataFrame()
     if df.empty:
-        print("[warn] CSV 为空，不生成 HTML", file=sys.stderr)
-        return 1
+        print("[warn] CSV 无候选行 → 按「今日空仓」渲染（不再中止）", file=sys.stderr)
 
     # 阈值单一来源：优先用 daily_picks 里的常量，避免两个文件各写一份
     # （口径类常量重复是本项目反复踩过的坑）。导入放在这里而不是模块级，

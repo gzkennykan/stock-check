@@ -41,6 +41,7 @@ SMTP 是标准协议，不依赖会话状态，因此是唯一能真正无人值
 from __future__ import annotations
 
 import argparse
+import html as _htmlmod
 import json
 import os
 import re
@@ -185,19 +186,34 @@ def main(argv=None) -> int:
         print("[smtp] login OK")
         return EXIT_OK
 
-    if not a.html or not a.subject:
-        print("[smtp] ERROR: --html 与 --subject 必填")
+    # --html 与 --text 至少给一个：空仓通知这类纯文本邮件不该被迫先造一个 HTML
+    # （2026-11-13：只给 --text 被这里拒绝，rc=6，空仓邮件发不出去）。
+    if not a.subject:
+        print("[smtp] ERROR: --subject 必填")
         return EXIT_CONFIG
-    html_path = Path(a.html)
-    if not html_path.exists():
-        print(f"[smtp] ERROR: HTML 文件不存在：{html_path}")
+    if not a.html and not a.text:
+        print("[smtp] ERROR: --html 与 --text 至少给一个")
         return EXIT_CONFIG
-    html = html_path.read_text(encoding="utf-8", errors="replace")
+    html = ""
+    if a.html:
+        html_path = Path(a.html)
+        if not html_path.exists():
+            print(f"[smtp] ERROR: HTML 文件不存在：{html_path}")
+            return EXIT_CONFIG
+        html = html_path.read_text(encoding="utf-8", errors="replace")
     text = None
     if a.text:
         tp = Path(a.text)
         if tp.exists():
             text = tp.read_text(encoding="utf-8", errors="replace")
+        elif not a.html:      # 唯一的正文来源不存在 → 必须报错，不能发空信
+            print(f"[smtp] ERROR: 纯文本文件不存在：{tp}")
+            return EXIT_CONFIG
+    if not html:
+        # 只给 --text：补一个极简 HTML 版，避免 add_alternative("") 产出空 HTML 段
+        body = _htmlmod.escape(text or "").replace("\n", "<br>")
+        html = ("<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;"
+                f"color:#222;line-height:1.7\">{body}</div>")
 
     msg = build_message(cfg, a.subject, html, to=a.to or None, text=text)
     size = len(msg.as_bytes())
