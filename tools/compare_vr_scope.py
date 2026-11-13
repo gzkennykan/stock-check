@@ -12,8 +12,9 @@
 
 为什么单独做工具而不改生产
 --------------------------
-观察期内生产仍走 ``pool``（旧口径），否则 A/B 失去基准。本工具只读，
-不改 signal_records、不写 data_cache，随时可跑。
+``build_list`` 的生产默认已于 **2026-11-06** 从 ``pool`` 切到 ``market``；
+本工具两个口径都算，结论因此不再依赖「当前默认是哪个」。
+它只读：不改 signal_records、不写 data_cache，随时可跑。
 """
 from __future__ import annotations
 
