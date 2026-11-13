@@ -193,3 +193,32 @@ def test_review_renders_without_index_daily():
     html = build_review_html(_mem_con(), asof=dt.date(2026, 10, 20))
     assert "上一批表现" in html
     assert "持有 5 个交易日" not in html
+
+
+def test_empty_csv_still_builds_empty_state_mail(monkeypatch, tmp_path, capsys):
+    """空 CSV **不是异常**：要出「今日空仓」邮件，而不是 rc=1 静默不发。
+
+    🔴 证伪力（2026-11-13 实测断链）：把末尾的 ``if df.empty: return 1`` 加回去，
+    断言 ``rc == 0`` 与 ``out.exists()`` 全红 —— 那天 0 候选，整条邮件链就是这么断的。
+    """
+    import tools.daily_picks_mail as mail_mod
+
+    # 只把输出目录换到 tmp，避免往 data_cache 里写测试产物
+    monkeypatch.setattr(mail_mod, "DATA", tmp_path)
+
+    csv = tmp_path / "daily_picks_20990101.csv"
+    pd.DataFrame(columns=["code", "name", "industry", "close", "ret20",
+                          "vr_pct", "amt20", "score"]).to_csv(
+        csv, index=False, encoding="utf-8-sig")      # 只有表头，0 行
+
+    rc = mail_mod.main(["--csv", str(csv), "--top", "15",
+                        "--total", "0", "--min-picks", "5"])
+    out = capsys.readouterr().out
+
+    assert rc == 0, "空 CSV 不许当失败退出"
+    html_path = tmp_path / "daily_picks_20990101.html"
+    assert html_path.exists(), "空仓日也要产 HTML（邮件正文就用它）"
+    html = html_path.read_text(encoding="utf-8")
+    assert "今日空仓" in html and "不开新仓" in html
+    assert "EMPTY=1" in out and "今日空仓" in out, f"SUBJECT/EMPTY 标记缺失: {out}"
+

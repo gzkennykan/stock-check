@@ -257,3 +257,33 @@ def test_record_picks_price_and_full_replace():
                 [TEST_DATE])
         finally:
             conn.close()
+
+
+def test_empty_list_keeps_column_contract_and_exports_csv(monkeypatch, tmp_path):
+    """空仓日：空清单必须带列名，且 ``--csv`` 仍要落盘。
+
+    🔴 证伪力（2026-11-13 空仓日两连击，两个都真实发生过）
+    * 去掉 ``--csv`` 的前置导出 → 断言 ``out_csv.exists()`` 红：文件根本没生成，
+      而日志仍打印「清单仍导出供察看」（假承诺）。
+    * 空清单退回零列 DataFrame → 断言表头红：落盘是无表头空文件，
+      下游 ``pd.read_csv`` 抛 ``EmptyDataError``，邮件链在「空仓」这个**非异常**分支上断掉。
+    """
+    import tools.daily_picks as dp
+
+    empty = dp._empty_picks("2026-11-13")          # 用生产构造函数，别在测试里复刻
+    assert list(empty.columns) == dp._PICK_COLUMNS, \
+        f"空清单丢列名 → 下游 read_csv 抛 EmptyDataError: {list(empty.columns)}"
+    assert empty.attrs["signal_date"] == "2026-11-13"
+    # 只替换取数，main() 的落盘/判空逻辑照常执行（要测的正是后者）
+    monkeypatch.setattr(dp, "build_list", lambda **kw: empty)
+
+    out_csv = tmp_path / "daily_picks_20261113.csv"
+    rc = dp.main(["--top", "30", "--csv", str(out_csv)])
+
+    assert rc == 0
+    assert out_csv.exists(), "空仓日也必须导出 CSV（邮件要用它渲染空仓版）"
+    back = pd.read_csv(out_csv, dtype={"code": str})       # 无表头会在这里抛 EmptyDataError
+    assert back.empty
+    assert list(back.columns) == dp._PICK_COLUMNS, \
+        f"表头缺失或列序变了: {list(back.columns)}"
+

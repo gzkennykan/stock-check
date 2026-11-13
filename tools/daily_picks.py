@@ -65,6 +65,19 @@ _PICK_COLUMNS = ["code", "name", "industry", "close", "ret20", "dist_ma20",
                  "vr_pct", "vol20", "amt20", "lhb", "score"]
 
 
+def _empty_picks(signal_date) -> pd.DataFrame:
+    """空清单的唯一构造入口 —— **必须**带 ``_PICK_COLUMNS``。
+
+    单独抽成函数是为了让守卫能直接打它：若这里退回 ``pd.DataFrame()``（零列），
+    ``to_csv`` 会写出无表头空文件，下游 ``pd.read_csv`` 抛 ``EmptyDataError``，
+    空仓日的邮件链就断在这一步（2026-11-13 实测）。
+    """
+    df = pd.DataFrame(columns=_PICK_COLUMNS)
+    df.attrs["signal_date"] = str(signal_date)
+    df.attrs["empty"] = True
+    return df
+
+
 def _vr_percentile(panel: dict, day, pool_syms: set | None = None) -> dict:
     """当日量比分位（0~1），volume / 前 20 日均量（不含当日，避免自我稀释）。
 
@@ -196,11 +209,7 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         })
     df = pd.DataFrame(rows)
     if df.empty:
-        # 空清单也返回**带列名**的空表（见 _PICK_COLUMNS 注释），不要返回零列 DataFrame
-        df = pd.DataFrame(columns=_PICK_COLUMNS)
-        df.attrs["signal_date"] = str(last_date)
-        df.attrs["empty"] = True
-        return df
+        return _empty_picks(last_date)
 
     # 漏斗（便于看每层剔掉多少）
     n0 = len(df)
