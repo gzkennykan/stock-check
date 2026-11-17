@@ -101,6 +101,9 @@ _FINANCIAL_REFERENCING_ALLOWLIST = frozenset({
     "tests/test_financial_schema_pit.py",   # 同事 ①-1：财务表 PIT 披露日守卫（合法测试）
     "tests/test_fundamental_pit.py",        # 同事 ①-2：单期锚定 + 披露日降级的纯函数回归（合法测试）
     "tests/test_margin_data_register_cleanup.py",  # M15-A：insert_margin_data 注册异常安全单测（内存库，非回放；net_margin 为 margin_data 业务列）
+    "tests/test_data_freshness.py",       # 缺口审计的 TableSpec 字面量（test_gaps_skip_non_daily_category
+                                          # 用 financial_data/periodic 验证「季度表不参与缺口审计」，
+                                          # 只比表名与分类，不读财务数值、不进回放）。2026-11-17 补登记。
     "tests/test_no_financial_in_replay.py",
 })
 
