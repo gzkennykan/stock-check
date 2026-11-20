@@ -12,15 +12,22 @@
 🔴 读 CSV 必须 ``dtype={"code": str}``：否则 pandas 推断成整数，前导零丢失
    （000923 → 923），清单会误导下单。
 
-🔴 两个口径别搞混（2026-11-02 修正）：
+🔴 三个口径别搞混（2026-11-02 / 11-20 两次修正）：
    * 「上一批表现」= **次日开盘买入** → 截止日收盘（可成交口径，与回测一致）；
      旧实现用信号日收盘价，比真实可成交结果每天悲观 0.08~0.17pp。
    * 「候选数 < 阈值」= **今日空仓**，正文顶部出横幅、标题也改写，
      避免 1~2 只候选被当成一个「等权组合」（那实际是单票 100%）。
+   * 「基准」= **流动性匹配**（信号日 20 日均额 ≥ 1 亿，与候选池同一门槛），
+     不是全市场等权。原因：候选池只含流动票，拿它比含微盘的全市场，
+     20 日尺度上会系统性偏负 **0.76pp**（2026-11-20 A/B 实测：同一批票
+     −0.60% vs +0.16%）。库缺 ``amount`` 时自动退回全市场，且**把口径印在正文里**，
+     不许静默换基准。
 """
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import math
 import sys
 from pathlib import Path
 
@@ -31,6 +38,120 @@ DATA = ROOT / "data_cache"
 
 # 涨=红 / 跌=绿（本项目唯一语义，禁止反向）
 UP, DOWN = "#E4393F", "#2E9E44"
+
+# 「上一批表现」里除 T+1 之外还要看的持有期。20 = 策略设计持有期
+# （``analysis/significance.py::CANONICAL_ALPHA`` 的 horizon_days），5 = 中途对照。
+REVIEW_HORIZONS = (5, 20)
+
+# 「同类股」门槛：与 tools.daily_picks.MIN_AMOUNT 同一数值。这里不 import 它，
+# 因为 daily_picks 会拉起 backtest/strategies 一整条重依赖，邮件生成器用不到。
+LIQ_MIN_AMOUNT = 1e8
+# 同类股样本数下限：低于此值说明库还没回填够，退回全市场口径，
+# 免得拿几十只票的均值当基准。测试里 monkeypatch 改小即可，不必造 200 只股票。
+LIQ_MIN_NAMES = 200
+
+
+def _market_avg(con, sig_date, entry_date, exit_date) -> tuple[float, str]:
+    """同期「同类股」等权收益，返回 ``(收益, 口径标签)``。
+
+    口径＝**信号日** 20 日均成交额 ≥ ``LIQ_MIN_AMOUNT`` 的全体股票，
+    在 ``entry_date`` 开盘 → ``exit_date`` 收盘的等权收益。
+    用信号日的流动性而不是买入日：候选池本身就是按信号日 ``amt20`` 筛的，
+    且买入日的成交额要等收盘才知道 —— 用它等于给基准开一个前视口子。
+
+    库缺 ``amount`` 列 / 窗口不足 21 根 / 同类股 < ``LIQ_MIN_NAMES`` 只时退回**全市场等权**，
+    并把「全市场」写进标签由调用方印出来。🔴 绝不静默换基准：
+    两种口径在 20 日尺度上差 0.76pp，读者必须知道自己看的是哪一种。
+    """
+    lo = sig_date - dt.timedelta(days=60)
+    try:
+        row = con.execute("""
+            WITH w AS (
+              SELECT symbol, trade_date, amount,
+                     AVG(amount) OVER (PARTITION BY symbol ORDER BY trade_date
+                                       ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS amt20,
+                     COUNT(amount) OVER (PARTITION BY symbol ORDER BY trade_date
+                                         ROWS BETWEEN 20 PRECEDING AND CURRENT ROW) AS n
+              FROM daily_kline
+              WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+            ),
+            liq AS (
+              SELECT symbol FROM w
+              WHERE trade_date = CAST(? AS DATE) AND n >= 21 AND amt20 >= ?
+            )
+            SELECT AVG(kx.close / ko.open - 1) AS m, COUNT(*) AS k
+            FROM daily_kline ko
+            JOIN daily_kline kx ON kx.symbol = ko.symbol
+                               AND kx.trade_date = CAST(? AS DATE)
+            WHERE ko.trade_date = CAST(? AS DATE)
+              AND ko.open > 0 AND kx.close > 0
+              AND ko.symbol IN (SELECT symbol FROM liq)
+        """, [lo, sig_date, sig_date, LIQ_MIN_AMOUNT, exit_date, entry_date]).fetchone()
+        if row and row[0] is not None and (row[1] or 0) >= LIQ_MIN_NAMES:
+            return float(row[0]), "同类(≥1亿)"
+    except Exception as exc:                     # noqa: BLE001 - 缺 amount 是预期降级路径
+        print(f"[review] 同类基准不可用（{type(exc).__name__}: {exc}）→ 退回全市场",
+              file=sys.stderr)
+
+    row = con.execute("""
+        SELECT AVG(kx.close / ko.open - 1), COUNT(*)
+        FROM daily_kline ko
+        JOIN daily_kline kx ON kx.symbol = ko.symbol
+                           AND kx.trade_date = CAST(? AS DATE)
+        WHERE ko.trade_date = CAST(? AS DATE)
+          AND ko.open > 0 AND kx.close > 0
+    """, [exit_date, entry_date]).fetchone()
+    return (float(row[0]) if row and row[0] is not None else float("nan")), "全市场"
+
+
+def _horizon_block(con, cal, cal_pos, latest, asof, h: int, pct) -> str:
+    """渲染「持有 h 个交易日」的对照行；找不到已满 h 日的批次则返回空串。
+
+    🔴 不能沿用「上一批」那个批次：最近一批的入场日永远是**今天**，T+5/T+20 永远不到期，
+       写死在同一批上就是死代码。这里沿批次倒序找**最近一个已满 h 个交易日**的批次。
+    """
+    cands = [r[0] for r in con.execute("""
+        SELECT DISTINCT signal_date FROM signal_records
+        WHERE source = 'daily_picks' AND signal_date < CAST(? AS DATE)
+        ORDER BY signal_date DESC LIMIT 60
+    """, [asof]).fetchall()]
+    if not cands:
+        return ""
+
+    for s in cands:
+        e = next((d for d in cal if d > s), None)      # 入场日 = 信号日之后第一个交易日
+        if e is None:
+            continue
+        i = cal_pos.get(e)
+        if i is None or i + h - 1 >= len(cal):
+            continue                                    # 未满 h 个交易日
+        t_date = cal[i + h - 1]
+        if t_date > latest:
+            continue                                    # 日历还没走到那一天
+        b = con.execute(f"""
+            SELECT AVG(k{h}.close / ko.open - 1)
+            FROM signal_records r
+            JOIN daily_kline ko ON ko.symbol = r.symbol
+                               AND ko.trade_date = CAST(? AS DATE)
+            JOIN daily_kline k{h} ON k{h}.symbol = r.symbol
+                                 AND k{h}.trade_date = CAST(? AS DATE)
+            WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
+              AND ko.open > 0 AND k{h}.close > 0
+        """, [e, t_date, s]).fetchone()
+        if not (b and b[0] is not None):
+            continue
+        r_h = float(b[0])
+        m_h, basis = _market_avg(con, s, e, t_date)
+        if math.isnan(m_h):
+            continue
+        ex = r_h - m_h
+        label = f"持有 {h} 个交易日" + ("（策略设计持有期）" if h == 20 else "")
+        return (
+            f"<br><b>{label}</b>（{s} 信号 → {e} 开盘 → {t_date} 收盘）："
+            f"等权 <b>{pct(r_h)}</b> vs {basis} {pct(m_h)} ⇒ "
+            f"超额 <b><font color='{UP if ex >= 0 else DOWN}'>{pct(ex)}</font></b>"
+        )
+    return ""
 
 
 def build_review_html(con, asof=None) -> str:
@@ -87,14 +208,7 @@ def build_review_html(con, asof=None) -> str:
         return ""
 
     batch["ret"] = batch["close"] / batch["entry_open"] - 1.0
-    mkt = con.execute("""
-        SELECT AVG(kx.close / ko.open - 1) AS mkt
-        FROM daily_kline ko
-        JOIN daily_kline kx ON kx.symbol = ko.symbol AND kx.trade_date = CAST(? AS DATE)
-        WHERE ko.trade_date = CAST(? AS DATE)
-          AND ko.open > 0 AND kx.close > 0
-    """, [asof, entry_date]).fetchone()
-    mkt_ret = float(mkt[0]) if mkt and mkt[0] is not None else float("nan")
+    mkt_ret, basis = _market_avg(con, sig_date, entry_date, asof)
 
     avg = float(batch["ret"].mean())
     excess = avg - mkt_ret if mkt_ret == mkt_ret else float("nan")
@@ -106,63 +220,24 @@ def build_review_html(con, asof=None) -> str:
     def pct(v):
         return "-" if v != v else f"{v * 100:+.2f}%"
 
-    # ── 持有 5 个交易日的对照（T+5）──
-    # 为什么要加：实测（2026-11-06，10 批/234 只次）买入日 T+1 超额 -0.71%，
-    # 但 T+3 转正 +0.03%、T+5 +0.64%。只看 T+1 会天天得出「策略不行」的结论，
-    # 而策略设计本身持有约 20 个交易日 —— 评估窗口和持有窗口必须对齐。
-    #
-    # 🔴 不能沿用「上一批」那个批次：最近一批的入场日永远是**今天**，T+5 永远不到期，
-    #    写死在同一批上就是死代码。这里改为：沿批次倒序找**最近一个已满 5 个交易日**的批次。
-    t5_html = ""
+    # ── 持有 5 / 20 个交易日的对照 ──
+    # 为什么要加：实测买入日 T+1 普遍偏弱，而策略设计持有约 20 个交易日
+    # （``CANONICAL_ALPHA`` 的 horizon_days）—— 评估窗口和持有窗口必须对齐。
+    # 2026-11-20 的 8×scorer A/B 进一步确认：同一批候选的日频超额
+    # H1 −0.06% / H5 −0.12% / H20 +0.15%，只看 T+1 就是拿错窗口评价策略。
+    t_horizon_html = ""
     try:
         cal = [r[0] for r in con.execute(
             "SELECT DISTINCT trade_date FROM index_daily ORDER BY trade_date").fetchall()]
-    except Exception as exc:  # noqa: BLE001 - index_daily 缺失/为空时只是不显示 T+5
-        print(f"[review] T+5 跳过：{type(exc).__name__}: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - index_daily 缺失/为空时只是不显示多窗口
+        print(f"[review] 多窗口跳过：{type(exc).__name__}: {exc}", file=sys.stderr)
         cal = []
 
     if cal:
         cal_pos = {d: i for i, d in enumerate(cal)}
         latest = cal[-1]
-        cands = [r[0] for r in con.execute("""
-            SELECT DISTINCT signal_date FROM signal_records
-            WHERE source = 'daily_picks' AND signal_date < CAST(? AS DATE)
-            ORDER BY signal_date DESC LIMIT 10
-        """, [asof]).fetchall()]
-        for s in cands:
-            e = next((d for d in cal if d > s), None)      # 入场日 = 信号日之后第一个交易日
-            if e is None:
-                continue
-            i = cal_pos.get(e)
-            if i is None or i + 4 >= len(cal):
-                continue                                    # 未满 5 个交易日
-            t5_date = cal[i + 4]
-            if t5_date > latest:
-                continue
-            b5 = con.execute("""
-                SELECT AVG(k5.close / ko.open - 1) AS r
-                FROM signal_records r
-                JOIN daily_kline ko ON ko.symbol = r.symbol AND ko.trade_date = CAST(? AS DATE)
-                JOIN daily_kline k5 ON k5.symbol = r.symbol AND k5.trade_date = CAST(? AS DATE)
-                WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
-                  AND ko.open > 0 AND k5.close > 0
-            """, [e, t5_date, s]).fetchone()
-            m5 = con.execute("""
-                SELECT AVG(k5.close / ko.open - 1)
-                FROM daily_kline ko
-                JOIN daily_kline k5 ON k5.symbol = ko.symbol AND k5.trade_date = CAST(? AS DATE)
-                WHERE ko.trade_date = CAST(? AS DATE) AND ko.open > 0 AND k5.close > 0
-            """, [t5_date, e]).fetchone()
-            if not (b5 and b5[0] is not None and m5 and m5[0] is not None):
-                continue
-            r5, m5v = float(b5[0]), float(m5[0])
-            ex5 = r5 - m5v
-            t5_html = (
-                f"<br><b>持有 5 个交易日</b>（{s} 信号 → {e} 开盘 → {t5_date} 收盘）："
-                f"等权 <b>{pct(r5)}</b> vs 全市场 {pct(m5v)} ⇒ "
-                f"超额 <b><font color='{UP if ex5 >= 0 else DOWN}'>{pct(ex5)}</font></b>"
-            )
-            break
+        for h in REVIEW_HORIZONS:
+            t_horizon_html += _horizon_block(con, cal, cal_pos, latest, asof, h, pct)
 
     col = UP if excess >= 0 else DOWN
     window = (f"{entry_date} 开盘 → {asof} 收盘" if entry_date != asof
@@ -171,15 +246,16 @@ def build_review_html(con, asof=None) -> str:
         "<div style='margin:10px 0 16px;padding:10px 12px;background:#f7f8fa;"
         "border-left:3px solid #4a6fa5;font-size:13px;line-height:1.7'>"
         f"<b>上一批表现</b>（{sig_date} 信号 → {window}，{n} 只）<br>"
-        f"等权 <b>{pct(avg)}</b> vs 全市场 {pct(mkt_ret)} ⇒ "
+        f"等权 <b>{pct(avg)}</b> vs {basis} {pct(mkt_ret)} ⇒ "
         f"超额 <b><font color='{col}'>{pct(excess)}</font></b>；"
         f"上涨 {wins}/{n}；"
         f"最好 {best['name']} <font color='{UP}'>{pct(best['ret'])}</font>，"
         f"最差 {worst['name']} <font color='{DOWN}'>{pct(worst['ret'])}</font>"
-        f"{t5_html}"
+        f"{t_horizon_html}"
         "<br><span style='color:#999;font-size:12px'>"
-        "（次日开盘买入口径，与回测一致；买入日普遍偏弱、T+3~T+5 多会收回，"
-        "单批噪声极大，勿据此判断策略好坏）"
+        "（次日开盘买入口径，与回测一致。基准＝信号日 20 日均额≥1亿的同类股等权——"
+        "候选池只含流动票，比含微盘的全市场会系统性偏负。买入日普遍偏弱、"
+        "T+3~T+20 多会收回，单批噪声极大，勿据此判断策略好坏）"
         "</span>"
         "</div>")
 

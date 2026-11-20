@@ -222,3 +222,134 @@ def test_empty_csv_still_builds_empty_state_mail(monkeypatch, tmp_path, capsys):
     assert "今日空仓" in html and "不开新仓" in html
     assert "EMPTY=1" in out and "今日空仓" in out, f"SUBJECT/EMPTY 标记缺失: {out}"
 
+
+# ══════════════════════════════════════════════════════════════════════
+# 2026-11-20 新增：T+20 对照 + 「同类股」基准
+# ══════════════════════════════════════════════════════════════════════
+
+
+def _mem_con_t20():
+    """20 个交易日 + index_daily：验证 T+20 分支能算出来。
+
+    数字（买入价一律取 10-20 开盘）：
+      甲 13.0/10.2 = +27.45%、乙 17.0/19.0 = -10.53% ⇒ 等权 +8.46%（T+20 收盘 11-08）
+      第 5 个交易日（10-24）：甲 12.0/10.2 = +17.65%、乙 17.0/19.0 ⇒ 等权 +3.56%
+    """
+    con = duckdb.connect(":memory:")
+    con.execute("""CREATE TABLE signal_records(
+        signal_date DATE, symbol VARCHAR, name VARCHAR, source VARCHAR,
+        signal_price DOUBLE, score DOUBLE, created_at TIMESTAMP)""")
+    con.execute("CREATE TABLE daily_kline("
+                "symbol VARCHAR, trade_date DATE, open DOUBLE, close DOUBLE)")
+    con.execute("CREATE TABLE stock_info(symbol VARCHAR, name VARCHAR)")
+    con.execute("CREATE TABLE index_daily(trade_date DATE, symbol VARCHAR)")
+
+    d1 = dt.date(2026, 10, 19)
+    con.executemany("INSERT INTO signal_records VALUES (?,?,?,?,?,?,?)", [
+        (d1, "000001", "甲", "daily_picks", 10.0, 1.0, None),
+        (d1, "000002", "乙", "daily_picks", 20.0, 2.0, None),
+    ])
+    con.executemany("INSERT INTO stock_info VALUES (?,?)",
+                    [("000001", "甲"), ("000002", "乙"), ("600000", "丙")])
+    con.executemany("INSERT INTO daily_kline VALUES (?,?,?,?)", [
+        ("000001", d1, 9.9, 10.0),
+        ("000001", dt.date(2026, 10, 20), 10.2, 11.0),
+        ("000001", dt.date(2026, 10, 24), 11.5, 12.0),
+        ("000001", dt.date(2026, 11, 8), 12.8, 13.0),
+        ("000002", d1, 20.1, 20.0),
+        ("000002", dt.date(2026, 10, 20), 19.0, 18.0),
+        ("000002", dt.date(2026, 10, 24), 18.2, 17.0),
+        ("000002", dt.date(2026, 11, 8), 17.2, 17.0),
+        ("600000", dt.date(2026, 10, 20), 10.1, 10.5),
+        ("600000", dt.date(2026, 10, 24), 10.8, 10.9),
+        ("600000", dt.date(2026, 11, 8), 10.5, 11.0),
+    ])
+    for i in range(20):                     # 10-20 ~ 11-08 连续 20 个交易日
+        con.execute("INSERT INTO index_daily VALUES (?,?)",
+                    [dt.date(2026, 10, 20) + dt.timedelta(days=i), "000001"])
+    return con
+
+
+def test_review_includes_t20_when_matured():
+    """T+20 必须是「策略持有窗口」那一行，且数字要对得上。
+
+    🔴 证伪力：把 ``REVIEW_HORIZONS`` 改回 ``(5,)``，本用例直接红 ——
+    而只看 T+1/T+5 正是「天天觉得策略不行」的根源（实测 H1 −0.06 / H5 −0.12 / H20 +0.15）。
+    """
+    html = build_review_html(_mem_con_t20(), asof=dt.date(2026, 11, 8))
+    assert "持有 20 个交易日（策略设计持有期）" in html, html
+    assert "持有 5 个交易日" in html
+    part = [p for p in html.split("<br>") if "持有 20 个交易日" in p]
+    assert part, html
+    assert "+8.46%" in part[0], f"T+20 批次收益算错: {part[0]}"
+
+
+def _mem_con_with_amount(liquid_amount=2e8, micro_amount=1e6):
+    """带 ``amount`` 的库：用来验证「同类股」基准会按流动性筛掉微盘。
+
+    信号日 10-19、买入日 10-20：
+      甲 11.0/10.2 = +7.84%、乙 18.0/19.0 = -5.26% ⇒ 批次等权 +1.29%
+      丙 10.5/10.1 = +3.96%（20 日均额 2 亿 ⇒ 同类）
+      丁 14.0/10.0 = +40.00%（20 日均额 100 万 ⇒ 微盘，必须被剔出基准）
+    ⇒ 同类基准 +3.96% ⇒ 超额 **-2.67%**；若退化成全市场则为 +11.64% ⇒ 超额 -10.35%
+    """
+    con = duckdb.connect(":memory:")
+    con.execute("""CREATE TABLE signal_records(
+        signal_date DATE, symbol VARCHAR, name VARCHAR, source VARCHAR,
+        signal_price DOUBLE, score DOUBLE, created_at TIMESTAMP)""")
+    con.execute("CREATE TABLE daily_kline("
+                "symbol VARCHAR, trade_date DATE, open DOUBLE, close DOUBLE, amount DOUBLE)")
+    con.execute("CREATE TABLE stock_info(symbol VARCHAR, name VARCHAR)")
+
+    d1, d2 = dt.date(2026, 10, 19), dt.date(2026, 10, 20)
+    con.executemany("INSERT INTO signal_records VALUES (?,?,?,?,?,?,?)", [
+        (d1, "000001", "甲", "daily_picks", 10.0, 1.0, None),
+        (d1, "000002", "乙", "daily_picks", 20.0, 2.0, None),
+    ])
+    con.executemany("INSERT INTO stock_info VALUES (?,?)",
+                    [("000001", "甲"), ("000002", "乙"),
+                     ("600000", "丙"), ("600001", "丁")])
+
+    amt = {"000001": micro_amount, "000002": micro_amount,
+           "600000": liquid_amount, "600001": micro_amount}
+    hist = [dt.date(2026, 9, 28) + dt.timedelta(days=i) for i in range(21)]
+    rows = []
+    for sym, a in amt.items():
+        for d in hist:                       # 21 根历史 → 窗口 n==21
+            rows.append((sym, d, 1.0, 1.0, a))
+        rows.append((sym, d1, 10.0, 10.0, a))
+    rows += [
+        ("000001", d2, 10.2, 11.0, micro_amount),
+        ("000002", d2, 19.0, 18.0, micro_amount),
+        ("600000", d2, 10.1, 10.5, liquid_amount),
+        ("600001", d2, 10.0, 14.0, micro_amount),
+    ]
+    con.executemany("INSERT INTO daily_kline VALUES (?,?,?,?,?)", rows)
+    return con
+
+
+def test_review_benchmark_excludes_microcaps(monkeypatch):
+    """基准必须只含「同类股」：微盘丁 +40% 不许拉高基准。
+
+    🔴 证伪力：删掉 ``_market_avg`` 里的 ``IN (SELECT symbol FROM liq)``，
+    超额会从 -2.67% 变成 -10.35%，本用例红。
+    """
+    import tools.daily_picks_mail as mail_mod
+    monkeypatch.setattr(mail_mod, "LIQ_MIN_NAMES", 1)   # 测试库只有 1 只同类股
+
+    html = build_review_html(_mem_con_with_amount(), asof=dt.date(2026, 10, 20))
+    assert "同类(≥1亿)" in html, f"基准口径标签缺失: {html}"
+    line = next(p for p in html.split("<br>") if "超额" in p)
+    assert "-2.67%" in line, f"同类基准算错: {line}"
+    assert "-10.35%" not in html, "微盘被算进基准了（漏了流动性过滤）"
+
+
+def test_review_benchmark_label_visible_when_falling_back():
+    """库缺 amount 时退回全市场，但**必须把口径印出来**（不许静默换基准）。
+
+    两种口径在 20 日尺度上差 0.76pp，读者有权知道看的是哪一种。
+    """
+    html = build_review_html(_mem_con(), asof=dt.date(2026, 10, 20))
+    assert "vs 全市场" in html, f"降级后未标口径: {html}"
+    assert "vs 同类(≥1亿)" not in html, "降级后仍标成同类基准（口径标签在撒谎）"
+
