@@ -74,40 +74,47 @@ def score_from_lhb(inst_net_yuan: float, n_times: int) -> tuple[int, str]:
 def compute_insti_scores(asof=None, lookback: int = LOOKBACK_DAYS) -> dict[str, dict]:
     """批量算全市场机构行为分（**一次查询**，不做逐股查询）。
 
+    🔴 **必须复用应用的单例连接**（``data.database.get_connection``），
+    不能用 ``duckdb.connect(read_only=True)`` 另开一个：
+    Streamlit 应用全程以读写方式占用库（DuckDB 单写者），另开连接会抛
+    ``IOException: 另一个程序正在使用此文件`` → 调用方若静默兜底成空 dict，
+    界面上就会"整列都是 —"，而真正原因是查询根本没跑成
+    （2026-12-01 就踩了这个坑）。
+
     :param asof: 截止交易日；None 取库内最新交易日
     :param lookback: 回看的**交易日**个数（取 daily_kline 的最近 N 个交易日）
     :return: ``{symbol: {"score","has_event","inst_net","n_times","kind"}}``
         ``inst_net`` 单位是**元**。
+    :raises Exception: 数据库不可用/被其它进程独占时**原样抛出**，
+        由调用方决定如何提示；**禁止在这里静默返回空 dict**。
     """
-    import duckdb
+    from data.database import get_connection
 
-    from config import DB_PATH
+    con = get_connection(read_only=True)
+    # 不 close：它是进程级单例，close() 本身是 no-op（见 data/database.py）
 
-    con = duckdb.connect(str(DB_PATH), read_only=True)
-    try:
-        if asof is None:
-            row = con.execute("SELECT MAX(trade_date) FROM daily_kline").fetchone()
-            if not row or row[0] is None:
-                return {}
-            asof = row[0]
-        dates = [r[0] for r in con.execute(
-            "SELECT DISTINCT trade_date FROM daily_kline "
-            "WHERE trade_date <= CAST(? AS DATE) "
-            "ORDER BY trade_date DESC LIMIT ?", [asof, int(lookback)]).fetchall()]
-        if not dates:
+    if asof is None:
+        row = con.execute("SELECT MAX(trade_date) FROM daily_kline").fetchone()
+        if not row or row[0] is None:
             return {}
-        d_start, d_end = dates[-1], dates[0]
+        asof = row[0]
 
-        rows = con.execute("""
-            SELECT symbol,
-                   SUM(COALESCE(inst_buy,0) - COALESCE(inst_sell,0)) * ? AS inst_net_yuan,
-                   COUNT(*) AS n_times
-            FROM lhb_daily
-            WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
-            GROUP BY symbol
-        """, [_WAN, d_start, d_end]).fetchall()
-    finally:
-        con.close()
+    dates = [r[0] for r in con.execute(
+        "SELECT DISTINCT trade_date FROM daily_kline "
+        "WHERE trade_date <= CAST(? AS DATE) "
+        "ORDER BY trade_date DESC LIMIT ?", [asof, int(lookback)]).fetchall()]
+    if not dates:
+        return {}
+    d_start, d_end = dates[-1], dates[0]
+
+    rows = con.execute("""
+        SELECT symbol,
+               SUM(COALESCE(inst_buy,0) - COALESCE(inst_sell,0)) * ? AS inst_net_yuan,
+               COUNT(*) AS n_times
+        FROM lhb_daily
+        WHERE trade_date BETWEEN CAST(? AS DATE) AND CAST(? AS DATE)
+        GROUP BY symbol
+    """, [_WAN, d_start, d_end]).fetchall()
 
     out: dict[str, dict] = {}
     for sym, net, n in rows:

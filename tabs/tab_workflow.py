@@ -706,10 +706,14 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
 
     # 机构行为（A1'）：**一次批量查询**近 20 交易日龙虎榜机构净买卖，
     # 不做逐股查询（5000+ 次等值查会退化成全表扫描，本项目实测过）。
+    # 🔴 失败必须**显式告知**：静默兜底成空 dict 会让整列显示「—」，
+    #    看起来像"没有机构痕迹"，实际是查询没跑成（2026-12-01 踩过）。
+    insti_err = ""
     try:
         insti_map = compute_insti_scores()
-    except Exception:
-        insti_map = {}          # 数据不可用 → 全部视为"无事件"，不惩罚任何股票
+    except Exception as exc:                      # noqa: BLE001 - 要原样提示给用户
+        insti_map = {}
+        insti_err = f"{type(exc).__name__}: {exc}"
 
     if not silent:
         progress = st.progress(0, "正在执行4维度深度诊断...")
@@ -942,6 +946,20 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
     mc2.metric("🟡 可关注", f"{yellow} 只")
     mc3.metric("🟠 观察", f"{orange} 只")
     mc4.metric("🔴 暂不建议", f"{red} 只")
+
+    # 机构行为的"存活状态"：只看表格容易误判成"全都没数据"
+    if insti_err:
+        st.warning(
+            f"⚠️ 机构行为数据查询失败（{insti_err}）→ 本表该列全部显示「—」。"
+            "这**不是**“没有机构痕迹”，而是数据没取到。")
+    else:
+        _n_has = int(df_diag["insti_has_event"].sum())
+        _n_pos = int((df_diag["insti_score"] > 0).sum())
+        _n_neg = int((df_diag["insti_score"] < 0).sum())
+        st.caption(
+            f"机构行为（近 20 交易日龙虎榜机构专用席位）：{len(df_diag)} 只候选中 "
+            f"**{_n_has} 只**有记录（加分 {_n_pos} · 扣分 {_n_neg}），其余显示「—」；"
+            "「—」＝无记录，**不扣分**。")
 
     st.divider()
 
