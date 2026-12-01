@@ -664,7 +664,9 @@ def render():
     st.divider()
     st.subheader("🔬 4维度深度诊断")
     st.caption(
-        "同花顺AI方法论：技术面(40%) + 资金面(30%) + 基本面(20%) + 机构行为(10%) → 综合评分"
+        "技术面(40%) + 资金面(30%) + 基本面(20%) → 归一化为基础分；"
+        "机构行为＝近 20 日龙虎榜机构净买/净卖的有向加减分（-3~+5），"
+        "无记录显示「—」且不扣分"
     )
 
     if not candidates:
@@ -693,11 +695,21 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
     1. 技术面 40% — 趋势/均线/RSI/MACD/动量
     2. 资金面 30% — 主力净流入/近10日累计/资金趋势
     3. 基本面 20% — ROE/利润增速/毛利率/负债率
-    4. 机构行为 10% — 涨停池/资金TOP20重叠
+    4. 机构行为 — 近 20 日龙虎榜「机构专用席位」净买卖的有向加减分（-3~+5）
+       依据 docs/insti_behavior_2026-12-01.md 的事件研究；无事件不加不扣
     """
     from data.technicals import compute_full_analysis, compute_multitimeframe
     from data.fund_flow import get_fund_flow_summary
     from data.fundamental import fetch_financial_indicators
+    from data.institutional import (compute_insti_scores, composite_score,
+                                    describe as describe_insti)
+
+    # 机构行为（A1'）：**一次批量查询**近 20 交易日龙虎榜机构净买卖，
+    # 不做逐股查询（5000+ 次等值查会退化成全表扫描，本项目实测过）。
+    try:
+        insti_map = compute_insti_scores()
+    except Exception:
+        insti_map = {}          # 数据不可用 → 全部视为"无事件"，不惩罚任何股票
 
     if not silent:
         progress = st.progress(0, "正在执行4维度深度诊断...")
@@ -868,35 +880,36 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
 
         row["funda_score"] = min(funda_score, 28)
 
-        # ── 维度4：机构行为 ──
-        insti_score = 0
-        zt_codes = set(str(c).zfill(6) for c in st.session_state.get("wf_candidates", set())
-                        if str(c).zfill(6) in st.session_state.get("wf_zt_codes", set()))
-        ff_top_codes = st.session_state.get("wf_overlap_ff", set())
-
-        if code in zt_codes:
-            insti_score += 6  # 涨停板重叠
-        if code in ff_top_codes:
-            insti_score += 6  # 资金TOP20重叠
-
-        row["insti_score"] = insti_score
+        # ── 维度4：机构行为（A1'）──
+        # 依据 docs/insti_behavior_2026-12-01.md：近 20 日龙虎榜「机构净买」未来 5 日
+        # 超额 +1.06%、「机构净卖」-2.32%、纯游资 -1.42%。
+        # ⇒ 有向加减分（-3 ~ +5）；连板/封单不加分（属游资过热，与"剔除上榜股"一致）。
+        _insti = insti_map.get(str(code).zfill(6))
+        if _insti:
+            row["insti_score"] = int(_insti["score"])
+            row["insti_has_event"] = True
+            row["insti_disp"] = f"{int(_insti['score']):+d}"
+            row["insti_entry"] = _insti
+        else:
+            row["insti_score"] = 0
+            row["insti_has_event"] = False
+            row["insti_disp"] = "—"          # 无事件 ≠ 0 分，UI 必须可区分
+            row["insti_entry"] = {}
 
         # ── 综合评分 ──
-        # 各维度归一化到百分制
-        composite = (
-            row["tech_score"] / 70 * 40 +
-            row["flow_score"] / 40 * 30 +
-            row["funda_score"] / 28 * 20 +
-            row["insti_score"] / 12 * 10
-        )
-        row["composite"] = round(composite, 1)
+        # 基础分：技术/资金/基本面（满分 90）归一到 100；
+        # 机构行为是**额外**有向分：有事件才加/扣，无事件不惩罚。
+        row["composite"] = composite_score(
+            row["tech_score"], row["flow_score"], row["funda_score"],
+            row["insti_score"])
 
         # 评级
-        if composite >= 70:
+        _comp = row["composite"]
+        if _comp >= 70:
             row["rating"] = "🟢 强烈关注"
-        elif composite >= 55:
+        elif _comp >= 55:
             row["rating"] = "🟡 可关注"
-        elif composite >= 40:
+        elif _comp >= 40:
             row["rating"] = "🟠 观察"
         else:
             row["rating"] = "🔴 暂不建议"
@@ -935,7 +948,7 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
     # 诊断结果表
     display = df_diag.copy()
     show_cols = ["code", "name", "composite", "rating",
-                 "tech_score", "flow_score", "funda_score", "insti_score"]
+                 "tech_score", "flow_score", "funda_score", "insti_disp"]
     show_cols += [c for c in ["close", "ret_20d", "rsi14", "ff_today_yi", "roe", "profit_yoy"]
                   if c in display.columns]
     show_cols = [c for c in show_cols if c in display.columns]
@@ -946,7 +959,7 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
         "code": "代码", "name": "名称", "composite": "综合分",
         "rating": "评级", "tech_score": "技术面",
         "flow_score": "资金面", "funda_score": "基本面",
-        "insti_score": "机构行为",
+        "insti_disp": "机构行为",
         "close": "最新价", "ret_20d": "20日收益%",
         "rsi14": "RSI(14)", "ff_today_yi": "今日主力(亿)",
         "roe": "ROE(%)", "profit_yoy": "利润增速%",
@@ -993,7 +1006,7 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
             with top_r:
                 st.caption(
                     f"技术面 {r['tech_score']}/70 · 资金面 {r['flow_score']}/40 · "
-                    f"基本面 {r['funda_score']}/28 · 机构 {r['insti_score']}/12")
+                    f"基本面 {r['funda_score']}/28 · 机构 {r.get('insti_disp', '—')}")
 
             ca1, ca2 = st.columns(2)
             with ca1:
@@ -1027,14 +1040,12 @@ def _run_deep_diagnostics(codes: list, name_map: dict, silent: bool = False):
                     ("负债率", f"{r.get('debt_ratio', 'N/A')}%"),
                 ])
             with cb2:
-                zt_codes = set(str(c).zfill(6) for c in st.session_state.get("wf_candidates", set())
-                                if str(c).zfill(6) in st.session_state.get("wf_zt_codes", set()))
-                ff_top = st.session_state.get("wf_overlap_ff", set())
-                items = ([("🔥 涨停板重叠", "")] if code in zt_codes else [])
-                items += ([("💰 资金TOP20重叠", "")] if code in ff_top else [])
-                if not items:
-                    items = [("无特殊机构信号", "")]
-                diagnosis_section("机构行为", "🏛️", r["insti_score"], 12, items)
+                _sc = int(r.get("insti_score", 0))
+                _has = bool(r.get("insti_has_event"))
+                items = (describe_insti(r.get("insti_entry")) if _has
+                         else [("窗口内无龙虎榜记录", "无事件不扣分，显示「—」")])
+                # 满分按 +5 计；负分时进度条为空、颜色转跌色（有意为之）
+                diagnosis_section("机构行为", "🏛️", _sc, 5, items)
 
             act1, act2 = st.columns(2)
             with act1:
