@@ -260,6 +260,23 @@ def build_review_html(con, asof=None) -> str:
         "</div>")
 
 
+#: 🔴 观察期开关（2026-12-12 起）。True ⇒ 邮件顶部强制加「仅观察、勿下单」横幅。
+#: 依据：36 个信号日累计 −12.79%，同期市场 +5.60%（差 −18.39pp）；
+#:       ≥10 只候选的 21 个批次日内超额 −0.54pp（t=−2.16，显著为负）。
+#: 验证通过（样本外为正）后改回 False 即可恢复「可执行」口径。
+OBSERVE_MODE = True
+
+_OBSERVE_BANNER = (
+    "<div style='margin:10px 0 12px;padding:10px 12px;background:#FDECEC;"
+    "border-left:3px solid #C0392B;font-size:13px;line-height:1.7'>"
+    "<b>⚠️ 策略处于观察期 —— 请勿据此下单</b><br>"
+    "36 个信号日实测：累计 <b>−12.79%</b>，同期市场 <b>+5.60%</b>（差 −18.39pp）；"
+    "候选 ≥10 只的日子日内超额 −0.54pp（t=−2.16，显著为负）。<br>"
+    "<span style='color:#888'>本邮件仅作记录与观察，不构成买入清单；系统已停止自动生成挂单。</span>"
+    "</div>"
+)
+
+
 def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
                review_html: str = "", min_picks: int = 0) -> str:
     """把候选表渲染成 HTML 片段。df 需含 code/name/industry/close/ret20/vr_pct/amt20/score。
@@ -305,6 +322,7 @@ def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
         "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222\">"
         "<p><b>每日候选 · __DATE__</b></p>"
         f"<p>{summary}；下表前 {min(top, n_all)} 只。</p>",
+        (_OBSERVE_BANNER if OBSERVE_MODE else ""),   # 观察期横幅（置顶，先于一切）
         banner,
         review_html,
         "<table border='1' cellspacing='0' cellpadding='5' "

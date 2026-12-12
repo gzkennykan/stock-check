@@ -108,7 +108,7 @@ REM     data.sync 边下边读，当日最终只入库 1,058 行（正常约 5,219），
 REM     链尾却仍是 [exit code] 0 ---- 静默的半包数据，比直接报错危险得多。
 REM     判据：指数 .day（sh000001/sz399001/sz399006）末根 bar 不早于今日，取最小值。
 REM     用指数不用个股：指数每交易日必有 bar，个股会停牌/退市，用个股必误报。
-REM     行为：有界等待 600s（每 30s 重试）；仍陈旧则退出码 4 拦下整条链，
+REM     行为：有界等待 1800s（每 30s 重试）；仍陈旧则退出码 4 拦下整条链，
 REM     宁可不写，也不写不完整的一天。周末/未收盘/非交易日自动跳过（退出码 0）。
 set "STEP=(0.2) tdx_freshness"
 %PY% tools\check_tdx_freshness.py 2>&1
@@ -198,16 +198,24 @@ set "STEP=(5) record_daily_signals"
 %PY% tools\record_daily_signals.py 2>&1
 if errorlevel 1 goto :SYNC_FAIL
 
-REM (6) 生成次日开盘的下单清单（只读，绝不下单）
+REM (6) 生成次日开盘的下单清单（--commit：写 PENDING 纸面挂单，绝不真下单）
 REM     已验证有效的策略是「大涨后缩量回踩」：置换检验 z=+19.68（8/8 变体通过），
 REM     而「放量上涨」z=-1.17 已证伪。实测 alpha 在择时不在选股，收益呈彩票型，
 REM     必须分散持仓（20 仓回撤 -38.7%，200 仓 -17.8%，400 仓 -9.3%）。
-REM     本步只把清单写到 backtest\_orders_{buy,sell}_YYYYMMDD.csv，
-REM     不自动下单、也不新增挂单（要新增挂单须人工加 --commit）。
-REM     注意：本步即使不加 --commit 也会先结算上一批 PENDING 挂单（会写 trade_ledger）。
+REM     清单写到 backtest\_orders_{buy,sell}_YYYYMMDD.csv，并把买/卖计划写成
+REM     status='PENDING' 的**纸面**挂单（mode=paper）；次日运行时按真实开盘价
+REM     结算为 FILLED。绝不下真单、绝不碰券商。
+REM     【重要】2026-11-30 起默认加 --commit：此前日链自 2026-10-08 起再没提交过
+REM     任何挂单，台账被冻在 09-30 那一批（80 只全触发止损也卖不掉），现金/持仓/
+REM     每仓目标全是冻结值，却每天照常打印 —— 属「看起来在工作」的静默失真。
+REM     不做 reset：那 80 笔是真实持仓，如实结算比抹掉更可信。
+REM     注意：无论加不加 --commit，本步都会先结算上一批 PENDING 挂单（写 trade_ledger）。
 REM     仓位上限(slots) 不来自任何文件；本步不传 --slots，故一律用 DEFAULT_SLOTS=200。
 REM     想临时改仓位上限：用 gen_orders.bat --slots N，不要在每日链路里硬编码。
-set "STEP=(6) gen_daily_orders"
+set "STEP=(6) gen_daily_orders (observe: no ledger writes)"
+REM    观察期（2026-12-12 起）：不传 --commit -> 只打印/导出清单，**不写 trade_ledger**。
+REM    依据：36 个信号日累计 -12.79%，同期市场 +5.60%（差 -18.39pp）。
+REM    恢复执行只需把下面的 --commit 加回来。
 %PY% tools\gen_daily_orders.py 2>&1
 if errorlevel 1 goto :SYNC_FAIL
 REM ============================================================
@@ -231,6 +239,15 @@ REM     若把它改成阻断式，日链会每天失败，告警反而彻底失敏。
 set "STEP=(8) check_data_freshness"
 %PY% tools\check_data_freshness.py 2>&1
 if errorlevel 1 echo [WARN] data freshness: stale tables detected (non-fatal, chain continues)
+
+REM (9) 备份不可重建的关键表（signal_records / trade_ledger / watchlist）
+REM     只导这三张（合计约 9 千行 / 0.15 MB）；daily_kline 等大表能从 TDX/腾讯重拉，
+REM     每天全库备份 672 MB 换不来价值（见 tools/backup_key_tables.py 顶部说明）。
+REM     必须在 (5) 之后：signal_records 正是 (5) 写入的。
+REM     非阻断：备份失败只告警，不影响已完成的数据同步。
+set "STEP=(9) backup_key_tables"
+%PY% -m tools.backup_key_tables 2>&1
+if errorlevel 1 echo [WARN] backup_key_tables failed (non-fatal, chain continues)
 
 echo [OK] all sync steps finished
 exit /b 0
