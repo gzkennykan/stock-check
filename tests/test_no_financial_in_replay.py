@@ -85,6 +85,12 @@ _FINANCIAL_REFERENCING_ALLOWLIST = frozenset({
     "data/screener.py",           # _fetch_profitability_data 选股当日语境
     "data/factors.py",            # compute_ambush_score 的质量档（当日语境，允许）
     "data/margin.py",             # 融资融券相关列
+    "data/margin_official.py",    # 交易所官方两融源（替代 2026-11-05 停更的金十源）。
+                                  # 命中的 `net_margin` 是 **margin_data 业务列**（融资净额，元），
+                                  # 因两接口均无「融资偿还额」而如实置 None —— 与财务指标
+                                  # 「净利率(net_margin, %)」同名但语义无关；同 data/margin.py
+                                  # 与 tests/test_margin_data_register_cleanup.py 的既有先例。
+                                  # 2026-11-24 补登记（此前该文件未提交，守卫长期红）。
     "data/llm_analysis.py",       # 财务指标拼进 LLM 提示
     # --- 展示 / 入口 ---
     "tabs/tab13_fundamental.py",

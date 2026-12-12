@@ -96,9 +96,59 @@ def _run_northbound_summary(base_date: str | None, today: str) -> object:
     return m.fetch_northbound_summary(force_refresh=True)
 
 
+#: ``margin_data`` 单次回补最多向上游发起的交易日数（与 lhb / zt_pool 同口径，防横扫）。
+_MARGIN_BACKFILL_MAX_DAYS = 30
+
+
 def _run_margin(base_date: str | None, today: str) -> object:
-    import data.margin as m
-    return m.get_margin_market(force_refresh=True)
+    """按交易日**逐日回补** ``margin_data`` 缺口（交易所官方源，方案 A 口径）。
+
+    为什么不再用 ``data.margin.get_margin_market()``
+    ------------------------------------------------
+    它走 akshare ``macro_china_market_margin_sh/sz``，底层是**金十数据**的
+    ``cdn.jin10.com/data_center/reports/fs_1.json``。实测（2026-11-23）该文件
+    **最新只到 2026-11-05**，于是 ``margin_data`` 静默缺 11-06~11-20 共 11 个交易日；
+    而本步骤是**非阻断**的 ⇒ 整条链照样 ``exit 0``，13 天无人发现。
+    改走交易所官方接口（``data.margin_official``），并沿用 lhb 的「缺失集合」规则自愈。
+
+    规则（与 ``_run_lhb`` 同构）::
+
+        recent   = 日历[-_MARGIN_BACKFILL_MAX_DAYS:]     # 日历取自 daily_kline
+        existing = margin_data 已有 trade_date 集合
+        todo     = [d for d in recent if d not in existing]
+
+    * 表为空 / 有历史空洞 → 只补窗口内缺失日；
+    * ``todo`` 为空 → **零上游请求**，直接返回空列表。
+
+    🔴 写库必须走 ``dbmod.insert_margin_data``（模块属性），才能被
+    ``install_insert_recorders`` 的包装器拦截 —— 否则 ``--dry-run`` 会真的落库。
+    """
+    import data.database as dbmod
+    import data.margin_official as mo
+
+    conn = dbmod.get_connection(read_only=True)
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT trade_date FROM daily_kline "
+            "WHERE trade_date IS NOT NULL ORDER BY trade_date").fetchall()
+        calendar = [r[0] for r in rows if r[0] is not None]
+        existing = {r[0] for r in conn.execute(
+            "SELECT DISTINCT trade_date FROM margin_data").fetchall()
+            if r[0] is not None}
+    finally:
+        conn.close()
+
+    recent = calendar[-_MARGIN_BACKFILL_MAX_DAYS:]
+    todo = [d for d in recent if d not in existing]
+    if not todo:
+        return []
+
+    df, failed = mo.build_rows([d.isoformat() for d in todo], verbose=False)
+    if not df.empty:
+        dbmod.insert_margin_data(df)        # 🔴 走模块属性以被 dry-run 包装器拦截
+    for d in failed:
+        logger.warning("两融回补单日失败 date=%s", d)
+    return [{"date": d.isoformat(), "rows": 0 if df.empty else int(len(df))} for d in todo]
 
 
 #: 单次回补最多向上游发起的请求数（= 最多补的交易日数）。

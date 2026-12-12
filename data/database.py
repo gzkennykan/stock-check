@@ -96,12 +96,24 @@ def get_connection(read_only: bool = False):
     if c is None:
         raw = duckdb.connect(str(DB_PATH), read_only=False)
         raw.execute("PRAGMA threads=2")
-        # 止血开关（任务 #40/#47）：本库 daily_kline 的行组 zone-map 统计已过期，
-        # 优化器 filter_pushdown 会把 `symbol = ?` 下推成整块跳过，静默丢行
-        # （实测 110,523 行 / 5,241 只股票读不到，如 get_kline('601123') 返回 0）。
-        # 禁用 filter_pushdown 后等值查与全表扫结果一致。
-        # TODO(任务#40)：库文件重建完成后，评估是否可移除此开关（重建后应可移除）。
-        raw.execute("SET disabled_optimizers='filter_pushdown'")
+        # ✅ 2026-11-24 任务#40 结案：止血开关**已移除**。
+        #
+        # 移除依据（A/B 证伪实验，各抽样 200 个 symbol + 200 个 trade_date）：
+        #   * 原生连接（不带 disabled_optimizers）：等值查 vs 范围查 **丢行 0/400**，
+        #     单日等值查 0.001s；
+        #   * 带开关连接：丢行同样 0/400，但**采样耗时 8.8s vs 2.7s（慢 3.3 倍）**
+        #     ⇒ 开关已无保护价值，纯粹在拖慢每一条查询。
+        #
+        # 历史背景：本库 daily_kline 的行组 zone-map 统计曾过期，优化器把
+        # `symbol = ?` 下推成整块跳过，静默丢行（实测 110,523 行 / 5,241 只读不到，
+        # 如 get_kline('601123') 返回 0）。该故障已随库重建消失。
+        #
+        # 🔴 若将来再次出现「等值查少行」：先跑 tools/check_db_integrity.py。
+        #    ⚠️ 该哨兵内部走 get_connection —— 若把开关重新加回，它会**恒判健康**
+        #    （用止血后的连接去测止血有没有必要），属于自我掩盖，务必先移除开关再测。
+        # 🔴 本开关禁用期间还掩盖过一个副作用：filter_pushdown 缺失会让
+        #    `WHERE trade_date IN (...)` 无法跳过行组，退化成全表扫描 ——
+        #    2026-11-24 排查 mf 因子时因此连续两次挂死 + 一次 OOM。
         c = _SharedConnection(raw)
         _thread_conn._conn = c
         with _DB_CONNS_LOCK:
@@ -311,6 +323,62 @@ def _ensure_tables(conn) -> None:
             s_net       DOUBLE,        -- 小单净流入-净额(元)
             updated_at  TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (symbol, trade_date)
+        )
+    """)
+
+    # ── 腾讯自选股资金流（一次性回补最近 120 交易日，**物理隔离**于前两张表）──
+    # 🔴 为什么是三张表：同花顺 / 东财 / 腾讯对「主力」与分档的定义各不相同
+    #    （东财超大单门槛高于腾讯，同一只票同一日 main_net 实测差 0.17%~2.4%），
+    #    混源拼成一条序列在语义上是错的。延续用户已拍板的「双源并行、物理隔离、
+    #    绝不拼接」原则，腾讯源独立成表：
+    #    * fund_flow_daily      = 同花顺源，往后累积的主源（列全、可续、口径统一）；
+    #    * fund_flow_daily_em   = 东财源，一次性回补近 120 交易日（2026-11-21 起停用，
+    #                             腾讯源替代；历史 175 只已按用户要求清除）；
+    #    * fund_flow_daily_tx   = 腾讯源，全市场近 120 交易日，用于因子研究。
+    #    任何下游**不得**把三张表 join / union 成单一序列。
+    # 口径：
+    #   * main_net = MainNetFlow、xl_net = JumboNetFlow(超大单)、l_net = BlockNetFlow(大单)、
+    #     m_net = MidNetFlow、s_net = SmallNetFlow；
+    #   * 🔴 单位：``data_fund_flow`` 返回的净额**已经是元**，直接落库、**不得再乘 10000**
+    #     （实测同一只票同一日：data_fund_flow 的 ``MainNetFlow=-129711286.43`` 与
+    #      tool_ranking 的 ``MainNetIn=-12971.13``(万元) 完全对应，即后者×1e4=前者）；
+    #   * 腾讯上游自洽性已实测：MainNetFlow == JumboNetFlow + BlockNetFlow（354/354 行精确相等）；
+    #   * close / pct_change **不从腾讯取**，改由 daily_kline 前复权价派生 ——
+    #     腾讯 ClosePrice 是不复权原始价，直接用会与全库前复权口径冲突。
+    # ⚠️ 同样不建二级索引（理由同上）。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS fund_flow_daily_tx (
+            symbol      VARCHAR(10)   NOT NULL,
+            trade_date  DATE          NOT NULL,
+            close       DOUBLE,        -- 前复权收盘价（派生自 daily_kline）
+            pct_change  DOUBLE,        -- 涨跌幅(%)（派生自 daily_kline）
+            main_net    DOUBLE,        -- 主力净流入-净额(元)
+            xl_net      DOUBLE,        -- 超大单净流入-净额(元)
+            l_net       DOUBLE,        -- 大单净流入-净额(元)
+            m_net       DOUBLE,        -- 中单净流入-净额(元)
+            s_net       DOUBLE,        -- 小单净流入-净额(元)
+            updated_at  TIMESTAMP     DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (symbol, trade_date)
+        )
+    """)
+
+    # ── 主力资金强度（预计算窄表，供 daily_picks 的 --mf 过滤器直接用）──
+    # 🔴 为什么必须预计算：现算要对 daily_kline（600 万行）做日期过滤。2026-11-24
+    #    当时连接还禁用了 filter_pushdown，该条件无法跳过行组 ⇒ 退化成全表扫，
+    #    单次数十秒且可致 OOM（实测连续两次挂死）。开关现已移除（见 get_connection），
+    #    但预计算仍有价值：落成 59 万行窄表后查 5 天仅 2.6 万行，且口径固定可复核。
+    # 口径：mf_strength = N 日累计 main_net / N 日累计 amount（N=5），比值无量纲、
+    #       跨源可比（腾讯绝对值只有东财一半，不可直接比较）。
+    # 🔴 本表**无自动更新链路**（源头 fund_flow_daily_tx 靠 tools/backfill_fund_flow_tx.py
+    #    手工回补），因此会陈旧。下游 daily_picks._mf_extreme_set 已加「日期必须等于
+    #    信号日」的闸门 —— 宁可跳过并明说，也不得拿陈旧横截面阈值过滤今日候选。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS mf_strength_daily (
+            trade_date  DATE        NOT NULL,
+            symbol      VARCHAR(10) NOT NULL,
+            mf_strength DOUBLE,      -- 5 日累计主力净流入 / 5 日累计成交额
+            amount      DOUBLE,      -- 当日成交额(元)，留作复核
+            PRIMARY KEY (trade_date, symbol)
         )
     """)
 
@@ -2115,7 +2183,11 @@ def get_all_symbols() -> list[str]:
 
 def get_stock_name_map() -> dict[str, str]:
     """获取数据库中所有有名称的股票代码→名称映射。
-    优先从 stock_info 表，若为空则回退到实时行情缓存（screener）。
+
+    **stock_info 为主、screener 本地缓存补缺**（合并，不是二选一）——
+    详见 :func:`_stock_name_map_db` 里 2026-12-12 的缺陷说明：旧实现「表里只要有
+    任意一行带名字就 return」，导致新股（如 688825 长鑫科技）永远显示空名。
+
     结果带 TTL 缓存，数据同步后调用 invalidate_cache() 失效。"""
     return _cached("stock_name_map", _CACHE_TTL, _stock_name_map_db)
 
@@ -2181,27 +2253,66 @@ def resolve_code(raw: str) -> str | None:
 
 
 def _stock_name_map_db() -> dict[str, str]:
+    """代码→名称映射：**stock_info 为主，screener 本地缓存补缺**（合并，不是二选一）。
+
+    ## 🔴 为什么必须合并（2026-12-12 缺陷）
+    旧实现是「二选一」：``stock_info`` 里**只要有任意一行**带名字就直接 return，
+    回退到 screener 的分支**永远走不到**。于是任何 ``stock_info`` 里缺名字的股票
+    （新股、或 ``industry_db`` 只写了 industry 的行）在 UI 上永远显示空名 ——
+    实测 688825（长鑫科技，科创板新股）诊断表名称列空白，而 screener 缓存里
+    明明有它的名字。**表越满，回退越不可能生效**，属静默失真。
+
+    ## 两种缺失都要覆盖
+    * **整行不存在**（新股尚未进 stock_info）→ 靠 screener 补；
+    * **有行但 name 为空**（``industry_db.py:45`` 只写 symbol/industry，
+      从不写 name）→ 同样靠 screener 补。
+    两者对下游完全等价（都表现为「查不到名字」），故统一用「stock_info 没有有效名
+    就用 screener 补」一条规则覆盖。
+
+    ## 🔴 优先级：stock_info 覆盖 screener
+    反向（screener 覆盖 stock_info）会引入回归风险：stock_info 的名字是历史沉淀，
+    而 screener 是实时快照，两者对 ST/更名个股可能不一致。**只补缺、不覆盖**，
+    保证已有行为逐字不变。
+
+    ## 🔴 绝不触发网络
+    ``get_stock_list()`` 在缓存过期时会**抓全市场行情**（``_fetch_spot_data``，
+    多页 HTTP）。本函数是每次页面渲染都调的热点路径（外层还有 300s TTL 缓存），
+    绝不能让它退化成网络调用 ⇒ **只读本地 CSV 缓存文件**，缓存不存在就跳过补缺，
+    宁可少补几只，也不得阻塞 UI 或在离线环境抛异常。
+    """
+    out: dict[str, str] = {}
+
     conn = get_connection(read_only=True)
     try:
         if _table_exists(conn, "stock_info"):
-            r = conn.execute(
-                "SELECT symbol, name FROM stock_info WHERE name IS NOT NULL AND name != ''"
-            ).fetchall()
-            if r:
-                return {row[0]: row[1] for row in r if row[1]}
+            # 🔴 不过滤 name：先全量取回，下面按「有效名」判定，两种缺失一并处理。
+            for sym, name in conn.execute(
+                "SELECT symbol, name FROM stock_info").fetchall():
+                if not sym:
+                    continue
+                key = str(sym).strip().zfill(6)
+                nm = "" if name is None else str(name).strip()
+                if nm:                       # 只有有效名才占位，空名留给 screener 补
+                    out[key] = nm
     finally:
         conn.close()
 
-    # 回退：从 screener 的实时行情 CSV 缓存中获取代码→名称映射
+    # 补缺：只读本地 screener 缓存，**不调用 get_stock_list()**（它会联网）。
     try:
-        from .screener import get_stock_list
-        df = get_stock_list()
-        if not df.empty and "code" in df.columns and "name" in df.columns:
-            codes = df["code"].astype(str).str.zfill(6)
-            return dict(zip(codes, df["name"]))
-    except Exception:
+        from .screener import _CACHE_FILE
+        if _CACHE_FILE.exists():
+            import csv
+            with open(_CACHE_FILE, "r", encoding="utf-8", newline="") as f:
+                for row in csv.DictReader(f):
+                    code = (row.get("code") or "").strip().zfill(6)
+                    name = (row.get("name") or "").strip()
+                    # 只补缺：stock_info 已有有效名的绝不覆盖
+                    if code and name and code not in out:
+                        out[code] = name
+    except Exception:  # noqa: BLE001 - 补缺是锦上添花，失败不得影响主路径
         pass
-    return {}
+
+    return out
 
 
 # ══════════════════════════════════════════
@@ -3616,8 +3727,14 @@ def get_stock_news_db(symbol: str, n_days: int = 30) -> pd.DataFrame:
 #   `WHERE symbol = ?` 之类等值谓词整块下推跳过，**静默返回看似正常的空集**：
 #   5,241/5,252 只股票、110,523 行不可见；trade_date 等值查 33/1,246 个交易日
 #   截面全空。CHECKPOINT / ANALYZE / VACUUM / force_checkpoint 全部无效，也**不是**
-#   索引损坏（EXPLAIN 全是 SEQ_SCAN）。唯一止血：get_connection() 里的
+#   索引损坏（EXPLAIN 全是 SEQ_SCAN）。当时的止血手段是 get_connection() 里的
 #   `SET disabled_optimizers='filter_pushdown'`（库级全局，新连接自动继承）。
+#
+# ⚠️ **2026-11-24 起该止血开关已移除**（A/B 实测：原生连接丢行 0/400，带开关同样
+#    0/400 但慢 3.3 倍 ⇒ 开关已无保护价值）。本哨兵**保留**，用于监测该故障是否复发；
+#    一旦复发，先跑 tools/check_db_integrity.py 定位，再决定是否重新加回开关。
+#    🔴 若把开关重新加回，本哨兵会**恒判健康**（用止血后的连接去测止血有没有必要），
+#    属于自我掩盖 —— 加回开关前必须先确认本哨兵能报红。
 #
 # 哨兵原理：对同一列值做「等值查」与「范围查 >= v AND <= v」对照，两者必须相等；
 # 范围查是基准真值（不走等值下推）。等值查少行即为故障复发。

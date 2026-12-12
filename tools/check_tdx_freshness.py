@@ -18,8 +18,16 @@
 --------------------------------------------
 1. 周末 / 未收盘（默认 15:00 前）/ 非交易日  → 直接跳过，退出码 0；
 2. 末根 bar >= 今日                        → 通过，退出码 0；
-3. 否则有界等待（默认 600s，每 30s 重试），等用户下载完自愈；
+3. 否则有界等待（默认 1800s，每 30s 重试），等用户下载完自愈；
 4. 超时仍是旧数据                          → **退出码 4 拦下整条链**。
+
+等待窗为什么从 600s 提到 1800s（2026-11-30 事故）
+------------------------------------------------
+那天 18:00:02 起跑，等满 600s（≈18:10:02）后判 STALE、``[exit code] 1`` 拦下整链，
+而通达信实际在 **18:27:49** 才写完盘后数据 —— 比等待窗晚 17 分钟。
+用户习惯是 16:00 之后才下载、且不保证 16:30 前完成，600s 在任何「18:10 之后才下完」
+的日子都会结构性失败（结果不是数据错，而是整链白跑 + 哨兵持续红灯）。
+1800s 与 ``preflight_db.py`` 的上限对齐，两者都是「等外部的人/进程，而不是等结果」。
 
 与 ``preflight_db.py`` 的分工：那个管「库被应用独占」，这个管「上游数据没下完」。
 两件事，分开测。
@@ -32,7 +40,7 @@
 
 用法
 ----
-    python tools/check_tdx_freshness.py                      # 默认：最长等 600s
+    python tools/check_tdx_freshness.py                      # 默认：最长等 1800s
     python tools/check_tdx_freshness.py --wait-seconds 0     # 不等待，立即判定
     python tools/check_tdx_freshness.py --date 2026-10-26    # 指定期望日期（补跑/排查）
     python tools/check_tdx_freshness.py --no-calendar        # 不联网，按工作日近似判定
@@ -190,7 +198,7 @@ def skip_reason(now: datetime, expected: date) -> str | None:
 
 # ─────────────────────────── 主流程 ───────────────────────────
 def run(vipdoc: Path | str | None = None, expected: date | None = None,
-        wait_seconds: int = 600, poll_seconds: int = 30,
+        wait_seconds: int = 1800, poll_seconds: int = 30,
         use_calendar: bool = True, now: datetime | None = None) -> int:
     now = now or datetime.now()
     expected = expected or now.date()
@@ -247,8 +255,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="上游 .day 新鲜度守卫")
     ap.add_argument("--vipdoc", default="", help="vipdoc 根目录（默认取 config）")
     ap.add_argument("--date", default="", help="期望日期 YYYY-MM-DD（默认今天）")
-    ap.add_argument("--wait-seconds", type=int, default=600,
-                    help="有界等待秒数（0 = 立即判定）")
+    ap.add_argument("--wait-seconds", type=int, default=1800,
+                    help="有界等待秒数（0 = 立即判定；默认 1800s，与 preflight 对齐）")
     ap.add_argument("--poll-seconds", type=int, default=30)
     ap.add_argument("--no-calendar", action="store_true",
                     help="不联网查交易日历，按工作日近似")

@@ -497,8 +497,9 @@ def main(argv=None) -> int:
         _print_result(result)
         return result["retcode"]
 
-    # 默认：真跑 —— 写库走 get_connection()（其 disabled_optimizers='filter_pushdown'
-    # 是止血开关，必须用，勿绕过）。
+    # 默认：真跑 —— 写库走 get_connection()（应用单例连接，勿绕过）。
+    # ⚠️ 2026-11-24 起 get_connection 已**不再**设置 disabled_optimizers='filter_pushdown'
+    #    （止血开关已移除，实测 A/B 丢行 0/400 且开关拖慢 3.3 倍）；此处注释随之更新。
     reader = default_day_reader(_vipdoc_root())
     from data.database import get_connection
     conn = get_connection()

@@ -205,6 +205,15 @@ TABLE_SPECS: tuple[TableSpec, ...] = (
               "0 行属常态（当前 0 行），且未进任何因子链路（data/factors.py 零引用）→ 陈旧/为空"
               "不影响正确性（类比 ml_factor_cache）。归 internal 只展示不报警 —— 若归 daily，"
               "0 行会恒判 no_data → violation，把退出码永久钉在 4（狼来了会让真告警失敏）"),
+    TableSpec("fund_flow_daily_tx", "trade_date", CATEGORY_INTERNAL, None,
+              "腾讯源一次性回填（tools/backfill_fund_flow_tx.py）：同样无常驻更新链路，"
+              "且未进任何因子链路 → 归 internal 只展示不报警（理由与 em 表完全一致）。"
+              "🔴 三张资金流表严禁 join/union：同花顺/东财/腾讯对「主力」与分档的定义不同"),
+    TableSpec("mf_strength_daily", "trade_date", CATEGORY_INTERNAL, None,
+              "主力资金强度的预计算窄表（5 日累计 main_net/amount）：由 fund_flow_daily_tx "
+              "派生，无独立更新链路，且仅服务 daily_picks 的可选过滤器（--mf，默认关）"
+              "→ 归 internal 只展示不报警。🔴 它是派生物，源头停更时它必然一起停，"
+              "单独报警只会制造重复噪音"),
 )
 
 

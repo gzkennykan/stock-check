@@ -37,6 +37,18 @@
 这样日期是真实交易日、价格是真实开盘价，``NEXT_OPEN`` 被结构性消灭，并免费得到
 「计划参考价 vs 真实成交价」的实测滑点（本项目核心痛点：成本是 alpha 的 3.8 倍）。
 
+🔴 日链自 2026-11-30 起默认带 ``--commit``（``sync_daily.bat`` 第 (6) 步）
+-----------------------------------------------------------------------------
+在此之前链路从不提交，台账自 2026-10-08 起再没滚过：09-30 那一批 80 只全部触发止损
+却卖不掉，现金 656,818 / 持仓 80 只 / 每仓 3,284 元 全是冻结值，而每天照常打印 ——
+「看起来在工作」的静默失真，比直接报错更难发现。
+当时做过的判定依据（供复核）：10-08 之后 ``xdxr_event`` 除权事件 **0 次**，
+且台账价与「按今日锚点重述的当日 qfq 收盘」只差中位 +1.22%（= 当日开盘 vs 收盘的日内波动），
+故那些 -37%~-68% 是**真实亏损**，不是前复权重述造成的假象 ⇒ 没有理由 reset，如实结算。
+⚠️ 纸面账户是**比例模拟**（初始 100 万 / 200 仓 ⇒ 每仓约 5 千元），
+所以它量出来的滑点结构与「单笔 100~250 万」的实盘差好几个数量级，**不可直接迁移**；
+它只负责让持仓/现金不再撒谎。
+
 用法
 ----
     python tools/gen_daily_orders.py                      # 只读，输出计划
@@ -180,6 +192,15 @@ def main() -> int:
     d_str = str(pd.Timestamp(D).date())
     print(f"库内最新交易日 D = {d_str}（全库 {len(all_dates)} 个交易日）")
     print(f"→ 信号基于 {d_str} 收盘，计划在【下一交易日开盘】执行\n")
+    # 🔴 口径声明必须打印出来：本工具与 daily_picks 同一天会给出相差数倍的候选数
+    #    （2026-11-30：本工具 73 只 / daily_picks 18 只），差异几乎全部来自成交额门槛
+    #    （本工具 2,000 万 对 daily_picks 1 亿）。两者**不是同一份清单的两种排序**，
+    #    而是两个不同的产品：这里求「与回测 universe 同源的批量建仓池」，
+    #    那里求「可人工下单的少数精选」。不写清楚就会被当成其中一个算错了。
+    print("[口径] 回测同源 universe：load_book 60日额≥2,000万 + "
+          "daily_pullback(allowup) + composite\n"
+          "       无 1 亿容量门槛、无量比分位过滤 ⇒ 这是**批量建仓池**，不是精选清单。\n"
+          "       对照：python -m tools.daily_picks（额外叠 1 亿 + 量比分位≤80%）。")
 
     # ── 新鲜度闸门：库内最新交易日距今过久即拒绝出计划 ──
     # 否则数据停更（同步链路静默失败）时，本脚本仍会照常输出一份「看着正常」
@@ -274,6 +295,14 @@ def main() -> int:
         if sym in held:
             continue
         dts = pd.to_datetime(g["trade_date"]).to_numpy()
+        # 🔴 必须锚定「全市场最新交易日 D」：
+        #   下面的 ``sig[-1]`` 只是**该股自己最后一根 bar** 的信号。停牌股的最后一根
+        #   可能是几天前 —— 那样就会拿陈旧信号去开明天的仓，而它明天很可能没有开盘价
+        #   可成交。daily_picks 用 ``panel[sym]['pos'].get(D)`` 天然排除了这种情形，
+        #   本工具此前没有，属两条链路的行为分叉（2026-11-30 复核发现）。
+        #   当日实测污染 0 只，但那是数据巧合，不能依赖。
+        if dts[-1] != D:
+            continue
         if dts[-1] == D:
             mkt_px.append(float(g["close"].to_numpy(float)[-1]))
         f = compute_features(g, params)
@@ -357,7 +386,12 @@ def main() -> int:
             "symbol": sym, "name": names.get(sym, ""), "ref_price": ref,
             "shares": shares, "amount": round(gross, 2), "cost": round(cost, 2),
             "score": round(sc, 4),
-            "vr_pct": None if not np.isfinite(_vrp) else round(_vrp * 100),
+            # 🔴 列名从 ``vr_pct`` 改为 ``vr5_pct``：同一天 daily_picks 的 CSV 里也有一个
+            #    ``vr_pct``，但那是 **volume / MA20(不含当日)** 的全市场分位；
+            #    这里的 ``vol_ratio`` 是 **volume / MA5(shift1)**（策略信号自己的量比口径）。
+            #    同名不同义，两边数字差 30~60%（实测 000401：0.664 对 1.056）——
+            #    这正是「参数名会撒谎」那一类坑，改名止血。
+            "vr5_pct": None if not np.isfinite(_vrp) else round(_vrp * 100),
             "lhb": "🐯" if sym in lhb_set else "",
         })
 

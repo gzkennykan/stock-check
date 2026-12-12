@@ -198,11 +198,19 @@ def test_table_specs_unique_and_counted():
     与「新增一张表需登记三处」的纪律）。25 = 补进 ``trade_ledger`` / ``fund_flow_daily_em``
     两张盲区表、于 ``2026-10-13`` 补进 ``northbound_summary``、再于工单 ③-1 补进
     ``industry_class_pit``（归 static，历史重建表）后的计数。
+
+    27 = 上述 25 + 下面两张（都是**真实登记**，不是消音）：
+
+    * ``fund_flow_daily_tx``（2026-11-23）—— 腾讯资金流源，与 em 表同属 internal
+      （无常驻更新链路、未进因子链路）。
+    * ``mf_strength_daily``（2026-11-24）—— 主力资金强度预计算窄表，由 tx 表派生，
+      仅服务 ``daily_picks --mf``（默认关）。归 internal 的理由见其 TableSpec 说明。
+
     ⚠️ 改这个数字之前先问自己：这是真的登记了一处，还是在给绊线「消音」？
     """
     names = [s.table for s in fresh.TABLE_SPECS]
-    assert len(names) == 25
-    assert len(set(names)) == 25
+    assert len(names) == 27
+    assert len(set(names)) == 27
 
 
 def test_daily_have_threshold_others_none():

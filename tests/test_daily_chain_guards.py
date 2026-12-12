@@ -54,6 +54,9 @@ SYNC_BAT = ROOT / "sync_daily.bat"
 # 链路里**第一**个 %PY% 执行步（现为 preflight）。
 _STEP_SIGNATURES = (
     "tools\\preflight_db.py",
+    # (0.2) 上游 .day 新鲜度：2026-11-30 就是这一步把整链拦下的（等待窗太短），
+    # 此前未登记，故「删掉它的 fail-fast 守卫」不会被任何用例发现 —— 补齐。
+    "tools\\check_tdx_freshness.py",
     "tools\\check_db_integrity.py",
     "-m data.sync --source tdx",
     "tools\\build_index_daily.py",

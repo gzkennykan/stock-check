@@ -1,14 +1,31 @@
-# -*- coding: utf-8 -*-
 """每日候选清单（P1）。
 
-口径与组合回测**完全同源**：``load_book → build_panel(PRESETS['allowup'], SCORERS['composite'])``，
-取**最新交易日**触发信号的股票，再叠加三条**已验证**的过滤器，按综合分排序输出。
+**信号与打分**与组合回测同源：``load_book → build_panel(PRESETS['allowup'],
+SCORERS['composite'])``，取**最新交易日**触发信号的股票，按综合分排序输出。
+
+⚠️ 但**过滤器层不同源**（2026-11-30 复核更正 —— 此前这里写「完全同源」是错的）：
+回测 universe 是 ``load_book(min_avg_amount=2e7)``（60 日额≥2,000 万），
+本清单在其之上**再叠 1 亿容量门槛**。所以邮件里引用的 ``alpha +0.0665%/笔``
+来自 **2e7 universe**，严格说不适用于本清单这个更小的子集 ——
+``CANONICAL_ALPHA`` 不能被当成「本清单的 alpha」。
+
+两份产出**不是同一份清单的两种排序**，不要互相当校验：
+  * ``python -m tools.daily_picks``      → 少数精选（1 亿 + 量比 + 龙虎榜），可人工下单
+  * ``python -m tools.gen_daily_orders`` → 批量建仓池（仅 2,000 万 + 龙虎榜），贴合回测
+实测（2026-11-30）：仅信号 80 只 → +1 亿 22 只 → +量比分位 21 只 → +龙虎榜 18 只；
+同日 gen_daily_orders 为 73 只。**差距的 96% 就是成交额门槛**（80→22）。
 
 过滤器（可用开关关闭，默认全开）：
   * 名称含 ST / 退                → 剔除（不适合作战标的）
-  * 20 日均成交额 < 1 亿           → 剔除（单笔 100~250 万的容量要求）
-  * 量比（volume/MA20）分位 > 80%  → 剔除（6 年 IC -0.033，量比越高越差）
+  * 20 日均成交额 < 1 亿           → 剔除（单笔 100~250 万的容量要求；窗口含当日共 21 根）
+  * 量比（volume / MA20，不含当日）分位 > 80% → 剔除（6 年 IC -0.033，量比越高越差）
+    ⚠️ 与 gen_daily_orders 的 ``vr5_pct``（volume / MA5）**不是同一个量**，同名 ``vr_pct`` 已废弃
   * 近 30 自然日上过龙虎榜         → 剔除（上榜后 5 日超额 -1.37%、20 日 -3.80%）
+
+**可选过滤器（默认关闭，需 ``--mf`` 显式启用）**：
+  * 极端主力流入（mf_strength 全市场 ≥90 分位） → 剔除
+    依据：2026-11-24 因子研究，倒 U 型，D10 相对中间组 -54 ~ -106 bps（20 日，
+    剔涨停/剔大涨大跌/动量分层三层一致）。⚠️ IC 显著性不稳健，故默认关、待 A/B 验收。
 
 用法：
     python -m tools.daily_picks                 # 默认 10 只
@@ -49,6 +66,14 @@ from tools.portfolio_backtest import SCORERS, build_panel
 MIN_AMOUNT = 1e8        # 20 日均成交额下限（元）
 VR_MAX_PCT = 0.80       # 量比分位上限
 LHB_DAYS = 30           # 龙虎榜回看窗口（自然日）
+
+# 主力资金强度过滤器（腾讯源 factor_mf_strength）——**默认关闭**，待 A/B 验收后再定。
+# 研究结论（2026-11-24，118 个交易日）：因子是**倒 U 型**，中间组最好、两端都差；
+# 仅「剔除 D10 极端流入」被三层检验（剔涨停 / 剔大涨大跌 / 动量分层）支持，
+# 各层 D10 相对中间组 -54 ~ -106 bps（20 日）。⚠️ IC 统计显著性不稳健
+# （NW 修正后 r5 不显著、非重叠取样 n=19 时 t 仅 -1.88），故**不默认启用**。
+MF_WINDOW = 5           # 主力资金累计窗口（交易日）
+MF_QUANTILE = 0.90      # 极端流入分位（剔除 D10）
 
 # 候选数下限：低于此值判「今日空仓」。
 # 理由：等权组合里 1~2 只候选不是「小仓位」，而是**单票 100%**——
@@ -130,10 +155,62 @@ def _industry_map(con, day: date) -> dict:
     return {r[0]: r[1] for r in rows}
 
 
+def _mf_extreme_set(con, day: date, quantile: float = MF_QUANTILE) -> tuple[set, str]:
+    """当日被判定「极端主力流入」的股票集合（**全市场**分位）。
+
+    返回 ``(集合, 原因)``：原因非空表示**本层被跳过**及为什么，调用方必须打印出来。
+
+    读预计算的 ``mf_strength_daily`` 窄表（118 日 × 5,222 只 ≈ 59 万行），
+    **不**现算——现算要对 ``daily_kline``（600 万行）做日期过滤，该条件在旧连接上
+    无法跳过行组、会退化成全表扫描（单次数十秒、可致 OOM，2026-11-24 实测）。
+
+    🔴 分母必须是全市场，理由与 ``_vr_percentile`` 的 ``vr_scope`` 完全一致：
+    若只在当日信号池（几十只）内排名，``>= 90 分位`` 就退化成「砍掉池内最高的 10%」，
+    与因子研究口径（全市场 D10）不符，且小样本下阈值剧烈摆动。
+
+    🔴 **绝不静默使用陈旧数据**（2026-12-12 缺陷 B）：
+    旧实现用 ``MAX(trade_date) <= day`` 取「最近可用的一天」，于是当
+    ``mf_strength_daily`` 停在 2026-11-20、而信号日是 2026-12-12 时，它会
+    **拿 3 周前的全市场分位阈值去过滤今天的候选**——不报错、不跳过、日志上还写着
+    「去极端主力流入 N（剔 M）」，看起来完全正常。
+    因子分位是**横截面**量，阈值随当日全市场分布漂移，隔 3 周的阈值对今天没有意义。
+    现改为：**mf 日期必须等于信号日**，否则跳过并给出原因。
+
+    数据缺失 / 陈旧时返回空集 + 原因，而不是抛异常：宁可少过滤并**明说**，
+    也不能让每日清单因为一个可选过滤器而失败。
+    """
+    try:
+        rows = con.execute(
+            """SELECT symbol, mf_strength FROM mf_strength_daily
+               WHERE trade_date = CAST(? AS DATE) AND mf_strength IS NOT NULL""",
+            [day]).fetchall()
+    except Exception as exc:  # noqa: BLE001 - 表不存在等：可选过滤器不该拖垮清单
+        return set(), f"mf_strength_daily 不可用（{type(exc).__name__}）"
+
+    if not rows:
+        # 区分「表里根本没有这一天」与「表空」——两者处置不同，但都跳过。
+        try:
+            mx = con.execute("SELECT MAX(trade_date) FROM mf_strength_daily").fetchone()[0]
+        except Exception:  # noqa: BLE001
+            mx = None
+        if mx is None:
+            return set(), "mf_strength_daily 为空表（本层未生效）"
+        return set(), (f"mf_strength_daily 无 {day} 的数据（表内最新 {mx}）；"
+                       f"🔴 陈旧数据不得跨日使用，本层跳过")
+
+    vals = {r[0]: r[1] for r in rows}
+    if len(vals) < 100:
+        return set(), f"mf_strength_daily 当日仅 {len(vals)} 只，不足全市场分位口径（<100），跳过"
+    s = pd.Series(vals)
+    thr = s.quantile(quantile)
+    return set(s[s >= thr].index), ""
+
+
 def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
                min_amount: float = MIN_AMOUNT, asof: date | None = None,
                verbose: bool = True, min_picks: int = 0,
-               vr_scope: str = "market", ctx: dict | None = None) -> pd.DataFrame:
+               vr_scope: str = "market", use_mf: bool = False,
+               ctx: dict | None = None) -> pd.DataFrame:
     """生成当日候选清单。
 
     :param vr_scope: 量比分位的分母。
@@ -141,6 +218,10 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         ``'pool'`` ＝只在当日信号池内排名（2026-11-03 之前的旧口径，保留供 A/B 对照）。
         🔴 旧口径下 ``vr_pct<=0.80`` 实际是「砍掉当日信号里量比最高的 20%」，恒定砍两成，
         会在缩量日误杀（实测 11-03 误杀 31 只，其中原始量比仅 1.0~1.3）。
+    :param use_mf: 是否剔除「极端主力流入」股（``mf_strength`` 全市场 ≥90 分位）。
+        **默认 False** —— 因子仍在 A/B 验收期（见 ``MF_QUANTILE`` 处的结论摘要）。
+        打开后若 ``fund_flow_daily_tx`` 当日无数据，本层自动跳过（返回空集），
+        不会让清单生成失败。
     :param ctx: 复用已加载的 ``{"con", "names", "panel"}``。
         批量对照（同一天要跑两种口径）时，避免反复载入 600 万行；传入时本函数**不关** con。
     """
@@ -174,6 +255,12 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         target[sym] = idx
     if verbose:
         print(f"\n[date] {last_date}  触发信号 {len(target)} 只")
+        # 口径必须显式：同一天 gen_daily_orders 会给出数倍于此的「候选」，
+        # 两者差异来自成交额门槛（1 亿 对 2,000 万），不是任何一方算错。
+        print("[口径] 精选项：回测 universe(2,000万) 之上再叠 1亿容量门槛"
+              + (" + 量比分位≤80%" if use_vr else "")
+              + (" + 去龙虎榜" if use_lhb else "")
+              + " ⇒ 候选数本就远少于批量池")
 
     vr_pct = {}
     if use_vr:
@@ -181,6 +268,8 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
         vr_pct = _vr_percentile(panel, last, pool_syms=pool)
     lhb = _lhb_recent(con, last_date, LHB_DAYS) if use_lhb else set()
     ind = _industry_map(con, last_date)
+    # 主力资金极端流入集合（全市场分位），必须在 con 关闭前查
+    mf_ext, mf_why = _mf_extreme_set(con, last_date) if use_mf else (set(), "")
     if own:
         con.close()
 
@@ -224,9 +313,19 @@ def build_list(top: int = 10, use_lhb: bool = True, use_vr: bool = True,
     if use_lhb:
         df = df[~df["lhb"]]
     n4 = len(df)
+    mf_cut = 0
+    if use_mf and mf_ext:
+        _before = len(df)
+        df = df[~df["code"].isin(mf_ext)]
+        mf_cut = _before - len(df)
+    n5 = len(df)
     if verbose:
-        print(f"[funnel] 信号 {n0} → 去ST {n1} → 20日均额≥{min_amount/1e8:.1f}亿 {n2}"
-              f" → 量比分位≤{VR_MAX_PCT:.0%} {n3} → 去龙虎榜 {n4}")
+        funnel = (f"[funnel] 信号 {n0} → 去ST {n1} → 20日均额≥{min_amount/1e8:.1f}亿 {n2}"
+                  f" → 量比分位≤{VR_MAX_PCT:.0%} {n3} → 去龙虎榜 {n4}")
+        if use_mf:
+            funnel += (f" → 去极端主力流入 {n5}（剔{mf_cut}）"
+                       if mf_ext else f" → 去极端主力流入 **跳过**：{mf_why}")
+        print(funnel)
 
     out = df.sort_values("score", ascending=False).head(top).reset_index(drop=True)
     # 把「这份清单对应哪个信号日」带出去：--record 要用它当 signal_date，
@@ -360,12 +459,15 @@ def main(argv=None) -> int:
     ap.add_argument("--vr-scope", choices=("market", "pool"), default="market",
                     help="量比分位分母：market=全市场（生产默认，2026-11-06 起）；"
                          "pool=当日信号池内（旧口径，仅对照用）")
+    ap.add_argument("--mf", action="store_true",
+                    help="启用「极端主力流入」过滤器（剔除 mf_strength 全市场 ≥90 分位，"
+                         "默认关；因子仍处 A/B 验收期）")
     a = ap.parse_args(argv)
 
     asof = date.fromisoformat(a.date) if a.date else None
     df = build_list(top=a.top, use_lhb=not a.no_lhb, use_vr=not a.no_vr,
                     min_amount=a.min_amount, asof=asof, min_picks=a.min_picks,
-                    vr_scope=a.vr_scope)
+                    vr_scope=a.vr_scope, use_mf=a.mf)
     # 🔴 CSV 必须在「空清单提前 return」之前写：空仓日下游仍要读它渲染「今日空仓」邮件。
     #    之前放在 return 之后，导致空仓日既不落盘、又打印「清单仍导出供察看」——
     #    一句假承诺（2026-11-13 踩到，邮件链因此断在 daily_picks_mail 的 rc=2）。
