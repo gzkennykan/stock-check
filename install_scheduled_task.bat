@@ -30,7 +30,7 @@ echo.
 echo ========================================
 echo  定时任务已创建或更新
 echo  任务名: %TASK_NAME%
-echo  每天 15:30 自动运行，调用 sync_daily.bat --scheduled
+echo  每天 18:00 自动运行，调用 tools\sync_guard.py --scheduled（看护+崩溃重试1次）
 echo  管理: taskschd.msc 打开 任务计划程序库
 echo ========================================
 goto :END
