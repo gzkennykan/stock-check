@@ -1,0 +1,19 @@
+# docker compose up -d --build
+# 首次使用前把宿主机 data_cache/ 准备好（数据库 + smtp_config.json 等），
+# 或先以空目录启动、在界面「数据中心」导入数据。
+services:
+  app:
+    build: .
+    image: winnerk-stock:local
+    container_name: winnerk-stock
+    ports:
+      - "8501:8501"
+    environment:
+      TZ: Asia/Shanghai
+      # 如需容器内读取宿主机通达信 vipdoc，取消下面两行注释并改路径：
+      # STOCK_TDX_VIPDOC: /vipdoc
+    volumes:
+      - ./data_cache:/app/data_cache
+      - ./logs:/app/logs
+      # - /path/to/tdx/vipdoc:/vipdoc:ro
+    restart: unless-stopped

@@ -1,0 +1,6 @@
+# 可选扩展：仅「K 线形态识别 → 高级形态」用到。
+# data/candlestick.py 对两者都有 try/except 降级：不装也能启动，只会退回原生 8+16 种形态。
+# TA-Lib 含 C 扩展（PyPI 提供多数平台 wheel；无 wheel 的平台需先装 TA-Lib C 库）。
+-r requirements.txt
+pandas-ta==0.4.71b0
+TA-Lib==0.7.1

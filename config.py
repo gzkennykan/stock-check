@@ -1,6 +1,7 @@
 """
 全局配置
 """
+import os
 from pathlib import Path
 
 # 项目根目录
@@ -93,7 +94,16 @@ LLM_CONFIG_FILE = DATA_DIR / "llm_config.json"
 
 
 def get_tdx_vipdoc_path() -> Path | None:
-    """返回通达信 vipdoc 目录路径（手动配置优先，否则自动探测）"""
+    """返回通达信 vipdoc 目录路径。
+
+    优先级：环境变量 ``STOCK_TDX_VIPDOC``（容器/跨平台挂载用，如 /vipdoc）
+    → 手动配置 TDX_VIPDOC_PATH → Windows 本机候选路径自动探测。
+    """
+    env = os.environ.get("STOCK_TDX_VIPDOC")
+    if env:
+        p = Path(env)
+        if p.exists():
+            return p
     if TDX_VIPDOC_PATH:
         p = Path(TDX_VIPDOC_PATH)
         if p.exists():

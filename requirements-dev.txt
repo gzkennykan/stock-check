@@ -1,0 +1,4 @@
+# 开发 / 测试 / Lint 依赖
+-r requirements.txt
+pytest==9.1.1
+ruff==0.16.8

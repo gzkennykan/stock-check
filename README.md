@@ -59,18 +59,23 @@
 
 ### 环境要求
 
-- Python ≥ 3.10
-- Windows / macOS / Linux
+- Python 3.12（实测 3.12.10；依赖钉死版本见 `requirements.txt`）
+- Windows / macOS / Linux（日链批处理与 TDX 盘后同步为 Windows 专属）
 
-### 安装
+### 安装（本机）
 
 ```bash
 # 1. 克隆仓库
 git clone git@github.com:gzkennykan/stock-check.git
 cd stock-check
 
-# 2. 安装依赖
+# 2. 安装运行时依赖（UI / 回测 / 选股 / 数据抓取 / 定时任务全部覆盖）
 pip install -r requirements.txt
+
+# 可选：K 线高级形态（缺了会自动降级，不影响启动）
+pip install -r requirements-optional.txt
+# 可选：跑测试 / Lint
+pip install -r requirements-dev.txt
 ```
 
 ### 启动
@@ -80,6 +85,33 @@ streamlit run app.py
 ```
 
 浏览器访问 `http://localhost:8501` 即可使用。
+（Windows 可直接双击 `start.bat`。）
+
+### Docker 部署
+
+镜像只含**代码 + 依赖**；数据库与凭据在 `data_cache/`（不入库）通过卷挂载：
+
+```bash
+# 1. 先在宿主机准备好 data_cache/（至少放 stock_system.duckdb；
+#    需要发信再放 smtp_config.json）
+# 2. 构建并启动
+docker compose up -d --build
+# 或：
+docker build -t winnerk-stock:local .
+docker run -d --name winnerk-stock -p 8501:8501 \
+  -v "$PWD/data_cache:/app/data_cache" \
+  -e STOCK_TDX_VIPDOC=/vipdoc -v "/path/to/vipdoc:/vipdoc:ro" \
+  winnerk-stock:local
+```
+
+- 访问 `http://localhost:8501`；健康检查 `/_stcore/health` 返回 `ok`。
+- 说明：`sync_daily.bat`、Windows 计划任务、通达信盘后下载仍在宿主机执行；
+  容器内可直接使用 Streamlit 界面与 `tools/` 下的 CLI（如 `daily_picks` / 邮件渲染）。
+- Linux 宿主机若遇到 `data_cache` 写权限问题，把该目录属主改为容器 uid：
+  `sudo chown -R 10001:10001 data_cache logs`。
+- 容器内反代/局域网访问时无需额外配置（镜像内已用命令行开启 `--server.headless=true`，
+  未改动 `.streamlit/config.toml`）。
+
 
 ### 首次使用
 
