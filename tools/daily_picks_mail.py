@@ -109,6 +109,8 @@ def _horizon_block(con, cal, cal_pos, latest, asof, h: int, pct) -> str:
 
     🔴 不能沿用「上一批」那个批次：最近一批的入场日永远是**今天**，T+5/T+20 永远不到期，
        写死在同一批上就是死代码。这里沿批次倒序找**最近一个已满 h 个交易日**的批次。
+    🔴 ``latest`` = 行情截止日，调用方必须传 ``asof``（不是日历末根）：否则历史回放时
+       ``t_date`` 可越过 asof 取到尚未发生的收盘价。
     """
     cands = [r[0] for r in con.execute("""
         SELECT DISTINCT signal_date FROM signal_records
@@ -158,7 +160,8 @@ def build_review_html(con, asof=None) -> str:
     """渲染「上一批清单表现」区块。
 
     取 ``signal_records`` 中 ``source='daily_picks'`` 最近一批（signal_date < asof），
-    算等权收益，并与**全市场等权**同期收益对比。
+    算等权收益，并与**同类股基准**（信号日 20 日均额 ≥ 1 亿的等权；缺 ``amount``
+    时退回全市场，口径标签写在正文里）同期收益对比。
 
     🔴 成交口径 = **信号日之后第一个交易日的开盘价买入**，不是信号日收盘价。
     这是回测的口径（``strategies/daily_pullback.py:33``「d 日收盘产生 → d+1 日开盘成交」，
@@ -202,7 +205,7 @@ def build_review_html(con, asof=None) -> str:
         JOIN daily_kline kx ON kx.symbol = r.symbol AND kx.trade_date = CAST(? AS DATE)
         LEFT JOIN stock_info s ON s.symbol = r.symbol
         WHERE r.source = 'daily_picks' AND r.signal_date = CAST(? AS DATE)
-          AND ko.open > 0
+          AND ko.open > 0 AND kx.close > 0
     """, [entry_date, asof, sig_date]).fetchdf()
     if batch.empty:
         return ""
@@ -235,9 +238,10 @@ def build_review_html(con, asof=None) -> str:
 
     if cal:
         cal_pos = {d: i for i, d in enumerate(cal)}
-        latest = cal[-1]
+        # 🔴 上界必须是 asof 而不是 cal[-1]：index_daily 的末根可能晚于 asof
+        #    （历史回放/补渲染时），用 cal[-1] 会让 T+5/T+20 取到 asof 之后的价格＝前视。
         for h in REVIEW_HORIZONS:
-            t_horizon_html += _horizon_block(con, cal, cal_pos, latest, asof, h, pct)
+            t_horizon_html += _horizon_block(con, cal, cal_pos, asof, asof, h, pct)
 
     col = UP if excess >= 0 else DOWN
     window = (f"{entry_date} 开盘 → {asof} 收盘" if entry_date != asof
@@ -278,13 +282,18 @@ _OBSERVE_BANNER = (
 
 
 def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
-               review_html: str = "", min_picks: int = 0) -> str:
+               review_html: str = "", min_picks: int = 0,
+               total: int = 0) -> str:
     """把候选表渲染成 HTML 片段。df 需含 code/name/industry/close/ret20/vr_pct/amt20/score。
 
-    :param min_picks: 候选数下限。``len(df) < min_picks`` 时在正文顶部加「今日空仓」横幅，
+    :param min_picks: 候选数下限。候选总数 ``< min_picks`` 时在正文顶部加「今日空仓」横幅，
         并让调用方把标题也改成空仓口径。0 = 不判定。
+    :param total: 候选总数（漏斗末位，= 通过全部过滤器的候选池）。``0`` = 用 CSV 行数。
+        🔴 候选数口径**永远用 total**，不要用 ``len(df)``：CSV 是 ``--top`` 截断后的前 N 只
+        （如 top=30 而候选池 59 只），拿行数印「候选 N 只」会与标题/漏斗行互相矛盾。
     """
     n_all = len(df)
+    n_total = total if total > 0 else n_all
     head_rows = df.head(top)
 
     rows = []
@@ -303,21 +312,21 @@ def build_html(df: pd.DataFrame, top: int = 15, funnel: str = "",
     # 空仓横幅：用中性警示色（不是 UP/DOWN）—— 涨红跌绿只表达价格方向，
     # 「今天不交易」是状态，两者混用会让读者误以为组合下跌。
     banner = ""
-    if min_picks and n_all < min_picks:
+    if min_picks and n_total < min_picks:
         banner = (
             "<div style='margin:10px 0 12px;padding:10px 12px;background:#FFF8E6;"
             "border-left:3px solid #C8901A;font-size:13px;line-height:1.7'>"
-            f"<b>今日空仓</b>：仅 <b>{n_all}</b> 只候选（阈值 {min_picks} 只）⇒ "
+            f"<b>今日空仓</b>：仅 <b>{n_total}</b> 只候选（阈值 {min_picks} 只）⇒ "
             "候选数不足，按约定<b>不开新仓</b>；下表仅供察看，不构成买入清单。"
             "</div>")
     elif min_picks:
         banner = (
             "<div style='margin:10px 0 12px;padding:10px 12px;background:#F3F7F3;"
             "border-left:3px solid #4a6fa5;font-size:13px;line-height:1.7'>"
-            f"候选 <b>{n_all}</b> 只，达到开仓下限 {min_picks} 只。"
+            f"候选 <b>{n_total}</b> 只，达到开仓下限 {min_picks} 只。"
             "</div>")
 
-    summary = funnel or f"共 {n_all} 只候选（已剔除 ST/退、成交额&lt;1亿、量比最高 20%、近30日龙虎榜）"
+    summary = funnel or f"共 {n_total} 只候选（已剔除 ST/退、成交额&lt;1亿、量比最高 20%、近30日龙虎榜）"
     return "\n".join([
         "<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#222\">"
         "<p><b>每日候选 · __DATE__</b></p>"
@@ -348,7 +357,7 @@ def main(argv=None) -> int:
     ap.add_argument("--funnel", default="", help="漏斗文字（可选，如 69→48→40→33）")
     ap.add_argument("--date", default="", help="日期字符串，默认取 CSV 文件名中的 8 位")
     ap.add_argument("--total", type=int, default=0,
-                    help="候选总数（用于邮件标题；0=用 CSV 行数）")
+                    help="候选总数（漏斗末位；用于邮件标题与正文「候选 N 只」横幅/空仓判定；0=用 CSV 行数）")
     ap.add_argument("--review", action="store_true",
                     help="附带「上一批清单表现」区块（需读库；无上一批时静默跳过）")
     ap.add_argument("--min-picks", type=int, default=None,
@@ -400,18 +409,18 @@ def main(argv=None) -> int:
         except Exception as e:                      # 库被占用 / 无上一批 → 不影响主流程
             print(f"REVIEW=skipped ({type(e).__name__}: {e})", file=sys.stderr)
 
+    n_total = a.total or len(df)
     html = build_html(df, top=a.top, funnel=a.funnel, review_html=review_html,
-                      min_picks=min_picks).replace("__DATE__", date_str)
+                      min_picks=min_picks, total=n_total).replace("__DATE__", date_str)
 
     out = DATA / f"daily_picks_{date_str.replace('-', '')}.html"
     out.write_text(html, encoding="utf-8")
 
-    total = a.total or len(df)
-    if min_picks and len(df) < min_picks:
-        print(f"EMPTY=1 候选 {len(df)} 只 < 阈值 {min_picks} 只 ⇒ 今日空仓")
-        print(f"SUBJECT=【候选】{date_str} 今日空仓（候选仅 {len(df)} 只，阈值 {min_picks}）")
+    if min_picks and n_total < min_picks:
+        print(f"EMPTY=1 候选 {n_total} 只 < 阈值 {min_picks} 只 ⇒ 今日空仓")
+        print(f"SUBJECT=【候选】{date_str} 今日空仓（候选仅 {n_total} 只，阈值 {min_picks}）")
     else:
-        print(f"SUBJECT=【候选】{date_str} 每日候选 {total} 只（前 {min(a.top, len(df))}）")
+        print(f"SUBJECT=【候选】{date_str} 每日候选 {n_total} 只（前 {min(a.top, len(df))}）")
     print(f"HTML_PATH={out}")
     print(f"ROWS={min(a.top, len(df))}")
     print(f"BYTES={len(html.encode('utf-8'))}")

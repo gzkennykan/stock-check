@@ -142,6 +142,25 @@ def test_review_block_must_be_before_table():
     assert html.index("<div id='rev'>") < html.index("<table"), "review 区块被插进了表格内部"
 
 
+def test_total_used_for_banner_and_empty_gate():
+    """🔴 候选数横幅/空仓判定必须用 ``total``（漏斗末位），不能用 CSV 行数。
+
+    证伪力（2026-12-15 实测）：CSV 是 ``--top 30`` 截断后的 30 行，候选池 59 只；
+    旧实现用 ``len(df)`` ⇒ 横幅印「候选 30 只」而标题/漏斗行印 59，同一封信两个数。
+    把横幅/空仓判定改回 ``len(df)`` → 下面断言直接红。
+    """
+    df = _df()                                     # CSV 2 行
+    html = build_html(df, min_picks=1, total=59)
+    assert "候选 <b>59</b> 只" in html, html
+    assert "候选 <b>2</b> 只" not in html
+    # 空仓判定同样按 total：池子 59 只 >= 阈值 5，不得误判空仓
+    html_ok = build_html(df, min_picks=5, total=59)
+    assert "今日空仓" not in html_ok
+    # 池子确实不足阈值时才出空仓横幅
+    html_empty = build_html(df, min_picks=5, total=3)
+    assert "今日空仓" in html_empty and "仅 <b>3</b> 只候选" in html_empty
+
+
 def _mem_con_with_index_daily():
     """带 index_daily + 5 个交易日的库：用于验证 T+5 分支能算出来。
 
@@ -177,15 +196,39 @@ def _mem_con_with_index_daily():
 
 
 def test_review_includes_t5_when_data_available():
-    """T+5 分支：有 5 个交易日后必须出现「持有 5 个交易日」并给出数字。
+    """T+5 分支：到 10-24（买入日 10-20 起第 5 个交易日）已满 5 日，必须出现并给出数字。
 
     甲 12.0/10.2 = +17.65%，乙 17.0/19.0 = -10.53% ⇒ 等权 +3.56%。
     （加 T+5 的理由见 build_review_html 注释：买入日普遍偏弱，T+3~T+5 多会收回，
       只看 T+1 会天天得出「策略不行」的错觉。）
     """
-    html = build_review_html(_mem_con_with_index_daily(), asof=dt.date(2026, 10, 20))
+    html = build_review_html(_mem_con_with_index_daily(), asof=dt.date(2026, 10, 24))
     assert "持有 5 个交易日" in html, html
     assert "+3.56%" in html, html
+
+
+def test_review_horizons_bounded_by_asof():
+    """🔴 历史 asof 不得看到 asof 之后的行情：T+5 在 10-24 才到期。
+
+    asof=10-20 时 index_daily 虽已有到 10-24 的日历，也不许渲染「持有 5 个交易日」。
+    证伪力（2026-12-15 修复）：把 _horizon_block 的上界改回 ``cal[-1]``，本用例直接红。
+    """
+    html = build_review_html(_mem_con_with_index_daily(), asof=dt.date(2026, 10, 20))
+    assert "上一批表现" in html, html
+    assert "持有 5 个交易日" not in html, f"asof 之后的价格泄漏进 T+5: {html}"
+
+
+def test_review_skips_symbols_without_close():
+    """截止日收盘价缺失/非正（停牌无收盘或脏数据）的标的不计入批次。
+
+    与停牌无开盘价同理：不能把 NaN 当 0 收益混进 n（会把「上涨 1/1」写成「1/2」）。
+    证伪力：删掉 batch 查询的 ``kx.close > 0``，n 从 1 变 2，断言红。
+    """
+    con = _mem_con()
+    con.execute("UPDATE daily_kline SET close = NULL "
+                "WHERE symbol = '000002' AND trade_date = DATE '2026-10-20'")
+    html = build_review_html(con, asof=dt.date(2026, 10, 20))
+    assert "上涨 1/1" in html, html
 
 
 def test_review_renders_without_index_daily():
